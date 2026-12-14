@@ -223,6 +223,8 @@ impl UiState {
             }
             PlatformEvent::Wheel(dy) => {
                 self.target_scroll_y = (self.target_scroll_y - dy as f32 * 40.0).clamp(0.0, 900.0);
+                let key = if dy > 0 { RemoteKey::Up } else { RemoteKey::Down };
+                self.handle_key(key, &mut actions);
             }
             PlatformEvent::PointerClick { x, y } => {
                 self.handle_pointer_click(x, y, &mut actions);
@@ -604,15 +606,18 @@ impl UiState {
             }
 
             // Login
-            (ScreenId::Login, FocusZone::LoginActions(i), RemoteKey::Right) => {
+            (ScreenId::Login, FocusZone::LoginActions(i), RemoteKey::Right | RemoteKey::Down) => {
                 if i == 0 {
                     self.focus = FocusZone::LoginActions(1);
                 }
             }
-            (ScreenId::Login, FocusZone::LoginActions(i), RemoteKey::Left) => {
+            (ScreenId::Login, FocusZone::LoginActions(i), RemoteKey::Left | RemoteKey::Up) => {
                 if i > 0 {
                     self.focus = FocusZone::LoginActions(i - 1);
                 }
+            }
+            (ScreenId::Login, _, RemoteKey::Left | RemoteKey::Right | RemoteKey::Up | RemoteKey::Down) => {
+                self.focus = FocusZone::LoginActions(0);
             }
             _ => {}
         }
