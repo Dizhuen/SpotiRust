@@ -8,8 +8,8 @@
 use spotirust_api::polling::PollingScheduler;
 use spotirust_api::{SearchGeneration, SpotifyApi};
 use spotirust_audio::{
-    compute_replay_gain, AudioEngine, AudioEvent, AudioQuality, HeadlessAudioBackend,
-    WebOsAudioBackend, STALL_THRESHOLD_MS,
+    compute_replay_gain, AudioBackend, AudioEngine, AudioEvent, AudioQuality,
+    HeadlessAudioBackend, WebOsAudioBackend, STALL_THRESHOLD_MS,
 };
 use spotirust_auth::{
     exchange_code, probe_client_id, ClientIdProbe, PkceSession, TokenManager, TokenSet,
@@ -25,6 +25,7 @@ use spotirust_core::i18n::Lang;
 use spotirust_core::error::{Error, Result};
 use spotirust_core::http::{HttpClient, HttpRequest, HttpResponse, HttpTransport};
 use crate::native_player::{NativeCmd, NativeEvent, NativePlayerHandle};
+use crate::tv_log;
 use spotirust_core::jpeg::{decode_jpeg_rgba, decode_png_rgba, downsample_rgba, RgbaImage};
 use spotirust_core::models::{
     AlbumSummary, ArtistSummary, ConnectDevice, ContentKind, HomeFeed, ImageRef, Lyrics,
@@ -1273,6 +1274,7 @@ fn should_route_to_native_player(
 }
 
 pub fn run_tv_app() -> Result<()> {
+    tv_log::set_phase(tv_log::PHASE_CONFIG_LOAD);
     let (config_dir, cache_dir) = resolve_app_dirs();
     let config_path = config_dir.join("config.json");
     let queue_path = config_dir.join("queue_snapshot.json");
@@ -1283,8 +1285,24 @@ pub fn run_tv_app() -> Result<()> {
     let initial_tokens = TokenSet::from_config(&config);
     let tokens = Arc::new(TokenManager::new(initial_tokens));
     let mut queue = SmartQueue::load_snapshot(&queue_path).unwrap_or_else(|_| SmartQueue::new());
+    tv_log::set_phase(tv_log::PHASE_AUDIO_INIT);
+    tv_log::log_line(
+        "BOOT",
+        &format!(
+            "config_dir={} native_playback={}",
+            config_dir.display(),
+            NativePlayerHandle::is_supported()
+        ),
+    );
+    let audio_backend: Box<dyn AudioBackend> = if NativePlayerHandle::is_supported() {
+        tv_log::log_line("AUDIO", "Using HeadlessAudioBackend on UI thread (librespot owns NDL)");
+        Box::new(HeadlessAudioBackend::new())
+    } else {
+        tv_log::log_line("AUDIO", "Opening WebOsAudioBackend on UI thread (com.spotirust.app)");
+        Box::new(WebOsAudioBackend::new("com.spotirust.app"))
+    };
     let mut audio = AudioEngine::new(
-        WebOsAudioBackend::new("com.spotirust.tv"),
+        audio_backend,
         parse_audio_quality(&config.audio_quality),
     );
     let _ = audio.set_volume(config.last_volume as f32);
@@ -1335,24 +1353,34 @@ pub fn run_tv_app() -> Result<()> {
         ui.login_auth_url = ui.login_pairing_url.clone();
     }
 
+    tv_log::set_phase(tv_log::PHASE_SURFACE_OPEN);
+    tv_log::log_line("SURFACE", "Opening WebOsSurface (1280x720 fullscreen)");
     let mut surface = WebOsSurface::open_or_headless("SpotiRust", NATIVE_WIDTH, NATIVE_HEIGHT, true);
+    tv_log::set_phase(tv_log::PHASE_ATLAS_UPLOAD);
     surface.upload_font_atlas(
         ATLAS_W,
         ATLAS_H,
         &spotirust_ui::font_atlas::decode_atlas_alpha(),
     );
     surface.upload_icon_atlas(ICON_ATLAS_W, ICON_ATLAS_H, &build_icon_atlas_rgba());
+    tv_log::log_line("SURFACE", "Font and icon atlases uploaded");
 
+    tv_log::set_phase(tv_log::PHASE_NATIVE_PLAYER_START);
     let mut native_player: Option<NativePlayerHandle> = None;
     if NativePlayerHandle::is_supported() {
         if let Some(tok) = tokens.current_token() {
+            tv_log::log_line("AUTH", "Saved Spotify token found; launching NativePlayerHandle");
             native_player = Some(NativePlayerHandle::start(
                 tok.access_token,
                 config.device_name.clone(),
                 zc_device_id.clone(),
             ));
+        } else {
+            tv_log::log_line("AUTH", "No saved token; showing login QR screen");
         }
     }
+    let mut logged_first_frame = false;
+    let mut logged_tex_uploads: u32 = 0;
 
     let mut img_pool = ImageDecoderPool::start(http.clone());
     let mut worker = AppWorker::start(http, Arc::clone(&tokens), cache_dir);
@@ -2044,9 +2072,18 @@ pub fn run_tv_app() -> Result<()> {
                 }
             }
         }
+        tv_log::set_phase(tv_log::PHASE_TEXTURE_UPLOAD);
         while let Some((tid, img)) = img_pool.try_recv_decoded() {
+            if logged_tex_uploads < 10 {
+                logged_tex_uploads += 1;
+                tv_log::log_line(
+                    "ARTWORK",
+                    &format!("Uploading texture #{} tid={:#x} {}x{}", logged_tex_uploads, tid, img.width, img.height),
+                );
+            }
             surface.upload_rgba_texture(tid, &img);
         }
+        tv_log::set_phase(tv_log::PHASE_RENDER_FRAME);
 
         ui.clear_expired_status(t_ms);
         if scheduler.should_poll(frame_start)
@@ -2066,6 +2103,11 @@ pub fn run_tv_app() -> Result<()> {
         surface.build_batch_with_atlases(&draw_list.commands, glyph_lookup, icon_lookup);
         surface.flush(BG_BASE);
         surface.swap_buffers();
+        if !logged_first_frame {
+            logged_first_frame = true;
+            tv_log::log_line("RENDER", &format!("First frame presented (cmds={})", draw_list.commands.len()));
+        }
+        tv_log::set_phase(tv_log::PHASE_EVENT_LOOP);
 
         pending_event = surface.wait_event_timeout(16);
     }

@@ -81,6 +81,7 @@ pub fn is_single_item_uri(uri: &str) -> bool {
 #[cfg(feature = "native-playback")]
 mod imp {
     use super::{is_single_item_uri, volume_u16_to_u8, volume_u8_to_u16, NativeCmd, NativeEvent};
+    use crate::tv_log;
     use librespot_connect::{ConnectConfig, LoadRequest, LoadRequestOptions, Spirc};
     use librespot_core::authentication::Credentials;
     use librespot_core::config::{DeviceType, SessionConfig};
@@ -102,7 +103,7 @@ mod imp {
     use std::time::Duration;
     use tokio::sync::mpsc as tokio_mpsc;
 
-    const WEBOS_APP_ID: &str = "com.spotirust.tv";
+    const WEBOS_APP_ID: &str = "com.spotirust.app";
     const SAMPLE_RATE_HZ: u32 = 44_100;
     const PCM_BACKPRESSURE_SLEEP_MS: u64 = 5;
     const PCM_BACKPRESSURE_MAX_RETRIES: u32 = 400; // ~2.0s before surfacing a stall error
@@ -114,7 +115,8 @@ mod imp {
     /// Custom `librespot` audio sink routing decoded PCM through `SoftKneeLimiter` +
     /// TPDF `PcmConverter` (`f64 -> s16le`) directly into LG webOS `WebOsAudioBackend`.
     pub(crate) struct WebOsLibrespotSink {
-        backend: WebOsAudioBackend,
+        app_id: String,
+        backend: Option<WebOsAudioBackend>,
         converter: PcmConverter,
         limiter: SoftKneeLimiter,
         pcm_scratch: Vec<u8>,
@@ -122,12 +124,22 @@ mod imp {
 
     impl WebOsLibrespotSink {
         pub(crate) fn new(app_id: &str) -> Self {
+            tv_log::log_line("NATIVE", &format!("WebOsLibrespotSink created (lazy audio init, app_id={})", app_id));
             Self {
-                backend: WebOsAudioBackend::new(app_id),
+                app_id: app_id.to_string(),
+                backend: None,
                 converter: PcmConverter::new(DitherMode::Tpdf),
                 limiter: SoftKneeLimiter::new(SAMPLE_RATE_HZ as f64),
                 pcm_scratch: Vec::with_capacity(8192),
             }
+        }
+
+        fn ensure_backend(&mut self) -> &mut WebOsAudioBackend {
+            if self.backend.is_none() {
+                tv_log::log_line("NATIVE", &format!("Opening WebOsAudioBackend lazily (app_id={})", self.app_id));
+                self.backend = Some(WebOsAudioBackend::new(&self.app_id));
+            }
+            self.backend.as_mut().unwrap()
         }
 
         fn feed_all_pcm(&mut self, bytes: &[u8]) -> SinkResult<()> {
@@ -135,7 +147,8 @@ mod imp {
             let mut zero_write_retries = 0u32;
 
             while offset < bytes.len() {
-                match self.backend.feed_processed_pcm(&bytes[offset..]) {
+                let res = self.ensure_backend().feed_processed_pcm(&bytes[offset..]);
+                match res {
                     Ok(0) => {
                         zero_write_retries += 1;
                         if zero_write_retries >= PCM_BACKPRESSURE_MAX_RETRIES {
@@ -165,21 +178,26 @@ mod imp {
 
     impl Sink for WebOsLibrespotSink {
         fn start(&mut self) -> SinkResult<()> {
+            tv_log::log_line("NATIVE", "WebOsLibrespotSink::start");
             self.limiter.reset();
-            self.backend
+            let backend = self.ensure_backend();
+            backend
                 .load_stream("pcm://librespot", AudioQuality::High320)
                 .map_err(|e| SinkError::StateChange(format!("load_stream failed: {}", e)))?;
-            let _ = self.backend.set_sample_rate(SAMPLE_RATE_HZ);
-            let _ = self.backend.set_volume(1.0);
-            self.backend
+            let _ = backend.set_sample_rate(SAMPLE_RATE_HZ);
+            let _ = backend.set_volume(1.0);
+            backend
                 .play()
                 .map_err(|e| SinkError::StateChange(format!("play failed: {}", e)))?;
             Ok(())
         }
 
         fn stop(&mut self) -> SinkResult<()> {
-            let _ = self.backend.pause();
-            self.backend.flush_buffers();
+            tv_log::log_line("NATIVE", "WebOsLibrespotSink::stop");
+            if let Some(ref mut backend) = self.backend {
+                let _ = backend.pause();
+                backend.flush_buffers();
+            }
             self.limiter.reset();
             Ok(())
         }
@@ -229,31 +247,54 @@ mod imp {
             let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
             let (ev_tx, ev_rx) = std_mpsc::channel();
 
+            tv_log::log_line("NATIVE", &format!("Starting native librespot thread (device={})", device_name));
             let _ = thread::Builder::new()
                 .name("spotirust-librespot".to_string())
                 .spawn(move || {
-                    let rt = match tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(2)
-                        .enable_all()
-                        .build()
-                    {
-                        Ok(rt) => rt,
-                        Err(err) => {
-                            let _ = ev_tx.send(NativeEvent::Error(format!(
-                                "Failed to start Tokio runtime: {}",
-                                err
-                            )));
-                            return;
-                        }
-                    };
+                    let ev_tx_err = ev_tx.clone();
+                    let guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let _ = rustls::crypto::ring::default_provider().install_default();
+                        tv_log::log_line("NATIVE", "rustls ring CryptoProvider installed");
 
-                    rt.block_on(worker_loop(
-                        access_token,
-                        device_name,
-                        device_id,
-                        cmd_rx,
-                        ev_tx,
-                    ));
+                        let rt = match tokio::runtime::Builder::new_multi_thread()
+                            .worker_threads(2)
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(rt) => {
+                                tv_log::log_line("NATIVE", "Tokio runtime started (2 workers)");
+                                rt
+                            }
+                            Err(err) => {
+                                let msg = format!("Failed to start Tokio runtime: {}", err);
+                                tv_log::log_line("NATIVE_ERR", &msg);
+                                let _ = ev_tx.send(NativeEvent::Error(msg));
+                                return;
+                            }
+                        };
+
+                        rt.block_on(worker_loop(
+                            access_token,
+                            device_name,
+                            device_id,
+                            cmd_rx,
+                            ev_tx,
+                        ));
+                    }));
+                    if let Err(payload) = guard {
+                        let detail = if let Some(s) = payload.downcast_ref::<&str>() {
+                            (*s).to_string()
+                        } else if let Some(s) = payload.downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            "non-string panic payload".to_string()
+                        };
+                        tv_log::record_crash("spotirust-librespot", &detail);
+                        let _ = ev_tx_err.send(NativeEvent::Error(format!(
+                            "Native player recovered from panic: {}",
+                            detail
+                        )));
+                    }
                 });
 
             Self { cmd_tx, ev_rx }
@@ -424,12 +465,14 @@ mod imp {
         )
         .await
         {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                tv_log::log_line("NATIVE", &format!("Spirc connected as '{}' (id={})", device_name, resolved_device_id));
+                pair
+            }
             Err(err) => {
-                let _ = ev_tx.send(NativeEvent::Error(format!(
-                    "Spotify Connect authentication failed: {}",
-                    err
-                )));
+                let msg = format!("Spotify Connect authentication failed: {}", err);
+                tv_log::log_line("NATIVE_ERR", &msg);
+                let _ = ev_tx.send(NativeEvent::Error(msg));
                 return SessionExit::ReconnectBackoff;
             }
         };

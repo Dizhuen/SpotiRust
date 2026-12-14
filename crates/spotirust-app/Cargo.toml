@@ -14,6 +14,7 @@ native-playback = [
     "dep:librespot-playback",
     "dep:librespot-connect",
     "dep:librespot-metadata",
+    "dep:rustls",
     "dep:tokio",
     "dep:vergen",
 ]
@@ -33,6 +34,7 @@ librespot-core = { version = "0.8", default-features = false, features = ["rustl
 librespot-playback = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 librespot-connect = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 librespot-metadata = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"], optional = true }
 
 [build-dependencies]
