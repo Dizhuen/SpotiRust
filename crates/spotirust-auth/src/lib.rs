@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const SPOTIFY_AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";
 pub const SPOTIFY_TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 pub const DEFAULT_PAIRING_PORT: u16 = 8989;
+pub const REDIRECT_PATH: &str = "/login";
 pub const REFRESH_MARGIN_SECS: u64 = 60;
 pub const REQUEST_LINE_LIMIT: usize = 8 * 1024;
 pub const MAX_PAIRING_HEADERS: usize = 32;
@@ -63,6 +64,24 @@ impl OAuthScopes {
         "streaming",
     ];
 
+    /// Spotifast Web API scopes for personal Spotify Developer apps.
+    pub const WEB_SCOPES: &'static [&'static str] = &[
+        "ugc-image-upload",
+        "playlist-modify-private",
+        "playlist-modify-public",
+        "playlist-read-collaborative",
+        "playlist-read-private",
+        "user-follow-modify",
+        "user-follow-read",
+        "user-library-modify",
+        "user-library-read",
+        "user-modify-playback-state",
+        "user-read-playback-position",
+        "user-read-playback-state",
+        "user-read-private",
+        "user-read-recently-played",
+        "user-top-read",
+    ];
     pub fn all() -> &'static [&'static str] {
         Self::ALL
     }
@@ -172,7 +191,7 @@ pub fn probe_client_id(transport: &dyn HttpTransport, client_id: &str) -> Result
         return Err(Error::InvalidInput("Spotify Client ID is empty".into()));
     }
     let verifier = base64url_encode(&random_bytes(48));
-    let redirect = format!("http://127.0.0.1:{}/callback", DEFAULT_PAIRING_PORT);
+    let redirect = format!("http://127.0.0.1:{}{REDIRECT_PATH}", DEFAULT_PAIRING_PORT);
     let req = HttpRequest::post_form(
         SPOTIFY_TOKEN_URL,
         &[
@@ -641,7 +660,7 @@ impl TvPairingServer {
         let shared = Arc::new(Mutex::new(PairingSharedState {
             pkce,
             client_id: initial_client_id.unwrap_or("").trim().to_string(),
-            redirect_uri: format!("http://127.0.0.1:{}/callback", actual_port),
+            redirect_uri: format!("http://127.0.0.1:{}{REDIRECT_PATH}", actual_port),
             port: actual_port,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -681,7 +700,7 @@ impl TvPairingServer {
     }
 
     pub fn callback_url(&self, _local_ip: &str) -> String {
-        format!("http://127.0.0.1:{}/callback", self.port)
+        format!("http://127.0.0.1:{}{REDIRECT_PATH}", self.port)
     }
 
     pub fn stop(&mut self) {
@@ -847,7 +866,7 @@ fn handle_pairing_connection(
                 (guard.client_id.clone(), guard.port)
             };
             
-            let callback_hint = format!("http://127.0.0.1:{}/callback", port);
+            let callback_hint = format!("http://127.0.0.1:{}{REDIRECT_PATH}", port);
             let html = render_pairing_page(&prefill_cid, &callback_hint);
             write_http_response(
                 &mut stream,
@@ -873,7 +892,24 @@ fn handle_pairing_connection(
                     None,
                     &html,
                 );
-            }
+         
+        if !looks_like_client_id(&submitted_cid) {
+            let html = render_error_page(
+                "Некорректный Client ID: требуется 32 шестнадцатеричных символа (0-9, a-f).",
+            );
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                "text/html; charset=utf-8",
+                None,
+                &html,
+            );
+        }
+        let submitted_redirect_uri = params
+            .iter()
+            .find(|(k, _)| k == "redirect_uri")
+            .map(|(_, v)| v.trim().to_string())
+            .unwrap_or_default();
             let auth_url = {
                 let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 // Do not let an arbitrary /start request overwrite an already-bound Client ID
@@ -890,12 +926,12 @@ fn handle_pairing_connection(
                     );
                 }
                 let _ = sanitize_host_header(raw_host_header.as_deref(), guard.port);
-                let redirect_uri = format!("http://127.0.0.1:{}/callback", guard.port);
+                let redirect_uri = if !submitted_redirect_uri.is_empty() && (submitted_redirect_uri.strip_prefix("http://").is_some_and(|s| s.starts_with("127.0.0.1") || s.starts_with("[::1]")) || submitted_redirect_uri.starts_with("https://")) { submitted_redirect_uri } else { format!("http://127.0.0.1:{}{REDIRECT_PATH}", guard.port) };
                 guard.client_id = submitted_cid.clone();
                 guard.redirect_uri = redirect_uri.clone();
                 guard
                     .pkce
-                    .default_authorize_url(&submitted_cid, &redirect_uri)
+                    .authorize_url(&submitted_cid, &redirect_uri, OAuthScopes::WEB_SCOPES)
             };
             if auth_url.contains('\r') || auth_url.contains('\n') {
                 return write_http_response(
@@ -980,7 +1016,7 @@ fn handle_pairing_connection(
             let html = render_success_page();
             write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", None, &html)
         }
-        "/callback" => {
+   "/login" |      "/callback" => {
             let params = parse_query_params(query);
             let mut code: Option<String> = None;
             let mut state: Option<String> = None;
@@ -1191,7 +1227,7 @@ code{{color:#1DB954}}
 <form action="/start" method="GET" target="_blank">
 <label for="client_id">Spotify Client ID</label>
 <input id="client_id" name="client_id" type="text" value="{0}" placeholder="32-символьный Client ID" required autocomplete="off">
-<button type="submit">1. Войти через Spotify</button>
+<label for="redirect_uri">Redirect URI</label><div style="display:flex;gap:8px;margin-bottom:14px"><input id="redirect_uri" name="redirect_uri" type="text" value="{1}" style="flex:1;margin-bottom:0" /><button type="button" style="width:auto;padding:10px 14px;background:#2a2a2a;color:#fff;border:1px solid #444" onclick="navigator.clipboard?.writeText(document.getElementById('redirect_uri').value)">Копировать</button></div><button type="submit">1. Войти через Spotify</button>
 </form>
 <hr style="border:none;border-top:1px solid #333;margin:20px 0">
 <p>2. После входа Spotify перенаправит на <code>127.0.0.1</code> (страница не откроется — это нормально). Скопируйте ссылку из адресной строки и вставьте сюда:</p>
@@ -1508,15 +1544,15 @@ mod tests {
         let hijack_resp = http_get_raw(port, "/start?client_id=11111111111111111111111111111111");
         assert!(hijack_resp.starts_with("HTTP/1.1 409 Conflict"));
 
-        // 3. GET /callback with WRONG state -> 400 Bad Request, nothing sent on channel
-        let bad_cb = http_get_raw(port, "/callback?code=evil_code&state=WRONG_STATE");
+        // 3. GET /login with WRONG state -> 400 Bad Request, nothing sent on channel
+        let bad_cb = http_get_raw(port, "/login?code=evil_code&state=WRONG_STATE");
         assert!(bad_cb.starts_with("HTTP/1.1 400 Bad Request"));
         assert!(bad_cb.contains("CSRF"));
         assert!(rx.try_recv().is_err());
 
-        // 4. GET /callback with VALID state -> 200 OK confirmation + delivers PairingResult
+        // 4. GET /login with VALID state -> 200 OK confirmation + delivers PairingResult
         let expected_pkce = server.pkce();
-        let good_path = format!("/callback?code=SPOTIFY_CODE_999&state={}", expected_pkce.state);
+        let good_path = format!("/login?code=SPOTIFY_CODE_999&state={}", expected_pkce.state);
         let ok_cb = http_get_raw(port, &good_path);
         assert!(ok_cb.starts_with("HTTP/1.1 200 OK"));
         assert!(ok_cb.contains("Подключено"));
@@ -1528,7 +1564,7 @@ mod tests {
         assert_eq!(delivered.code_verifier, expected_pkce.verifier);
         assert_eq!(
             delivered.redirect_uri,
-            format!("http://127.0.0.1:{}/callback", port)
+            format!("http://127.0.0.1:{}/login", port)
         );
 
         server.stop();
@@ -1566,7 +1602,7 @@ mod tests {
         let bad_host_req = "GET /start?client_id=abcdef0123456789abcdef0123456789 HTTP/1.1\r\nHost: bad host/inject\r\nConnection: close\r\n\r\n";
         let redirect_resp = send_raw_http(port, bad_host_req);
         assert!(redirect_resp.starts_with("HTTP/1.1 302 Found"));
-        let expected_cb = format!("127.0.0.1%3A{}%2Fcallback", port);
+        let expected_cb = format!("127.0.0.1%3A{}%2Flogin", port);
         assert!(redirect_resp.contains(&expected_cb));
 
         // Port-in-use error mentions port number cleanly
