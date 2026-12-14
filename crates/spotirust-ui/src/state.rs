@@ -188,6 +188,16 @@ pub const SEARCH_KB_DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7"
 /// Left-to-right visual order of Now Playing transport controls matching `render.rs`.
 pub const NOW_PLAYING_VISUAL_ORDER: [usize; 10] = [5, 3, 0, 1, 2, 4, 6, 7, 8, 9];
 
+/// Spotifast-style 6-item left sidebar screens mapped to `FocusZone::TopNav(0..=5)`.
+pub const SIDEBAR_SCREENS: [ScreenId; 6] = [
+    ScreenId::Home,
+    ScreenId::Search,
+    ScreenId::Library,
+    ScreenId::Radio,
+    ScreenId::Jam,
+    ScreenId::Devices,
+];
+
 pub struct UiState {
     pub screen: ScreenId,
     pub history: Vec<ScreenId>,
@@ -331,6 +341,13 @@ impl UiState {
         } else {
             None
         }
+    }
+
+    pub fn sidebar_index_for(screen: ScreenId) -> usize {
+        SIDEBAR_SCREENS
+            .iter()
+            .position(|&s| s == screen)
+            .unwrap_or(0)
     }
 
     pub fn default_focus_for(screen: ScreenId) -> FocusZone {
@@ -490,26 +507,26 @@ impl UiState {
 
     fn move_focus(&mut self, dir: RemoteKey) {
         match (self.screen, self.focus, dir) {
-            // Top bar horizontal navigation shared across screens with top bar
-            (_, FocusZone::MiniPlayer, RemoteKey::Right) => {
+            // Spotifast-style left sidebar navigation (`TopNav(0..=5)`) + MiniPlayer
+            (_, FocusZone::MiniPlayer, RemoteKey::Down) => {
                 self.focus = FocusZone::TopNav(0);
             }
-            (_, FocusZone::MiniPlayer, RemoteKey::Down) => {
+            (_, FocusZone::MiniPlayer, RemoteKey::Right) => {
                 self.focus = self.body_focus_for_current_screen();
             }
-            (_, FocusZone::TopNav(i), RemoteKey::Left) => {
-                self.focus = if i == 0 {
-                    FocusZone::MiniPlayer
-                } else {
+            (_, FocusZone::TopNav(i), RemoteKey::Up) => {
+                self.focus = if i > 0 {
                     FocusZone::TopNav(i - 1)
+                } else {
+                    FocusZone::MiniPlayer
                 };
             }
-            (_, FocusZone::TopNav(i), RemoteKey::Right) => {
-                if i < 2 {
+            (_, FocusZone::TopNav(i), RemoteKey::Down) => {
+                if i + 1 < SIDEBAR_SCREENS.len() {
                     self.focus = FocusZone::TopNav(i + 1);
                 }
             }
-            (_, FocusZone::TopNav(_), RemoteKey::Down) => {
+            (_, FocusZone::TopNav(_), RemoteKey::Right) => {
                 self.focus = self.body_focus_for_current_screen();
             }
 
@@ -517,6 +534,8 @@ impl UiState {
             (ScreenId::Home, FocusZone::Shortcuts(idx), RemoteKey::Left) => {
                 if idx % 4 > 0 {
                     self.focus = FocusZone::Shortcuts(idx - 1);
+                } else {
+                    self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Home));
                 }
             }
             (ScreenId::Home, FocusZone::Shortcuts(idx), RemoteKey::Right) => {
@@ -549,6 +568,8 @@ impl UiState {
             (ScreenId::Home, FocusZone::Shelf(idx), RemoteKey::Left) => {
                 if idx > 0 {
                     self.focus = FocusZone::Shelf(idx - 1);
+                } else {
+                    self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Home));
                 }
             }
             (ScreenId::Home, FocusZone::Shelf(idx), RemoteKey::Right) => {
@@ -605,6 +626,9 @@ impl UiState {
             }
 
             // Queue
+            (ScreenId::Queue, FocusZone::QueueList(_), RemoteKey::Left) => {
+                self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Queue));
+            }
             (ScreenId::Queue, FocusZone::QueueList(i), RemoteKey::Up) => {
                 if i > 0 {
                     self.focus = FocusZone::QueueList(i - 1);
@@ -630,6 +654,9 @@ impl UiState {
                     self.focus = FocusZone::LibraryTabs(i + 1);
                     self.library_tab = LibraryTab::ALL[i + 1];
                 }
+            }
+            (ScreenId::Library, FocusZone::LibraryTabs(_), RemoteKey::Left) => {
+                self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Library));
             }
             (ScreenId::Library, FocusZone::LibraryTabs(_), RemoteKey::Right) => {
                 if self.library_item_count() > 0 {
@@ -671,6 +698,8 @@ impl UiState {
             (ScreenId::Search, FocusZone::SearchKeyboard(r, c), RemoteKey::Left) => {
                 if c > 0 {
                     self.focus = FocusZone::SearchKeyboard(r, c - 1);
+                } else {
+                    self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Search));
                 }
             }
             (ScreenId::Search, FocusZone::SearchKeyboard(r, c), RemoteKey::Right) => {
@@ -732,6 +761,8 @@ impl UiState {
             (ScreenId::Search, FocusZone::SearchDigits(d), RemoteKey::Left) => {
                 if d > 0 {
                     self.focus = FocusZone::SearchDigits(d - 1);
+                } else {
+                    self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Search));
                 }
             }
             (ScreenId::Search, FocusZone::SearchDigits(d), RemoteKey::Right) => {
@@ -796,7 +827,12 @@ impl UiState {
             (ScreenId::Radio, FocusZone::RadioActions(i), RemoteKey::Left) => {
                 if i > 0 {
                     self.focus = FocusZone::RadioActions(i - 1);
+                } else {
+                    self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Radio));
                 }
+            }
+            (ScreenId::Radio, FocusZone::RadioTracks(_), RemoteKey::Left) => {
+                self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Radio));
             }
             (ScreenId::Radio, FocusZone::RadioActions(_), RemoteKey::Up) => {
                 self.focus = FocusZone::TopNav(0);
@@ -826,14 +862,23 @@ impl UiState {
                     self.focus = FocusZone::JamControls(i + 1);
                 }
             }
-            (ScreenId::Jam, FocusZone::JamControls(i), RemoteKey::Left)
-            | (ScreenId::Jam, FocusZone::JamControls(i), RemoteKey::Up) => {
+            (ScreenId::Jam, FocusZone::JamControls(i), RemoteKey::Left) => {
+                if i > 0 {
+                    self.focus = FocusZone::JamControls(i - 1);
+                } else {
+                    self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Jam));
+                }
+            }
+            (ScreenId::Jam, FocusZone::JamControls(i), RemoteKey::Up) => {
                 if i > 0 {
                     self.focus = FocusZone::JamControls(i - 1);
                 }
             }
 
-            // Devices (has top bar)
+            // Devices (left sidebar + list)
+            (ScreenId::Devices, FocusZone::DevicesList(_), RemoteKey::Left) => {
+                self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Devices));
+            }
             (ScreenId::Devices, FocusZone::DevicesList(i), RemoteKey::Up) => {
                 if i > 0 {
                     self.focus = FocusZone::DevicesList(i - 1);
@@ -943,17 +988,11 @@ impl UiState {
                 self.navigate(ScreenId::NowPlaying);
                 actions.push(UiAction::Navigate(ScreenId::NowPlaying));
             }
-            FocusZone::TopNav(0) => {
-                self.navigate(ScreenId::Home);
-                actions.push(UiAction::Navigate(ScreenId::Home));
-            }
-            FocusZone::TopNav(1) => {
-                self.navigate(ScreenId::Search);
-                actions.push(UiAction::Navigate(ScreenId::Search));
-            }
-            FocusZone::TopNav(2) => {
-                self.navigate(ScreenId::Library);
-                actions.push(UiAction::Navigate(ScreenId::Library));
+            FocusZone::TopNav(idx) => {
+                if let Some(&target) = SIDEBAR_SCREENS.get(idx) {
+                    self.navigate(target);
+                    actions.push(UiAction::Navigate(target));
+                }
             }
             FocusZone::Shortcuts(i) => {
                 if let Some(card) = self.home.shortcuts.get(i) {
@@ -1770,5 +1809,46 @@ mod tests {
         let actions = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
         assert_eq!(st.screen, ScreenId::Login);
         assert_eq!(actions, vec![UiAction::ToggleLanguage]);
+    }
+
+    #[test]
+    fn test_spotifast_left_sidebar_6_items_navigation() {
+        let mut st = UiState::demo_for_screen(ScreenId::Home);
+        assert_eq!(st.focus, FocusZone::Shortcuts(0));
+
+        // Left from leftmost column of Home enters sidebar item 0 (Home)
+        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(st.focus, FocusZone::TopNav(0));
+
+        // Down steps through all 6 sidebar items (0..=5)
+        for expected in 1..=5 {
+            st.handle_event(PlatformEvent::Key(RemoteKey::Down));
+            assert_eq!(st.focus, FocusZone::TopNav(expected));
+        }
+        // Clamped at item 5 (Devices)
+        st.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        assert_eq!(st.focus, FocusZone::TopNav(5));
+
+        // Enter on TopNav(5) navigates to Devices
+        let acts = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.screen, ScreenId::Devices);
+        assert_eq!(acts, vec![UiAction::Navigate(ScreenId::Devices)]);
+
+        // Left from Devices list returns to sidebar index 5
+        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(st.focus, FocusZone::TopNav(5));
+
+        // Up to TopNav(3) (Radio) and Enter
+        st.handle_event(PlatformEvent::Key(RemoteKey::Up));
+        st.handle_event(PlatformEvent::Key(RemoteKey::Up));
+        assert_eq!(st.focus, FocusZone::TopNav(3));
+        st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.screen, ScreenId::Radio);
+
+        // Left from RadioActions(0) enters sidebar index 3, Right returns to Radio body
+        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(st.focus, FocusZone::TopNav(3));
+        st.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(st.focus, FocusZone::RadioActions(0));
     }
 }

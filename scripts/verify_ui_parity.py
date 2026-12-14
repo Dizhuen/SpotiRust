@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated 1080p Spotify TV visual parity audit for SpotiRust mockups."""
+"""Automated 1080p Spotifast-TV visual parity audit for SpotiRust screens."""
 import os, sys
 from PIL import Image
 
@@ -16,8 +16,6 @@ EXPECTED_SCREENS = [
     "10_login.png",
 ]
 
-def rgb_dist(a, b):
-    return ((a[0]-b[0])**2 + (a[1]-b[1])**2 + (a[2]-b[2])**2) ** 0.5
 
 def region_stats(img, x0, y0, x1, y1):
     px = img.load()
@@ -30,8 +28,10 @@ def region_stats(img, x0, y0, x1, y1):
     for y in range(y0, y1):
         for x in range(x0, x1):
             cr, cg, cb = px[x, y][:3]
-            r += cr; g += cg; b += cb
-            lum = 0.2126*cr + 0.7152*cg + 0.0722*cb
+            r += cr
+            g += cg
+            b += cb
+            lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb
             if lum > 200:
                 white += 1
             if lum > 130:
@@ -41,12 +41,13 @@ def region_stats(img, x0, y0, x1, y1):
             if cg > 130 and cg > cr + 45 and cg > cb + 35:
                 green += 1
     return {
-        "mean": (r/total, g/total, b/total),
+        "mean": (r / total, g / total, b / total),
         "bright_ratio": bright / total,
         "white_ratio": white / total,
         "green_ratio": green / total,
         "dark_ratio": dark / total,
     }
+
 
 def main():
     if len(sys.argv) < 2:
@@ -71,86 +72,88 @@ def main():
             imgs[fname] = im
             check(f"res_1080p:{fname}", im.size == (1920, 1080), f"{im.size}")
 
-    # 2. Home screen parity (matches official Spotify TV home_official.png)
+    # 2. Home screen parity (Spotifast-TV: left sidebar, bottom player bar, 2x4 shortcuts, 5-card shelf)
     if "01_home.png" in imgs:
         im = imgs["01_home.png"]
-        bg = region_stats(im, 40, 1020, 400, 1070)
-        check("home_dark_spotify_bg", bg["dark_ratio"] > 0.75, f"dark={bg['dark_ratio']:.2f}")
-        topbar = region_stats(im, 40, 20, 1880, 110)
-        check("home_topbar_visible", topbar["bright_ratio"] > 0.015, f"bright={topbar['bright_ratio']:.3f}")
-        shortcuts = region_stats(im, 80, 395, 1840, 615)
+        sidebar = region_stats(im, 0, 0, 328, 960)
+        check("home_spotifast_sidebar_present",
+              sidebar["dark_ratio"] > 0.75 and sidebar["bright_ratio"] > 0.015 and sidebar["green_ratio"] > 0.002,
+              f"dark={sidebar['dark_ratio']:.2f}, bright={sidebar['bright_ratio']:.3f}, green={sidebar['green_ratio']:.4f}")
+        pbar = region_stats(im, 0, 964, 1920, 1080)
+        check("home_spotifast_player_bar_present",
+              pbar["dark_ratio"] > 0.70 and pbar["bright_ratio"] > 0.02 and pbar["green_ratio"] > 0.002,
+              f"dark={pbar['dark_ratio']:.2f}, bright={pbar['bright_ratio']:.3f}, green={pbar['green_ratio']:.4f}")
+        shortcuts = region_stats(im, 360, 100, 1884, 305)
         check("home_shortcuts_grid_populated", shortcuts["bright_ratio"] > 0.04, f"bright={shortcuts['bright_ratio']:.3f}")
-        # Focus ring on focused shortcut card must have crisp white border pixels
-        focus_card = region_stats(im, 70, 395, 505, 500)
+        focus_card = region_stats(im, 354, 96, 735, 198)
         check("home_focus_ring_white", focus_card["white_ratio"] > 0.015, f"white={focus_card['white_ratio']:.3f}")
-        shelf = region_stats(im, 72, 680, 1848, 1060)
+        shelf = region_stats(im, 360, 385, 1884, 765)
         check("home_made_for_you_shelf", shelf["bright_ratio"] > 0.06, f"bright={shelf['bright_ratio']:.3f}")
-        # Right edge of Made for you shelf must be populated (no empty black gap on the right)
-        shelf_right = region_stats(im, 1500, 690, 1845, 1045)
+        shelf_right = region_stats(im, 1580, 390, 1880, 755)
         check("home_shelf_full_width_right", shelf_right["dark_ratio"] < 0.75, f"dark={shelf_right['dark_ratio']:.2f}")
 
-    # 3. Now Playing parity (no top nav bar, square art, white Play/Pause pill, green accents)
+    # 3. Now Playing parity (immersive fullscreen: no sidebar, no bottom player bar, large 320px cover)
     if "02_now_playing.png" in imgs:
         im = imgs["02_now_playing.png"]
-        top_center = region_stats(im, 640, 20, 1280, 105)
-        check("now_playing_no_top_navbar", top_center["white_ratio"] < 0.005,
+        top_center = region_stats(im, 640, 20, 1280, 100)
+        check("now_playing_immersive_no_nav", top_center["white_ratio"] < 0.005,
               f"white={top_center['white_ratio']:.4f}")
-        art = region_stats(im, 140, 160, 570, 600)
+        art = region_stats(im, 144, 168, 624, 648)
         check("now_playing_artwork_rendered", art["dark_ratio"] < 0.85, f"dark={art['dark_ratio']:.2f}")
-        controls = region_stats(im, 130, 740, 1790, 960)
+        controls = region_stats(im, 140, 760, 1780, 960)
         check("now_playing_controls_and_green", controls["green_ratio"] > 0.002 and controls["white_ratio"] > 0.015,
               f"green={controls['green_ratio']:.4f}, white={controls['white_ratio']:.3f}")
 
-    # 4. Synced Lyrics parity (fullscreen dynamic backdrop without top nav, bright active line)
+    # 4. Synced Lyrics parity (fullscreen dynamic backdrop without sidebar/player bar)
     if "03_lyrics.png" in imgs:
         im = imgs["03_lyrics.png"]
-        top_center = region_stats(im, 640, 20, 1280, 100)
+        top_center = region_stats(im, 640, 20, 1280, 95)
         check("lyrics_no_top_navbar", top_center["white_ratio"] < 0.005,
               f"white={top_center['white_ratio']:.4f}")
         lyr = region_stats(im, 170, 180, 1740, 920)
         check("lyrics_text_legible", lyr["white_ratio"] > 0.015 and lyr["dark_ratio"] > 0.45,
               f"white={lyr['white_ratio']:.3f}, dark={lyr['dark_ratio']:.2f}")
 
-    # 5. Queue parity (matches official queue_official.png: left ambient track + right dark panel)
+    # 5. Queue parity (sidebar + player bar + left cover + right queue panel)
     if "04_queue.png" in imgs:
         im = imgs["04_queue.png"]
-        right_panel = region_stats(im, 1120, 120, 1880, 1020)
+        right_panel = region_stats(im, 882, 33, 1884, 930)
         check("queue_right_panel_present", right_panel["dark_ratio"] > 0.55 and right_panel["bright_ratio"] > 0.02,
               f"dark={right_panel['dark_ratio']:.2f}, bright={right_panel['bright_ratio']:.3f}")
 
-    # 6. Library parity (square 4-col cards)
+    # 6. Library parity (sidebar + top tabs + 4-col square cards)
     if "05_library.png" in imgs:
         im = imgs["05_library.png"]
-        grid = region_stats(im, 370, 150, 1860, 1020)
+        grid = region_stats(im, 360, 165, 1884, 945)
         check("library_content_visible", grid["bright_ratio"] > 0.04, f"bright={grid['bright_ratio']:.3f}")
 
-    # 7. Search parity (full on-screen keyboard + category filter pills + results)
+    # 7. Search parity (sidebar + compact keyboard + filter pills + results)
     if "06_search.png" in imgs:
         im = imgs["06_search.png"]
-        kb = region_stats(im, 72, 230, 855, 785)
-        pills = region_stats(im, 900, 184, 1840, 240)
-        res = region_stats(im, 900, 260, 1840, 980)
-        check("search_keyboard_visible", kb["bright_ratio"] > 0.03, f"bright={kb['bright_ratio']:.3f}")
-        check("search_filter_pills_visible", pills["white_ratio"] > 0.04, f"white={pills['white_ratio']:.3f}")
+        kb = region_stats(im, 360, 125, 1015, 760)
+        pills = region_stats(im, 1050, 38, 1884, 95)
+        res = region_stats(im, 1050, 165, 1884, 890)
+        check("search_keyboard_visible", kb["bright_ratio"] > 0.025, f"bright={kb['bright_ratio']:.3f}")
+        check("search_filter_pills_visible", pills["white_ratio"] > 0.03, f"white={pills['white_ratio']:.3f}")
         check("search_results_visible", res["bright_ratio"] > 0.03, f"bright={res['bright_ratio']:.3f}")
 
-    # 8. Radio parity
+    # 8. Radio parity (sidebar + header + tracks)
     if "07_radio.png" in imgs:
         im = imgs["07_radio.png"]
-        body = region_stats(im, 90, 150, 1820, 980)
+        body = region_stats(im, 360, 40, 1884, 940)
         check("radio_station_visible", body["bright_ratio"] > 0.04, f"bright={body['bright_ratio']:.3f}")
 
-    # 9. Jam parity (matches jam_official.png: high-contrast white QR box on right)
+    # 9. Jam parity (sidebar + high-contrast white QR box on right)
     if "08_jam.png" in imgs:
         im = imgs["08_jam.png"]
-        qr = region_stats(im, 1140, 232, 1665, 757)
+        qr = region_stats(im, 1305, 222, 1785, 702)
         check("jam_qr_high_contrast", qr["white_ratio"] > 0.25 and qr["dark_ratio"] > 0.15,
               f"white={qr['white_ratio']:.2f}, dark={qr['dark_ratio']:.2f}")
 
     # 10. Connect Devices parity
     if "09_devices.png" in imgs:
         im = imgs["09_devices.png"]
-        dev = region_stats(im, 195, 220, 1725, 940)
+        dev = region_stats(im, 360, 150, 1884, 880)
         check("devices_list_with_active_green", dev["green_ratio"] > 0.002 and dev["bright_ratio"] > 0.02,
               f"green={dev['green_ratio']:.4f}, bright={dev['bright_ratio']:.3f}")
 
@@ -166,6 +169,7 @@ def main():
     print(f"\nVisual parity audit: {passed}/{total} checks passed.")
     if passed != total:
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

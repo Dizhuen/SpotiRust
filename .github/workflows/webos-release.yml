@@ -23,9 +23,11 @@ jobs:
           mkdir -p assets/icons artifacts_check
           python3 scripts/gen_font_atlas.py
           python3 scripts/gen_icon_atlas.py
-      - name: Run unit tests, self-test, RAM/CPU budget check, and 1080p visual parity audit
+      - name: Run unit tests, native-playback check, self-test, RAM/CPU budget check, and 1080p visual parity audit
         run: |
           cargo test --workspace
+          cargo check --all-targets -p spotirust-app --features native-playback
+          cargo test -p spotirust-app --features native-playback
           cargo run --release --bin spotirust -- --self-test
           cargo run --release --bin spotirust -- --bench-budget
           cargo run --release --bin spotirust -- --render-screens artifacts_check/screens
@@ -62,10 +64,12 @@ jobs:
       - name: Cross-compile and package LG webOS 3.5 IPK via ares-package
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER: /home/runner/webos-sdk/bin/arm-webos-linux-gnueabi-gcc
+          CC_armv7_unknown_linux_gnueabi: /home/runner/webos-sdk/bin/arm-webos-linux-gnueabi-gcc
+          AR_armv7_unknown_linux_gnueabi: /home/runner/webos-sdk/bin/arm-webos-linux-gnueabi-ar
           RUSTFLAGS: "-C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib"
         run: |
           umask 022
-          cargo build --release --target armv7-unknown-linux-gnueabi --bin spotirust
+          cargo build --release --target armv7-unknown-linux-gnueabi --bin spotirust --features native-playback
           STAGE="$PWD/build/webos/app"
           mkdir -p "$STAGE/lib" "$PWD/dist"
           cp target/armv7-unknown-linux-gnueabi/release/spotirust "$STAGE/spotirust"
@@ -123,4 +127,4 @@ jobs:
           TAG="v${VERSION}"
           gh release view "${TAG}" >/dev/null 2>&1 \
             && gh release upload "${TAG}" dist/* --clobber \
-            || gh release create "${TAG}" dist/* --title "SpotiRust ${TAG} (LG webOS 3.5)" --notes "Native std-only Rust Spotify TV client for LG webOS 3.5: OAuth PKCE TV QR pairing, Spotify Connect Zeroconf + Web API control, Starfish/NDL hardware audio, synced lyrics (Spotify + LRCLIB), Jam sessions with QR, Track Radio, Smart Queue with optimistic UI, Search with TV keyboard, Home recommendations, and verified 1080p Spotify TV UI parity."
+            || gh release create "${TAG}" dist/* --title "SpotiRust ${TAG} (LG webOS 3.5)" --notes "Native std-only Rust Spotify TV client for LG webOS 3.5: OAuth PKCE TV QR pairing, native autonomous librespot playback via Starfish/NDL hardware audio, Spotify Connect Zeroconf + Web API control, synced lyrics (Spotify + LRCLIB), Jam sessions with QR, Track Radio, Smart Queue with optimistic UI, Search with TV keyboard, Home recommendations, and verified 1080p Spotify TV UI parity."

@@ -7,6 +7,16 @@ edition = "2021"
 name = "spotirust"
 path = "src/main.rs"
 
+[features]
+default = []
+native-playback = [
+    "dep:librespot-core",
+    "dep:librespot-playback",
+    "dep:librespot-connect",
+    "dep:librespot-metadata",
+    "dep:tokio",
+]
+
 [dependencies]
 spotirust-core = { path = "../spotirust-core" }
 spotirust-auth = { path = "../spotirust-auth" }
@@ -17,3 +27,9 @@ spotirust-connect = { path = "../spotirust-connect" }
 spotirust-audio = { path = "../spotirust-audio" }
 spotirust-webos = { path = "../spotirust-webos" }
 spotirust-ui = { path = "../spotirust-ui" }
+
+librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+librespot-playback = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+librespot-connect = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+librespot-metadata = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"], optional = true }

@@ -1,6 +1,7 @@
 //! `spotirust` CLI & LG webOS 3.5 TV entry point.
 
 mod app;
+mod native_player;
 
 use std::path::PathBuf;
 use std::process;
