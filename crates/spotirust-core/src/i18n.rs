@@ -123,6 +123,7 @@ pub struct Strings {
     pub lyrics_unavailable: &'static str,
     pub lyrics_instrumental: &'static str,
     pub lyrics_unsynced_hint: &'static str,
+    pub lyrics_sync_btn: &'static str,
 
     // 8. Queue Screen
     pub queue_title: &'static str,
@@ -243,6 +244,7 @@ pub const RU: Strings = Strings {
     lyrics_unavailable: "Текст для этого трека недоступен",
     lyrics_instrumental: "Инструментальная композиция",
     lyrics_unsynced_hint: "Синхронизация недоступна",
+    lyrics_sync_btn: "Синхронизировать",
 
     queue_title: "Очередь воспроизведения",
     queue_now_playing: "Сейчас играет",
@@ -359,6 +361,7 @@ pub const EN: Strings = Strings {
     lyrics_unavailable: "Lyrics unavailable for this track",
     lyrics_instrumental: "Instrumental track",
     lyrics_unsynced_hint: "Synced lyrics unavailable",
+    lyrics_sync_btn: "Sync",
 
     queue_title: "Play Queue",
     queue_now_playing: "Now Playing",
@@ -449,7 +452,7 @@ mod tests {
                 s.player_repeat_track, s.player_like_added, s.player_like_removed,
                 s.player_volume, s.player_explicit,
                 s.lyrics_title, s.lyrics_loading, s.lyrics_unavailable,
-                s.lyrics_instrumental, s.lyrics_unsynced_hint,
+                s.lyrics_instrumental, s.lyrics_unsynced_hint, s.lyrics_sync_btn,
                 s.queue_title, s.queue_now_playing, s.queue_up_next,
                 s.queue_empty, s.queue_added_toast,
                 s.devices_title, s.devices_current, s.devices_select_hint,

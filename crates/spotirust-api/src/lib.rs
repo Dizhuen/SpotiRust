@@ -1929,7 +1929,7 @@ fn playlist_to_card(pl: &PlaylistSummary) -> ShortcutCard {
         title: pl.name.clone(),
         subtitle: pl.owner_name.clone(),
         kind: ContentKind::Playlist,
-        image_url: pl.images.first().map(|i| i.url.clone()).unwrap_or_default(),
+        image_url: spotirust_core::models::pick_image_url(&pl.images, 300).unwrap_or("").to_string(),
         accent_rgb: [29, 185, 84],
     }
 }

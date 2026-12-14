@@ -8,10 +8,11 @@ use crate::state::{
 use crate::theme::{
     with_alpha, Rgba, BG_BASE, BG_CINEMA, BG_RAIL, BORDER_FAINT, BORDER_SUBTLE, CONTENT_PAD_X,
     CONTENT_RIGHT, ERROR_RED, FOCUS_HALO, FOCUS_STROKE_W, FOCUS_WHITE, INFO_BLUE, LOGICAL_HEIGHT,
-    LOGICAL_WIDTH, ON_GREEN, RAIL_COLLAPSED_W, RAIL_EXPANDED_W, SPOTIFY_GREEN,
-    SPOTIFY_GREEN_BRIGHT, SPOTIFY_GREEN_DIM, SURFACE, SURFACE_FOCUSED, SURFACE_GLASS,
-    SURFACE_RAISED, SURFACE_TILE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TOP_NP_PILL_H,
-    TOP_NP_PILL_W, TOP_NP_PILL_X, TOP_NP_PILL_Y, WARN_AMBER,
+    LOGICAL_WIDTH, LYRICS_SYNC_BTN_H, LYRICS_SYNC_BTN_W, LYRICS_SYNC_BTN_X, LYRICS_SYNC_BTN_Y,
+    ON_GREEN, RAIL_COLLAPSED_W, RAIL_EXPANDED_W, SPOTIFY_GREEN, SPOTIFY_GREEN_BRIGHT,
+    SPOTIFY_GREEN_DIM, SURFACE, SURFACE_FOCUSED, SURFACE_GLASS, SURFACE_RAISED, SURFACE_TILE,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TOP_NP_PILL_H, TOP_NP_PILL_W, TOP_NP_PILL_X,
+    TOP_NP_PILL_Y, WARN_AMBER,
 };
 use spotirust_core::i18n::{strings, Lang, Strings};
 use spotirust_core::models::{ContentKind, RepeatMode, Track};
@@ -20,6 +21,32 @@ use spotirust_webos::{DrawCmd, DrawList};
 
 const CONTENT_LEFT: f32 = RAIL_COLLAPSED_W + CONTENT_PAD_X; // 106.0
 const CONTENT_W: f32 = CONTENT_RIGHT - CONTENT_LEFT; // 1142.0
+
+/// Measures exact logical pixel advance width of `text` using the baked font atlas.
+fn measure_text_width(text: &str, size: f32, bold: bool) -> f32 {
+    let scale = size / crate::font_atlas::BAKED_SIZE;
+    let mut w = 0.0;
+    for ch in text.chars() {
+        if let Some(g) = crate::font_atlas::find_glyph(ch, bold) {
+            w += (g.adv_16 as f32 / 16.0) * scale;
+        } else {
+            w += size * 0.45;
+        }
+    }
+    w
+}
+
+/// Returns the `DrawCmd::Text` y-coordinate that optically centers text vertically inside
+/// `[rect_y, rect_y + rect_h]` using the baked font atlas cap-height metrics (`yoff=12, base=52, baked=54`).
+fn text_center_y(rect_y: f32, rect_h: f32, font_size: f32) -> f32 {
+    rect_y + rect_h * 0.5 - font_size * 0.60
+}
+
+/// Returns the `DrawCmd::Text` x-coordinate that centers `text` horizontally inside `[rect_x, rect_x + rect_w]`.
+fn text_center_x(rect_x: f32, rect_w: f32, text: &str, font_size: f32, bold: bool) -> f32 {
+    let tw = measure_text_width(text, font_size, bold);
+    rect_x + ((rect_w - tw) * 0.5).max(0.0)
+}
 
 /// Deterministic FNV-1a 64-bit texture ID for artwork URLs (shared with `spotirust-app` texture cache).
 pub fn artwork_texture_id(url: &str) -> u64 {
@@ -571,13 +598,15 @@ fn push_minimal_status_dot(dl: &mut DrawList, state: &UiState, right_x: f32, y: 
         }
     };
 
-    let text_w = (label.chars().count() as f32 * 7.6).clamp(48.0, 170.0);
-    let pill_w = text_w + 36.0;
+    let text_w = measure_text_width(label, 13.0, false).clamp(42.0, 180.0);
+    let pill_w = text_w + 38.0;
+    let pill_y = y - 6.0;
+    let pill_h = 30.0;
     let x = right_x - pill_w;
-    push_glass_surface(dl, x, y - 6.0, pill_w, 30.0, 15.0, SURFACE_GLASS, 24);
+    push_glass_surface(dl, x, pill_y, pill_w, pill_h, pill_h * 0.5, SURFACE_GLASS, 24);
     dl.push(DrawCmd::Rect {
         x: x + 12.0,
-        y: y + 5.0,
+        y: pill_y + (pill_h - 8.0) * 0.5,
         w: 8.0,
         h: 8.0,
         radius: 4.0,
@@ -585,7 +614,7 @@ fn push_minimal_status_dot(dl: &mut DrawList, state: &UiState, right_x: f32, y: 
     });
     dl.push(DrawCmd::Text {
         x: x + 26.0,
-        y: y + 1.0,
+        y: text_center_y(pill_y, pill_h, 13.0),
         size: 13.0,
         bold: false,
         color: TEXT_SECONDARY,
@@ -628,33 +657,37 @@ fn push_pill_button(
     }
 
     let font_sz = if h >= 44.0 { 15.5 } else { 14.0 };
+    let text_y = text_center_y(y, h, font_sz);
     if let Some(ic) = icon {
         let ic_sz = (h * 0.44).clamp(16.0, 20.0);
+        let tw = measure_text_width(label, font_sz, true).min((w - 28.0 - ic_sz).max(20.0));
+        let group_w = ic_sz + 8.0 + tw;
+        let start_x = x + ((w - group_w) * 0.5).max(12.0);
         dl.push(DrawCmd::Icon {
-            x: x + 16.0,
+            x: start_x,
             y: y + (h - ic_sz) * 0.5,
             size: ic_sz,
             color: fg,
             icon_idx: ic as usize,
         });
         dl.push(DrawCmd::Text {
-            x: x + 16.0 + ic_sz + 8.0,
-            y: y + (h - font_sz) * 0.5 - 1.0,
+            x: start_x + ic_sz + 8.0,
+            y: text_y,
             size: font_sz,
             bold: true,
             color: fg,
             text: label.to_string(),
-            max_width: (w - 30.0 - ic_sz).max(20.0),
+            max_width: (w - 28.0 - ic_sz).max(20.0),
         });
     } else {
         dl.push(DrawCmd::Text {
-            x: x + 18.0,
-            y: y + (h - font_sz) * 0.5 - 1.0,
+            x: text_center_x(x + 8.0, w - 16.0, label, font_sz, true),
+            y: text_y,
             size: font_sz,
             bold: true,
             color: fg,
             text: label.to_string(),
-            max_width: (w - 34.0).max(20.0),
+            max_width: (w - 16.0).max(20.0),
         });
     }
 }
@@ -765,15 +798,16 @@ fn render_spotifast_track_row(
 
     // Col 1: Index or 3-bar emerald equalizer when currently playing
     if is_current {
-        push_equalizer_bars(dl, x + 16.0, y + h * 0.5 + 7.0, SPOTIFY_GREEN_BRIGHT);
+        push_equalizer_bars(dl, x + 16.0, y + h * 0.5 + 7.5, SPOTIFY_GREEN_BRIGHT);
     } else {
+        let num_str = number.to_string();
         dl.push(DrawCmd::Text {
-            x: x + 18.0,
-            y: y + (h - 14.0) * 0.5,
+            x: text_center_x(x + 12.0, 32.0, &num_str, 14.0, false),
+            y: text_center_y(y, h, 14.0),
             size: 14.0,
             bold: false,
             color: if focused { TEXT_PRIMARY } else { TEXT_MUTED },
-            text: format!("{:2}", number),
+            text: num_str,
             max_width: 32.0,
         });
     }
@@ -819,7 +853,7 @@ fn render_spotifast_track_row(
     // Col 4: Album name
     dl.push(DrawCmd::Text {
         x: x + 566.0,
-        y: y + (h - 14.0) * 0.5,
+        y: text_center_y(y, h, 14.0),
         size: 14.0,
         bold: false,
         color: [0x9A, 0x9A, 0xA4, 255],
@@ -828,14 +862,16 @@ fn render_spotifast_track_row(
     });
 
     // Col 5: Right-aligned duration
+    let dur = tr.duration_display();
+    let dur_w = measure_text_width(&dur, 14.0, false);
     dl.push(DrawCmd::Text {
-        x: x + w - 58.0,
-        y: y + (h - 14.0) * 0.5,
+        x: x + w - 18.0 - dur_w,
+        y: text_center_y(y, h, 14.0),
         size: 14.0,
         bold: false,
         color: TEXT_SECONDARY,
-        text: tr.duration_display(),
-        max_width: 52.0,
+        text: dur,
+        max_width: 60.0,
     });
 }
 
@@ -908,18 +944,18 @@ fn render_left_rail(state: &UiState, s: &Strings, dl: &mut DrawList) {
             color: with_alpha(SPOTIFY_GREEN_BRIGHT, 160),
         });
         dl.push(DrawCmd::Text {
-            x: 32.0,
-            y: 33.0,
+            x: text_center_x(19.0, 38.0, &initial, 16.0, true),
+            y: text_center_y(23.0, 38.0, 16.0),
             size: 16.0,
             bold: true,
             color: TEXT_PRIMARY,
             text: initial,
-            max_width: 20.0,
+            max_width: 24.0,
         });
         if show_labels {
             dl.push(DrawCmd::Text {
                 x: 68.0,
-                y: 33.0,
+                y: text_center_y(23.0, 38.0, 16.0),
                 size: 16.0,
                 bold: true,
                 color: TEXT_PRIMARY,
@@ -984,7 +1020,7 @@ fn render_left_rail(state: &UiState, s: &Strings, dl: &mut DrawList) {
         if show_labels {
             dl.push(DrawCmd::Text {
                 x: 64.0,
-                y: y + 14.0,
+                y: text_center_y(y, item_h, 15.5),
                 size: 15.5,
                 bold: is_active || is_focused,
                 color: if is_active || is_focused {
@@ -1240,7 +1276,7 @@ fn render_home(state: &UiState, dl: &mut DrawList) {
         let text_max_w = if focused { tile_w - 114.0 } else { tile_w - 78.0 };
         dl.push(DrawCmd::Text {
             x: tx + 72.0,
-            y: ty + 21.0,
+            y: text_center_y(ty, tile_h, 15.0),
             size: 15.0,
             bold: true,
             color: TEXT_PRIMARY,
@@ -1637,16 +1673,16 @@ fn render_now_playing(state: &UiState, s: &Strings, dl: &mut DrawList) {
     } else {
         state.audio_quality_badge.as_str()
     };
-    let qw = (quality.chars().count() as f32 * 7.6 + 28.0).clamp(150.0, 290.0);
+    let qw = (measure_text_width(quality, 12.5, true) + 28.0).clamp(130.0, 320.0);
     push_glass_surface(dl, info_x, 306.0, qw, 28.0, 14.0, [255, 255, 255, 16], 24);
     dl.push(DrawCmd::Text {
-        x: info_x + 14.0,
-        y: 313.0,
+        x: text_center_x(info_x, qw, quality, 12.5, true),
+        y: text_center_y(306.0, 28.0, 12.5),
         size: 12.5,
         bold: true,
         color: TEXT_SECONDARY,
         text: quality.to_string(),
-        max_width: qw - 24.0,
+        max_width: qw - 16.0,
     });
 
     // Clean "UP NEXT" preview line
@@ -1739,24 +1775,27 @@ fn render_now_playing(state: &UiState, s: &Strings, dl: &mut DrawList) {
         max_width: 80.0,
     });
     if scrub_focused {
+        let hint = "LEFT -10s  ·  RIGHT +10s";
         dl.push(DrawCmd::Text {
-            x: 556.0,
+            x: text_center_x(bar_x, bar_w, hint, 13.0, true),
             y: bar_y + 16.0,
             size: 13.0,
             bold: true,
             color: SPOTIFY_GREEN_BRIGHT,
-            text: "LEFT -10s  ·  RIGHT +10s".to_string(),
-            max_width: 220.0,
+            text: hint.to_string(),
+            max_width: 260.0,
         });
     }
+    let dur_str = format_ms(duration_ms);
+    let dur_w = measure_text_width(&dur_str, 14.0, false);
     dl.push(DrawCmd::Text {
-        x: bar_x + bar_w - 48.0,
+        x: bar_x + bar_w - dur_w,
         y: bar_y + 16.0,
         size: 14.0,
         bold: false,
         color: TEXT_SECONDARY,
-        text: format_ms(duration_ms),
-        max_width: 56.0,
+        text: dur_str,
+        max_width: 64.0,
     });
 
     // Polished Transport Dock (y = 582)
@@ -1847,7 +1886,7 @@ fn render_now_playing(state: &UiState, s: &Strings, dl: &mut DrawList) {
         color: FOCUS_WHITE,
     });
     dl.push(DrawCmd::Icon {
-        x: 640.0 - 14.0,
+        x: if state.playback.is_playing { 640.0 - 14.0 } else { 640.0 - 12.5 },
         y: cy - 14.0,
         size: 28.0,
         color: ON_GREEN,
@@ -1921,12 +1960,20 @@ fn render_now_playing(state: &UiState, s: &Strings, dl: &mut DrawList) {
         (WARN_AMBER, s.nav_lyrics),
         (INFO_BLUE, s.nav_devices),
     ];
-    let mut hx = 438.0;
-    let hy = 678.0;
+    let hint_gap = 28.0;
+    let total_hints_w: f32 = hints
+        .iter()
+        .map(|(_, lbl)| 14.0 + measure_text_width(lbl, 12.5, false))
+        .sum::<f32>()
+        + hint_gap * (hints.len().saturating_sub(1) as f32);
+    let mut hx = (LOGICAL_WIDTH - total_hints_w) * 0.5;
+    let hy_row = 674.0;
+    let hy_h = 20.0;
     for &(dot_col, label) in &hints {
+        let lw = measure_text_width(label, 12.5, false);
         dl.push(DrawCmd::Rect {
             x: hx,
-            y: hy + 3.0,
+            y: hy_row + (hy_h - 8.0) * 0.5,
             w: 8.0,
             h: 8.0,
             radius: 4.0,
@@ -1934,14 +1981,14 @@ fn render_now_playing(state: &UiState, s: &Strings, dl: &mut DrawList) {
         });
         dl.push(DrawCmd::Text {
             x: hx + 14.0,
-            y: hy,
+            y: text_center_y(hy_row, hy_h, 12.5),
             size: 12.5,
             bold: false,
             color: TEXT_MUTED,
             text: label.to_string(),
-            max_width: 90.0,
+            max_width: lw + 12.0,
         });
-        hx += (label.chars().count() as f32 * 7.5 + 48.0).max(96.0);
+        hx += 14.0 + lw + hint_gap;
     }
 }
 
@@ -1975,7 +2022,7 @@ fn render_np_icon_btn(
         icon_idx: icon as usize,
     });
     if focused {
-        let lw = label.chars().count() as f32 * 7.2;
+        let lw = measure_text_width(label, 12.5, true);
         dl.push(DrawCmd::Text {
             x: cx - lw * 0.5,
             y: cy + dia * 0.5 + 8.0,
@@ -1983,7 +2030,7 @@ fn render_np_icon_btn(
             bold: true,
             color: TEXT_PRIMARY,
             text: label.to_string(),
-            max_width: 110.0,
+            max_width: 140.0,
         });
     }
 }
@@ -2077,7 +2124,7 @@ fn render_lyrics(state: &UiState, s: &Strings, dl: &mut DrawList) {
     });
 
     let lx = 416.0;
-    let lw = 800.0;
+    let lw = if state.lyrics_auto_sync { 800.0 } else { 584.0 };
     dl.push(DrawCmd::Text {
         x: lx,
         y: 32.0,
@@ -2145,10 +2192,11 @@ fn render_lyrics(state: &UiState, s: &Strings, dl: &mut DrawList) {
                 color: SPOTIFY_GREEN_BRIGHT,
             });
         }
+        let fsz = if is_active || is_focused { 28.0 } else { 21.0 };
         dl.push(DrawCmd::Text {
             x: lx,
-            y: ly,
-            size: if is_active || is_focused { 28.0 } else { 21.0 },
+            y: if is_focused { text_center_y(ly - 10.0, 50.0, fsz) } else { ly },
+            size: fsz,
             bold: true,
             color: if is_active || is_focused {
                 TEXT_PRIMARY
@@ -2158,6 +2206,22 @@ fn render_lyrics(state: &UiState, s: &Strings, dl: &mut DrawList) {
             text: line.text.clone(),
             max_width: lw - 12.0,
         });
+    }
+
+    // Prominent right-side "Синхронизировать" / "Sync" pill button when auto-sync is paused
+    if !state.lyrics_auto_sync {
+        let sync_focused = state.focus == FocusZone::LyricsSyncButton;
+        push_pill_button(
+            dl,
+            LYRICS_SYNC_BTN_X,
+            LYRICS_SYNC_BTN_Y,
+            LYRICS_SYNC_BTN_W,
+            LYRICS_SYNC_BTN_H,
+            s.lyrics_sync_btn,
+            Some(IconId::Repeat),
+            sync_focused,
+            sync_focused,
+        );
     }
 }
 
@@ -2251,34 +2315,36 @@ fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
         max_width: 400.0,
     });
 
-    // Clean modern tabs: focused gets frosted glass pill + luminous halo (NO double oval+underline!)
-    let tabs: [(LibraryTab, &str); 4] = [
-        (LibraryTab::LikedSongs, s.library_liked_songs),
+    // Clean modern 5-category tabs: Playlists | Liked Songs | Albums | Artists | Podcasts
+    let tabs: [(LibraryTab, &str); 5] = [
         (LibraryTab::Playlists, s.library_playlists),
+        (LibraryTab::LikedSongs, s.library_liked_songs),
         (LibraryTab::Albums, s.library_albums),
         (LibraryTab::Artists, s.library_artists),
+        (LibraryTab::Podcasts, s.library_podcasts),
     ];
     let mut tx = CONTENT_LEFT;
     let tab_y = 82.0;
+    let tab_h = 38.0;
     for (i, &(tab, label)) in tabs.iter().enumerate() {
         let active = state.library_tab == tab;
         let focused = state.focus == FocusZone::LibraryTab(i);
-        let est_w = label.chars().count() as f32 * 8.1;
-        let tw = (est_w + 38.0).clamp(104.0, 192.0);
+        let bold = active || focused;
+        let real_w = measure_text_width(label, 15.5, bold);
+        let tw = (real_w + 36.0).clamp(102.0, 210.0);
 
         if focused {
-            push_glass_surface(dl, tx, tab_y, tw, 38.0, 19.0, SURFACE_FOCUSED, 38);
-            push_focus_halo(dl, tx, tab_y, tw, 38.0, 19.0);
+            push_glass_surface(dl, tx, tab_y, tw, tab_h, 19.0, SURFACE_FOCUSED, 38);
+            push_focus_halo(dl, tx, tab_y, tw, tab_h, 19.0);
         } else if active {
-            push_glass_surface(dl, tx, tab_y, tw, 38.0, 19.0, SPOTIFY_GREEN_DIM, 20);
+            push_glass_surface(dl, tx, tab_y, tw, tab_h, 19.0, SPOTIFY_GREEN_DIM, 20);
         }
 
-        let text_x = tx + ((tw - est_w) * 0.5).max(14.0);
         dl.push(DrawCmd::Text {
-            x: text_x,
-            y: tab_y + 11.0,
+            x: text_center_x(tx, tw, label, 15.5, bold),
+            y: text_center_y(tab_y, tab_h, 15.5),
             size: 15.5,
-            bold: active || focused,
+            bold,
             color: if focused {
                 TEXT_PRIMARY
             } else if active {
@@ -2287,7 +2353,7 @@ fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
                 TEXT_SECONDARY
             },
             text: label.to_string(),
-            max_width: tw - 20.0,
+            max_width: tw - 16.0,
         });
 
         // Sleek emerald underline ONLY when active and NOT focused (zero double-border clutter!)
@@ -2346,19 +2412,27 @@ fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
         return;
     }
 
-    // Playlists / Albums / Artists: 5-column rounded flagship artwork grid
-    let cards: Vec<(String, String, Option<String>)> = match state.library_tab {
-        LibraryTab::Playlists => state
-            .playlists
-            .iter()
-            .map(|p| {
-                (
+    // Playlists / Albums / Artists / Podcasts: clean isolated 5-column rounded artwork grid
+    // On Playlists tab, card 0 is the dedicated Liked Songs hero card followed by user playlists.
+    let cards: Vec<(String, String, Option<String>, bool)> = match state.library_tab {
+        LibraryTab::Playlists => {
+            let mut out = Vec::with_capacity(1 + state.playlists.len());
+            out.push((
+                s.library_liked_songs.to_string(),
+                format!("{} {}", state.liked_tracks.len(), s.detail_tracks_count),
+                None,
+                true,
+            ));
+            for p in &state.playlists {
+                out.push((
                     p.name.clone(),
-                    format!("Playlist · {} songs", p.total_tracks),
+                    format!("{} {}", p.total_tracks, s.detail_tracks_count),
                     p.best_image_url().map(|u| u.to_string()),
-                )
-            })
-            .collect(),
+                    false,
+                ));
+            }
+            out
+        }
         LibraryTab::Albums => state
             .albums
             .iter()
@@ -2367,13 +2441,26 @@ fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
                     a.name.clone(),
                     a.year().unwrap_or("Album").to_string(),
                     a.best_image_url().map(|u| u.to_string()),
+                    false,
                 )
             })
             .collect(),
         LibraryTab::Artists => state
             .artists
             .iter()
-            .map(|a| (a.name.clone(), "Artist".to_string(), None))
+            .map(|a| (a.name.clone(), s.library_artists.to_string(), None, false))
+            .collect(),
+        LibraryTab::Podcasts => state
+            .shows
+            .iter()
+            .map(|sh| {
+                (
+                    sh.name.clone(),
+                    sh.publisher.clone(),
+                    sh.best_image_url().map(|u| u.to_string()),
+                    false,
+                )
+            })
             .collect(),
         LibraryTab::LikedSongs => Vec::new(),
     };
@@ -2397,7 +2484,7 @@ fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
     let row_step = 282.0;
     let is_artist = state.library_tab == LibraryTab::Artists;
 
-    for (idx, (title, subtitle, img_url)) in cards.iter().enumerate() {
+    for (idx, (title, subtitle, img_url, is_liked_hero)) in cards.iter().enumerate() {
         let col = idx % 5;
         let row = idx / 5;
         let focused = state.focus == FocusZone::LibraryItem(idx);
@@ -2411,18 +2498,23 @@ fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
         }
         let rad = if is_artist { sz * 0.5 } else { 10.0 };
 
-        push_cover_art(
-            dl,
-            cx,
-            cy,
-            sz,
-            sz,
-            rad,
-            accent_from_str(title),
-            title,
-            img_url.as_deref(),
-            true,
-        );
+        if *is_liked_hero {
+            push_soft_shadow(dl, cx, cy, sz, sz, rad, 12.0, 155);
+            push_liked_songs_art(dl, cx, cy, sz, sz, rad);
+        } else {
+            push_cover_art(
+                dl,
+                cx,
+                cy,
+                sz,
+                sz,
+                rad,
+                accent_from_str(title),
+                title,
+                img_url.as_deref(),
+                true,
+            );
+        }
         if focused {
             push_focus_halo(dl, cx, cy, sz, sz, rad);
             if !is_artist {
@@ -2551,7 +2643,7 @@ fn render_search(state: &UiState, s: &Strings, dl: &mut DrawList) {
     for (i, &(filt, lbl)) in filter_labels.iter().enumerate() {
         let active = state.search_filter == filt;
         let focused = state.focus == FocusZone::SearchFilter(i);
-        let fw = (lbl.chars().count() as f32 * 8.8 + 36.0).clamp(68.0, 128.0);
+        let fw = (measure_text_width(lbl, 14.0, true) + 34.0).clamp(62.0, 140.0);
         push_pill_button(dl, fx, 94.0, fw, 34.0, lbl, None, active, focused);
         fx += fw + 10.0;
     }
@@ -2674,16 +2766,14 @@ fn render_kb_key(
         push_focus_halo(dl, x, y, w, h, 8.0);
     }
     let font_sz = if label.chars().count() > 2 { 13.5 } else { 17.5 };
-    let approx_w = label.chars().count() as f32 * font_sz * 0.56;
-    let tx = (x + (w - approx_w) * 0.5).max(x + 6.0);
     dl.push(DrawCmd::Text {
-        x: tx,
-        y: y + (h - font_sz) * 0.5 - 1.0,
+        x: text_center_x(x, w, label, font_sz, true),
+        y: text_center_y(y, h, font_sz),
         size: font_sz,
         bold: true,
         color: fg,
         text: label.to_string(),
-        max_width: w - 10.0,
+        max_width: w - 8.0,
     });
 }
 

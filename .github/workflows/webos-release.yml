@@ -66,7 +66,7 @@ jobs:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER: /home/runner/webos-sdk/bin/arm-webos-linux-gnueabi-gcc
           CC_armv7_unknown_linux_gnueabi: /home/runner/webos-sdk/bin/arm-webos-linux-gnueabi-gcc
           AR_armv7_unknown_linux_gnueabi: /home/runner/webos-sdk/bin/arm-webos-linux-gnueabi-ar
-          RUSTFLAGS: "-C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib"
+          RUSTFLAGS: "-C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib --cfg getrandom_backend=\"custom\""
         run: |
           umask 022
           cargo build --release --target armv7-unknown-linux-gnueabi --bin spotirust --features native-playback

@@ -621,11 +621,15 @@ pub struct PairingResult {
     pub code_verifier: String,
 }
 
+/// Callback returning current runtime/error log text for the local TV diagnostics web UI.
+pub type LogProvider = Arc<dyn Fn() -> String + Send + Sync>;
+
 struct PairingSharedState {
     pkce: PkceSession,
     client_id: String,
     redirect_uri: String,
     port: u16,
+    log_provider: Option<LogProvider>,
 }
 
 struct WorkerGuard(Arc<AtomicUsize>);
@@ -677,6 +681,7 @@ impl TvPairingServer {
             client_id: initial_client_id.unwrap_or("").trim().to_string(),
             redirect_uri: format!("http://127.0.0.1:{}{REDIRECT_PATH}", actual_port),
             port: actual_port,
+            log_provider: None,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
@@ -700,6 +705,12 @@ impl TvPairingServer {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Attaches a live log provider rendered on `GET /` and served raw at `GET /logs`.
+    pub fn set_log_provider(&self, provider: LogProvider) {
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.log_provider = Some(provider);
     }
 
     pub fn pkce(&self) -> PkceSession {
@@ -920,18 +931,48 @@ fn handle_pairing_connection(
 
     match path {
         "/" => {
-            let (prefill_cid, port, pkce_state) = {
+            let (prefill_cid, port, pkce_state, provider) = {
                 let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                (guard.client_id.clone(), guard.port, guard.pkce.state.clone())
+                (
+                    guard.client_id.clone(),
+                    guard.port,
+                    guard.pkce.state.clone(),
+                    guard.log_provider.clone(),
+                )
+            };
+            let logs_raw = provider.map(|f| f()).unwrap_or_default();
+            let logs_text = if logs_raw.trim().is_empty() {
+                "Логи пока пусты.".to_string()
+            } else {
+                logs_raw
             };
             let callback_hint = format!("http://127.0.0.1:{}{REDIRECT_PATH}", port);
-            let html = render_pairing_page(&prefill_cid, &callback_hint, &pkce_state);
+            let html = render_pairing_page(&prefill_cid, &callback_hint, &pkce_state, &logs_text);
             write_http_response(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
                 None,
                 &html,
+            )
+        }
+        "/logs" => {
+            let provider = {
+                let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.log_provider.clone()
+            };
+            let logs_raw = provider.map(|f| f()).unwrap_or_default();
+            let body = if logs_raw.trim().is_empty() {
+                "Логи пока пусты.".to_string()
+            } else {
+                logs_raw
+            };
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                None,
+                &body,
             )
         }
         "/start" => {
@@ -1322,10 +1363,16 @@ fn html_escape(input: &str) -> String {
     out
 }
 
-fn render_pairing_page(prefill_client_id: &str, callback_hint: &str, csrf_state: &str) -> String {
+fn render_pairing_page(
+    prefill_client_id: &str,
+    callback_hint: &str,
+    csrf_state: &str,
+    initial_logs: &str,
+) -> String {
     let escaped_cid = html_escape(prefill_client_id);
     let escaped_cb = html_escape(callback_hint);
     let escaped_state = html_escape(csrf_state);
+    let escaped_logs = html_escape(initial_logs);
     format!(
         r#"<!DOCTYPE html>
 <html lang="ru">
@@ -1334,15 +1381,21 @@ fn render_pairing_page(prefill_client_id: &str, callback_hint: &str, csrf_state:
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SpotiRust TV — Вход через Spotify</title>
 <style>
-body{{margin:0;background:#121212;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px;box-sizing:border-box}}
-.card{{background:#181818;border-radius:16px;padding:28px;max-width:420px;width:100%;box-shadow:0 12px 32px rgba(0,0,0,.6)}}
+body{{margin:0;background:#121212;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;min-height:100vh;padding:20px;box-sizing:border-box;gap:18px}}
+.card{{background:#181818;border-radius:16px;padding:28px;max-width:560px;width:100%;box-sizing:border-box;box-shadow:0 12px 32px rgba(0,0,0,.6)}}
 h1{{margin:0 0 8px;font-size:24px;color:#1DB954}}
+h2{{margin:0 0 10px;font-size:16px;color:#E6E8EE}}
 p{{color:#B3B3B3;font-size:14px;line-height:1.5;margin:0 0 18px}}
 label{{display:block;font-size:13px;color:#E0E0E0;margin-bottom:6px;font-weight:600}}
 input{{width:100%;padding:12px 14px;border-radius:8px;border:1px solid #333;background:#242424;color:#fff;font-size:15px;box-sizing:border-box;margin-bottom:16px}}
 button{{width:100%;padding:14px;border:none;border-radius:999px;background:#1DB954;color:#000;font-weight:700;font-size:16px;cursor:pointer}}
 .hint{{font-size:12px;color:#888;margin-top:16px;word-break:break-all}}
 code{{color:#1DB954}}
+.logs-header{{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap}}
+.logs-actions{{display:flex;gap:8px}}
+.btn-sm{{width:auto;padding:7px 14px;border-radius:8px;background:#24262E;color:#E6E8EE;border:1px solid #3A3D4A;font-size:13px;font-weight:600;cursor:pointer}}
+.btn-sm:hover{{background:#2F323E}}
+#tv-logs{{margin:0;padding:14px;max-height:360px;overflow:auto;background:#0D0E12;color:#D6DCE8;border:1px solid #262934;border-radius:10px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word}}
 </style>
 </head>
 <body>
@@ -1364,9 +1417,35 @@ code{{color:#1DB954}}
 </form>
 <div class="hint">Redirect URI для Spotify Dashboard:<br><code>{1}</code></div>
 </div>
+<div class="card">
+<div class="logs-header">
+<h2>Логи ошибок и работы ТВ</h2>
+<div class="logs-actions">
+<button type="button" class="btn-sm" onclick="refreshTvLogs(true)">Обновить</button>
+<button type="button" class="btn-sm" onclick="navigator.clipboard?.writeText(document.getElementById('tv-logs').textContent)">Копировать</button>
+</div>
+</div>
+<pre id="tv-logs">{3}</pre>
+</div>
+<script>
+function refreshTvLogs(forceScroll) {{
+  var el = document.getElementById('tv-logs');
+  if (!el) return;
+  var atBottom = forceScroll || (el.scrollHeight - el.scrollTop - el.clientHeight < 24);
+  fetch('/logs', {{ cache: 'no-store' }}).then(function(r) {{
+    return r.ok ? r.text() : null;
+  }}).then(function(t) {{
+    if (t !== null) {{
+      el.textContent = t;
+      if (atBottom) el.scrollTop = el.scrollHeight;
+    }}
+  }}).catch(function() {{}});
+}}
+setInterval(function() {{ refreshTvLogs(false); }}, 3000);
+</script>
 </body>
 </html>"#,
-        escaped_cid, escaped_cb, escaped_state
+        escaped_cid, escaped_cb, escaped_state, escaped_logs
     )
 }
 
@@ -1388,6 +1467,7 @@ p{color:#B3B3B3;margin:0;line-height:1.5}
 <div class="card">
 <h1>Подключено!</h1>
 <p>Авторизация передана на телевизор LG webOS. Можно закрыть эту вкладку.</p>
+<p style="margin-top:16px"><a href="/" style="color:#1DB954;text-decoration:none;font-size:14px">Вернуться на страницу настройки и логов</a></p>
 </div>
 </body>
 </html>"#
@@ -1835,5 +1915,33 @@ mod tests {
         assert_eq!(delivered.code, "CODE_FRAG");
 
         server.stop();
+    }
+    #[test]
+    fn test_pairing_server_logs_endpoint_and_root_html_section() {
+        let (mut srv, _rx) = TvPairingServer::start(0, None).unwrap();
+        srv.set_log_provider(Arc::new(|| {
+            "[+   0.100] [BOOT] TV ready
+[+   0.250] [NATIVE] <connected> & ok".to_string()
+        }));
+        let port = srv.port();
+
+        let root_resp = http_get_raw(port, "/");
+        assert!(root_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(root_resp.contains("Логи ошибок и работы ТВ"));
+        assert!(root_resp.contains(r#"<pre id="tv-logs">"#));
+        assert!(root_resp.contains("&lt;connected&gt; &amp; ok"));
+        // Verify logs section appears after the Redirect URI hint at the bottom
+        let hint_idx = root_resp.find("Redirect URI для Spotify Dashboard").unwrap();
+        let logs_idx = root_resp.find("Логи ошибок и работы ТВ").unwrap();
+        assert!(logs_idx > hint_idx);
+
+        let logs_resp = http_get_raw(port, "/logs");
+        assert!(logs_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(logs_resp.contains("text/plain; charset=utf-8"));
+        assert!(logs_resp.contains("Cache-Control: no-store"));
+        assert!(logs_resp.contains("[+   0.100] [BOOT] TV ready"));
+        assert!(logs_resp.contains("[+   0.250] [NATIVE] <connected> & ok"));
+
+        srv.stop();
     }
 }

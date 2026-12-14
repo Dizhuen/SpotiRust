@@ -86,22 +86,25 @@ pub enum LibraryTab {
     LikedSongs,
     Albums,
     Artists,
+    Podcasts,
 }
 
 impl LibraryTab {
-    pub const ALL: [LibraryTab; 4] = [
-        LibraryTab::LikedSongs,
+    pub const ALL: [LibraryTab; 5] = [
         LibraryTab::Playlists,
+        LibraryTab::LikedSongs,
         LibraryTab::Albums,
         LibraryTab::Artists,
+        LibraryTab::Podcasts,
     ];
 
     pub fn index(self) -> usize {
         match self {
-            LibraryTab::LikedSongs => 0,
-            LibraryTab::Playlists => 1,
+            LibraryTab::Playlists => 0,
+            LibraryTab::LikedSongs => 1,
             LibraryTab::Albums => 2,
             LibraryTab::Artists => 3,
+            LibraryTab::Podcasts => 4,
         }
     }
 }
@@ -189,6 +192,7 @@ pub enum FocusZone {
     NowPlayingAction(usize),
     /// Lyrics line index.
     LyricsLine(usize),
+    LyricsSyncButton,
     /// Queue track row index.
     QueueTrack(usize),
     /// Library top filter tab (`0..4`).
@@ -275,6 +279,9 @@ pub struct UiState {
     pub playback: PlaybackState,
     pub collection_detail: CollectionDetailState,
     pub lyrics: Lyrics,
+    pub lyrics_auto_sync: bool,
+    pub lyrics_active_index: Option<usize>,
+    lyrics_last_track_id: String,
     pub queue_up_next: Vec<Track>,
     pub library_tab: LibraryTab,
     pub liked_tracks: Vec<Track>,
@@ -324,8 +331,11 @@ impl UiState {
             playback: PlaybackState::default(),
             collection_detail: CollectionDetailState::default(),
             lyrics: Lyrics::default(),
+            lyrics_auto_sync: true,
+            lyrics_active_index: None,
+            lyrics_last_track_id: String::new(),
             queue_up_next: Vec::new(),
-            library_tab: LibraryTab::LikedSongs,
+            library_tab: LibraryTab::Playlists,
             liked_tracks: Vec::new(),
             playlists: Vec::new(),
             albums: Vec::new(),
@@ -388,6 +398,10 @@ impl UiState {
             self.focus = Self::default_focus_for(next);
             self.scroll_y = 0.0;
             self.target_scroll_y = 0.0;
+            if next == ScreenId::Lyrics {
+                self.lyrics_auto_sync = true;
+                self.sync_lyrics_viewport();
+            }
         }
     }
 
@@ -459,8 +473,60 @@ impl UiState {
         self.offline = offline;
     }
 
-    /// Smoothly advances vertical scroll and collapsible rail width interpolation.
+    /// Replaces loaded lyrics and re-enables live auto-sync.
+    pub fn set_lyrics(&mut self, lyrics: Lyrics) {
+        self.lyrics_last_track_id = lyrics.track_id.clone();
+        self.lyrics = lyrics;
+        self.lyrics_auto_sync = true;
+        self.lyrics_active_index = self.active_lyric_index();
+        self.sync_lyrics_viewport();
+    }
+
+    /// Returns the currently active synced lyric line index for `playback.progress_ms`.
+    pub fn active_lyric_index(&self) -> Option<usize> {
+        self.lyrics
+            .lines
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, l)| {
+                l.start_ms
+                    .map(|ms| ms <= self.playback.progress_ms)
+                    .unwrap_or(false)
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// Advances synced lyrics tracking when `lyrics_auto_sync` is active and resets on track change.
+    pub fn sync_lyrics_viewport(&mut self) {
+        let cur_track_id = self
+            .playback
+            .track
+            .as_ref()
+            .map(|t| t.id.as_str())
+            .filter(|id| !id.is_empty())
+            .unwrap_or(self.lyrics.track_id.as_str());
+        if !cur_track_id.is_empty() && cur_track_id != self.lyrics_last_track_id {
+            self.lyrics_last_track_id = cur_track_id.to_string();
+            self.lyrics_auto_sync = true;
+        }
+        if !self.lyrics_auto_sync || self.lyrics.lines.is_empty() {
+            return;
+        }
+        if let Some(active_idx) = self.active_lyric_index() {
+            self.lyrics_active_index = Some(active_idx);
+            if self.screen == ScreenId::Lyrics {
+                if matches!(self.focus, FocusZone::LyricsLine(_)) {
+                    self.focus = FocusZone::LyricsLine(active_idx);
+                }
+                self.target_scroll_y = (active_idx as f32 * 64.0 - 180.0).max(0.0);
+            }
+        }
+    }
+
+    /// Smoothly advances vertical scroll, lyrics auto-sync, and collapsible rail width interpolation.
     pub fn tick(&mut self, dt_secs: f32) {
+        self.sync_lyrics_viewport();
         let alpha = (dt_secs * 14.0).clamp(0.05, 1.0);
         self.scroll_y += (self.target_scroll_y - self.scroll_y) * alpha;
         if (self.target_scroll_y - self.scroll_y).abs() < 0.5 {
@@ -687,10 +753,11 @@ impl UiState {
 
     pub fn library_item_count(&self) -> usize {
         match self.library_tab {
-            LibraryTab::Playlists => self.playlists.len(),
+            LibraryTab::Playlists => 1 + self.playlists.len(),
             LibraryTab::LikedSongs => self.liked_tracks.len(),
             LibraryTab::Albums => self.albums.len(),
             LibraryTab::Artists => self.artists.len(),
+            LibraryTab::Podcasts => self.shows.len(),
         }
     }
 
@@ -790,6 +857,9 @@ impl UiState {
                 actions.push(UiAction::Quit);
             }
             PlatformEvent::Wheel(delta) => {
+                if self.screen == ScreenId::Lyrics {
+                    self.lyrics_auto_sync = false;
+                }
                 let step = -delta as f32 * 48.0;
                 self.target_scroll_y = (self.target_scroll_y + step).clamp(0.0, 1200.0);
             }
@@ -828,6 +898,21 @@ impl UiState {
         {
             self.navigate(ScreenId::NowPlaying);
             actions.push(UiAction::Navigate(ScreenId::NowPlaying));
+            return;
+        }
+        // Click on Lyrics right-side Sync button when manual scroll paused auto-sync
+        if self.screen == ScreenId::Lyrics
+            && !self.lyrics_auto_sync
+            && x >= crate::theme::LYRICS_SYNC_BTN_X
+            && x <= crate::theme::LYRICS_SYNC_BTN_X + crate::theme::LYRICS_SYNC_BTN_W
+            && y >= crate::theme::LYRICS_SYNC_BTN_Y
+            && y <= crate::theme::LYRICS_SYNC_BTN_Y + crate::theme::LYRICS_SYNC_BTN_H
+        {
+            self.lyrics_auto_sync = true;
+            let active = self.active_lyric_index().unwrap_or(0);
+            self.lyrics_active_index = Some(active);
+            self.focus = FocusZone::LyricsLine(active);
+            self.target_scroll_y = (active as f32 * 64.0 - 180.0).max(0.0);
         }
     }
 
@@ -1109,9 +1194,31 @@ impl UiState {
                 });
             }
             ContentKind::LikedSongs => {
-                self.library_tab = LibraryTab::LikedSongs;
-                self.navigate(ScreenId::Library);
-                actions.push(UiAction::Navigate(ScreenId::Library));
+                let uri = "spotify:collection:tracks".to_string();
+                let title = card.title.clone();
+                let subtitle = if card.subtitle.is_empty() {
+                    format!("{} tracks", self.liked_tracks.len())
+                } else {
+                    card.subtitle.clone()
+                };
+                self.open_collection(
+                    uri.clone(),
+                    title.clone(),
+                    subtitle.clone(),
+                    String::new(),
+                    ContentKind::Playlist,
+                );
+                if !self.liked_tracks.is_empty() {
+                    self.collection_detail.tracks = self.liked_tracks.clone();
+                    self.collection_detail.loading = false;
+                }
+                actions.push(UiAction::OpenCollection {
+                    uri,
+                    title,
+                    subtitle,
+                    image_url: String::new(),
+                    kind: ContentKind::Playlist,
+                });
             }
             _ => {
                 actions.push(UiAction::PlayUri(card.uri.clone()));
@@ -1294,13 +1401,41 @@ impl UiState {
         if len == 0 {
             return;
         }
-        let idx = match self.focus {
-            FocusZone::LyricsLine(i) => i,
-            _ => 0,
-        };
-        match key {
-            RemoteKey::Up if idx > 0 => self.focus = FocusZone::LyricsLine(idx - 1),
-            RemoteKey::Down if idx + 1 < len => self.focus = FocusZone::LyricsLine(idx + 1),
+        match (self.focus, key) {
+            (FocusZone::LyricsSyncButton, RemoteKey::Left) => {
+                let target = self
+                    .lyrics_active_index
+                    .or_else(|| self.active_lyric_index())
+                    .unwrap_or(0)
+                    .min(len.saturating_sub(1));
+                self.focus = FocusZone::LyricsLine(target);
+            }
+            (FocusZone::LyricsSyncButton, RemoteKey::Enter) => {
+                self.lyrics_auto_sync = true;
+                let active = self.active_lyric_index().unwrap_or(0).min(len.saturating_sub(1));
+                self.lyrics_active_index = Some(active);
+                self.focus = FocusZone::LyricsLine(active);
+                self.target_scroll_y = (active as f32 * 64.0 - 180.0).max(0.0);
+            }
+            (FocusZone::LyricsLine(idx), RemoteKey::Up) => {
+                self.lyrics_auto_sync = false;
+                if idx > 0 {
+                    let next = idx - 1;
+                    self.lyrics_active_index = Some(next);
+                    self.focus = FocusZone::LyricsLine(next);
+                }
+            }
+            (FocusZone::LyricsLine(idx), RemoteKey::Down) => {
+                self.lyrics_auto_sync = false;
+                if idx + 1 < len {
+                    let next = idx + 1;
+                    self.lyrics_active_index = Some(next);
+                    self.focus = FocusZone::LyricsLine(next);
+                }
+            }
+            (FocusZone::LyricsLine(_), RemoteKey::Right) if !self.lyrics_auto_sync => {
+                self.focus = FocusZone::LyricsSyncButton;
+            }
             _ => {}
         }
     }
@@ -1336,6 +1471,7 @@ impl UiState {
                     let next = t - 1;
                     self.library_tab = LibraryTab::ALL[next];
                     self.focus = FocusZone::LibraryTab(next);
+                    self.scroll_y = 0.0;
                     self.target_scroll_y = 0.0;
                 } else {
                     self.focus_rail();
@@ -1346,6 +1482,7 @@ impl UiState {
                     let next = t + 1;
                     self.library_tab = LibraryTab::ALL[next];
                     self.focus = FocusZone::LibraryTab(next);
+                    self.scroll_y = 0.0;
                     self.target_scroll_y = 0.0;
                 }
             }
@@ -1397,7 +1534,29 @@ impl UiState {
             (FocusZone::LibraryItem(idx), RemoteKey::Enter) => {
                 match self.library_tab {
                     LibraryTab::Playlists => {
-                        if let Some(pl) = self.playlists.get(idx).cloned() {
+                        if idx == 0 {
+                            let uri = "spotify:collection:tracks".to_string();
+                            let title = "Liked Songs".to_string();
+                            let sub = format!("{} tracks", self.liked_tracks.len());
+                            self.open_collection(
+                                uri.clone(),
+                                title.clone(),
+                                sub.clone(),
+                                String::new(),
+                                ContentKind::Playlist,
+                            );
+                            if !self.liked_tracks.is_empty() {
+                                self.collection_detail.tracks = self.liked_tracks.clone();
+                                self.collection_detail.loading = false;
+                            }
+                            actions.push(UiAction::OpenCollection {
+                                uri,
+                                title,
+                                subtitle: sub,
+                                image_url: String::new(),
+                                kind: ContentKind::Playlist,
+                            });
+                        } else if let Some(pl) = self.playlists.get(idx - 1).cloned() {
                             let img = pl.best_image_url().unwrap_or("").to_string();
                             let sub = format!("{} tracks", pl.total_tracks);
                             self.open_collection(
@@ -1444,6 +1603,11 @@ impl UiState {
                     LibraryTab::Artists => {
                         if let Some(ar) = self.artists.get(idx) {
                             actions.push(UiAction::PlayUri(ar.uri.clone()));
+                        }
+                    }
+                    LibraryTab::Podcasts => {
+                        if let Some(sh) = self.shows.get(idx) {
+                            actions.push(UiAction::PlayUri(sh.uri.clone()));
                         }
                     }
                 }
@@ -2400,5 +2564,90 @@ mod tests {
         let no_nav = st_ptr.handle_event(PlatformEvent::PointerClick { x: 38, y: 156 });
         assert!(no_nav.is_empty());
         assert_eq!(st_ptr.screen, ScreenId::Devices);
+    }
+
+    #[test]
+    fn test_lyrics_auto_sync_manual_pause_and_sync_button_resume() {
+        let mut st = UiState::demo_for_screen(ScreenId::Lyrics);
+        assert!(st.lyrics_auto_sync);
+
+        // Progress at 86_000ms -> line index 2 (start_ms = 82_000)
+        st.playback.progress_ms = 86_000;
+        st.tick(0.05);
+        assert_eq!(st.lyrics_active_index, Some(2));
+        assert_eq!(st.focus, FocusZone::LyricsLine(2));
+
+        // Advance playback to 110_000ms -> line index 3 (start_ms = 106_000)
+        st.playback.progress_ms = 110_000;
+        st.tick(0.05);
+        assert_eq!(st.lyrics_active_index, Some(3));
+        assert_eq!(st.focus, FocusZone::LyricsLine(3));
+
+        // Manual Up pauses auto-sync and moves to line 2
+        st.handle_event(PlatformEvent::Key(RemoteKey::Up));
+        assert!(!st.lyrics_auto_sync);
+        assert_eq!(st.focus, FocusZone::LyricsLine(2));
+
+        // Advancing playback while paused does NOT hijack focus
+        st.playback.progress_ms = 140_000; // line 4 (132_000)
+        st.tick(0.05);
+        assert_eq!(st.focus, FocusZone::LyricsLine(2));
+
+        // Right moves focus to the right-side Sync button
+        st.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(st.focus, FocusZone::LyricsSyncButton);
+
+        // Enter re-enables auto-sync and immediately snaps to active line 4
+        st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert!(st.lyrics_auto_sync);
+        assert_eq!(st.lyrics_active_index, Some(4));
+        assert_eq!(st.focus, FocusZone::LyricsLine(4));
+    }
+
+    #[test]
+    fn test_home_liked_songs_opens_collection_detail_and_library_tab_isolation() {
+        // Home Liked Songs shortcut (index 0 in demo_for_screen) opens CollectionDetail directly
+        let mut st = UiState::demo_for_screen(ScreenId::Home);
+        assert_eq!(st.focus, FocusZone::HomeShortcut(0));
+        let acts = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.screen, ScreenId::CollectionDetail);
+        assert_eq!(st.collection_detail.uri, "spotify:collection:tracks");
+        assert!(!st.collection_detail.tracks.is_empty());
+        assert!(matches!(
+            acts.first(),
+            Some(UiAction::OpenCollection { uri, kind: ContentKind::Playlist, .. })
+                if uri == "spotify:collection:tracks"
+        ));
+
+        // Library starts on Playlists tab (tab 0) with Liked Songs hero card at index 0
+        let mut st_lib = UiState::demo_for_screen(ScreenId::Library);
+        assert_eq!(st_lib.library_tab, LibraryTab::Playlists);
+        assert_eq!(st_lib.focus, FocusZone::LibraryTab(0));
+        assert_eq!(st_lib.library_item_count(), 1 + st_lib.playlists.len());
+
+        // Down -> Enter on Playlists item 0 (Liked Songs hero card) opens CollectionDetail
+        st_lib.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        assert_eq!(st_lib.focus, FocusZone::LibraryItem(0));
+        let hero_acts = st_lib.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st_lib.screen, ScreenId::CollectionDetail);
+        assert!(matches!(
+            hero_acts.first(),
+            Some(UiAction::OpenCollection { uri, .. }) if uri == "spotify:collection:tracks"
+        ));
+
+        // Tab switching resets scroll and isolates each category cleanly
+        let mut st_tabs = UiState::demo_for_screen(ScreenId::Library);
+        st_tabs.scroll_y = 120.0;
+        st_tabs.target_scroll_y = 120.0;
+        st_tabs.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(st_tabs.library_tab, LibraryTab::LikedSongs);
+        assert_eq!(st_tabs.focus, FocusZone::LibraryTab(1));
+        assert_eq!(st_tabs.scroll_y, 0.0);
+        assert_eq!(st_tabs.library_item_count(), st_tabs.liked_tracks.len());
+
+        // Liked Songs tab Enter plays the track directly
+        st_tabs.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        let play_acts = st_tabs.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert!(matches!(play_acts.first(), Some(UiAction::PlayUri(_))));
     }
 }

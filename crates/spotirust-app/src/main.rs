@@ -15,6 +15,22 @@ pub unsafe extern "C" fn getauxval(_type: std::os::raw::c_ulong) -> std::os::raw
     0
 }
 
+/// Custom `getrandom 0.3/0.4` backend for LG webOS 3.5 (Linux 3.10 kernel lacks `SYS_getrandom`).
+/// Activated by `--cfg getrandom_backend="custom"` in the ARMv7 webOS CI build.
+#[cfg(all(feature = "native-playback", target_arch = "arm", target_os = "linux"))]
+#[no_mangle]
+unsafe extern "Rust" fn __getrandom_v03_custom(
+    dest: *mut u8,
+    len: usize,
+) -> Result<(), core::num::NonZeroU32> {
+    if len == 0 || dest.is_null() {
+        return Ok(());
+    }
+    let bytes = spotirust_core::crypto::random_bytes(len);
+    core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, len);
+    Ok(())
+}
+
 fn main() {
     tv_log::set_phase(tv_log::PHASE_INIT);
     tv_log::init();

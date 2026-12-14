@@ -53,8 +53,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Bounded 4-thread image decoder pool (JPEG/progressive JPEG/PNG/WebP -> 320px RGBA).
-pub const MAX_IMAGE_DECODERS: usize = 4;
-const MAX_PENDING_IMAGE_JOBS: usize = 128;
+pub const MAX_IMAGE_DECODERS: usize = 6;
+const MAX_PENDING_IMAGE_JOBS: usize = 192;
+const MAX_TEXTURE_UPLOADS_PER_FRAME: usize = 8;
+const ART_CACHE_MAX_FILES: usize = 150;
 const RSS_BUDGET_KB: u64 = 40 * 1024;
 const FRAME_BUDGET_MS: f64 = 16.6;
 
@@ -202,8 +204,48 @@ pub struct ImageDecoderPool {
     workers: Vec<JoinHandle<()>>,
 }
 
+fn art_cache_file_path(cache_dir: &Path, texture_id: u64) -> PathBuf {
+    cache_dir.join(format!("{:016x}.img", texture_id))
+}
+
+fn prune_art_cache(cache_dir: &Path, max_files: usize) {
+    let entries = match std::fs::read_dir(cache_dir) {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("img") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        files.push((mtime, path));
+    }
+    if files.len() <= max_files {
+        return;
+    }
+    files.sort_by_key(|(mtime, _)| *mtime);
+    let remove_count = files.len() - max_files;
+    for (_, path) in files.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 impl ImageDecoderPool {
+    #[cfg(test)]
     pub fn start(http: Option<Arc<HttpClient>>) -> Self {
+        Self::start_with_cache(http, None)
+    }
+
+    pub fn start_with_cache(http: Option<Arc<HttpClient>>, cache_dir: Option<PathBuf>) -> Self {
+        if let Some(ref dir) = cache_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let shared = Arc::new((
             Mutex::new(ImageQueueState {
                 jobs: VecDeque::with_capacity(MAX_PENDING_IMAGE_JOBS),
@@ -219,9 +261,19 @@ impl ImageDecoderPool {
             let pair = Arc::clone(&shared);
             let tx_clone = tx.clone();
             let http_clone = http.clone();
+            let worker_cache = cache_dir.clone();
             let builder = thread::Builder::new().name(format!("img-dec-{}", idx));
-            if let Ok(handle) = builder
-                .spawn(move || loop {
+            if let Ok(handle) = builder.spawn(move || {
+                // Dedicated per-worker HttpClient keeps its own persistent CURL* handle warm
+                // on i.scdn.co (HTTP/1.1 keep-alive / HTTP/2) without contending with API calls.
+                let worker_http: Option<Arc<HttpClient>> = if http_clone.is_some() {
+                    HttpClient::new().ok().map(Arc::new).or(http_clone)
+                } else {
+                    None
+                };
+                let mut disk_writes: u32 = 0;
+
+                loop {
                     let job = {
                         let (lock, cv) = &*pair;
                         let mut guard = match lock.lock() {
@@ -237,7 +289,8 @@ impl ImageDecoderPool {
                         if guard.closed && guard.jobs.is_empty() {
                             return;
                         }
-                        guard.jobs.pop_front()
+                        // LIFO: prioritize the most recently requested (currently visible) covers.
+                        guard.jobs.pop_back()
                     };
 
                     if let Some(job) = job {
@@ -246,10 +299,34 @@ impl ImageDecoderPool {
                             pair: &pair,
                             texture_id: job.texture_id,
                         };
-                        if let Some(ref client) = http_clone {
+
+                        // 1. Fast path: on-disk artwork cache (< 1 ms, zero network I/O).
+                        if let Some(ref dir) = worker_cache {
+                            let cache_path = art_cache_file_path(dir, job.texture_id);
+                            if let Ok(cached_bytes) = std::fs::read(&cache_path) {
+                                if let Some(img) = decode_image_rgba(&cached_bytes, 256, 256) {
+                                    let _ = tx_clone.send((job.texture_id, img));
+                                    continue;
+                                }
+                                let _ = std::fs::remove_file(&cache_path);
+                            }
+                        }
+
+                        // 2. Network fetch over persistent per-worker keep-alive handle.
+                        if let Some(ref client) = worker_http {
                             match client.execute(&HttpRequest::get(&job.url)) {
                                 Ok(resp) if resp.status >= 200 && resp.status < 300 => {
-                                    if let Some(img) = decode_image_rgba(&resp.body, 320, 320) {
+                                    if let Some(img) = decode_image_rgba(&resp.body, 256, 256) {
+                                        if let Some(ref dir) = worker_cache {
+                                            let cache_path =
+                                                art_cache_file_path(dir, job.texture_id);
+                                            if std::fs::write(&cache_path, &resp.body).is_ok() {
+                                                disk_writes = disk_writes.wrapping_add(1);
+                                                if disk_writes % 16 == 0 {
+                                                    prune_art_cache(dir, ART_CACHE_MAX_FILES);
+                                                }
+                                            }
+                                        }
                                         let _ = tx_clone.send((job.texture_id, img));
                                     } else {
                                         tv_log::log_line(
@@ -277,8 +354,8 @@ impl ImageDecoderPool {
                             }
                         }
                     }
-                })
-            {
+                }
+            }) {
                 workers.push(handle);
             }
         }
@@ -313,11 +390,13 @@ impl ImageDecoderPool {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        if guard.closed
-            || guard.in_flight.contains(&texture_id)
-            || guard.jobs.len() >= MAX_PENDING_IMAGE_JOBS
-        {
+        if guard.closed || guard.in_flight.contains(&texture_id) {
             return false;
+        }
+        if guard.jobs.len() >= MAX_PENDING_IMAGE_JOBS {
+            if let Some(evicted) = guard.jobs.pop_front() {
+                guard.in_flight.remove(&evicted.texture_id);
+            }
         }
         guard.in_flight.insert(texture_id);
         guard.jobs.push_back(ImageJob { texture_id, url });
@@ -639,7 +718,9 @@ impl AppWorker {
                                     .strip_prefix("spotify:playlist:")
                                     .or_else(|| uri.rsplit_once(":playlist:").map(|(_, id)| id))
                                     .filter(|id| !id.is_empty());
-                                let res = if let Some(pid) = playlist_id {
+                                let res = if uri == "spotify:collection:tracks" {
+                                    api.fetch_liked_songs(50, 0).map(|p| p.items)
+                                } else if let Some(pid) = playlist_id {
                                     api.get_playlist_tracks(pid, 50, 0).map(|p| p.items)
                                 } else if let Some(aid) =
                                     uri.strip_prefix("spotify:album:").filter(|id| !id.is_empty())
@@ -1293,6 +1374,24 @@ fn dispatch_navigate_lazy_fetch(screen: ScreenId, ui: &UiState, worker: &AppWork
         ScreenId::Devices => worker.send(WorkerCmd::FetchDevices),
         ScreenId::Library => worker.send(WorkerCmd::FetchLibrary),
         ScreenId::Queue => worker.send(WorkerCmd::FetchQueue),
+        ScreenId::Lyrics => {
+            if ui.lyrics.lines.is_empty() {
+                if let Some(ref tr) = ui.playback.track {
+                    let artist_name = tr
+                        .artists
+                        .first()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_default();
+                    worker.send(WorkerCmd::FetchLyrics(LyricsQuery {
+                        track_id: tr.id.clone(),
+                        artist: artist_name,
+                        title: tr.name.clone(),
+                        album: tr.album.name.clone(),
+                        duration_ms: tr.duration_ms,
+                    }));
+                }
+            }
+        }
         ScreenId::Radio => {
             if ui.radio.tracks.is_empty() {
                 worker.send(WorkerCmd::FetchRadio {
@@ -1431,15 +1530,28 @@ pub fn run_tv_app() -> Result<()> {
 
     let mut pairing_server: Option<TvPairingServer> = None;
     let mut pairing_rx = None;
-    if tokens.current_token().is_none() {
+    {
         let initial_cid = if config.client_id.is_empty() {
             None
         } else {
             Some(config.client_id.as_str())
         };
-        if let Ok((srv, rx)) = TvPairingServer::start(8989, initial_cid) {
-            pairing_server = Some(srv);
-            pairing_rx = Some(rx);
+        match TvPairingServer::start(8989, initial_cid) {
+            Ok((srv, rx)) => {
+                srv.set_log_provider(Arc::new(tv_log::recent_lines));
+                tv_log::log_line(
+                    "BOOT",
+                    &format!("Local web diagnostics & setup: http://{}:8989/", lan_ip),
+                );
+                pairing_server = Some(srv);
+                pairing_rx = Some(rx);
+            }
+            Err(err) => {
+                tv_log::log_line(
+                    "BOOT",
+                    &format!("Failed to start local HTTP server on :8989: {}", err),
+                );
+            }
         }
     }
 
@@ -1495,7 +1607,7 @@ pub fn run_tv_app() -> Result<()> {
     let mut logged_first_frame = false;
     let mut logged_tex_uploads: u32 = 0;
 
-    let mut img_pool = ImageDecoderPool::start(http.clone());
+    let mut img_pool = ImageDecoderPool::start_with_cache(http.clone(), Some(config_dir.join("art_cache")));
     let mut worker = AppWorker::start(http, Arc::clone(&tokens), cache_dir);
     if tokens.current_token().is_some() {
         worker.send(WorkerCmd::FetchHomeAndProfile);
@@ -1559,6 +1671,19 @@ pub fn run_tv_app() -> Result<()> {
                                     image_url,
                                     kind,
                                 );
+                                if uri == "spotify:collection:tracks" && !ui.liked_tracks.is_empty()
+                                {
+                                    let liked_snapshot = ui.liked_tracks.clone();
+                                    for tr in &liked_snapshot {
+                                        if let Some(url) = tr.album.best_image_url() {
+                                            enqueue_artwork_url(&surface, &img_pool, url);
+                                        }
+                                    }
+                                    ui.set_collection_tracks(
+                                        "spotify:collection:tracks",
+                                        liked_snapshot,
+                                    );
+                                }
                                 worker.send(WorkerCmd::FetchCollectionTracks { uri });
                             }
                             UiAction::PlayCollectionShuffled(uri) => {
@@ -1871,6 +1996,7 @@ pub fn run_tv_app() -> Result<()> {
                                 };
                                 match TvPairingServer::start(8989, initial_cid) {
                                     Ok((srv, rx)) => {
+                                        srv.set_log_provider(Arc::new(tv_log::recent_lines));
                                         ui.login_pairing_url = srv.pairing_url(&lan_ip);
                                         ui.login_auth_url = ui.login_pairing_url.clone();
                                         ui.client_id_status =
@@ -1911,13 +2037,17 @@ pub fn run_tv_app() -> Result<()> {
                                 ui.connection_status = "Signed out".into();
                                 ui.screen = ScreenId::Login;
                                 ui.focus = UiState::default_focus_for(ScreenId::Login);
-                                if pairing_server.is_none() {
+                                if let Some(ref srv) = pairing_server {
+                                    ui.login_pairing_url = srv.pairing_url(&lan_ip);
+                                    ui.login_auth_url = ui.login_pairing_url.clone();
+                                } else {
                                     let initial_cid = if config.client_id.is_empty() {
                                         None
                                     } else {
                                         Some(config.client_id.as_str())
                                     };
                                     if let Ok((srv, rx)) = TvPairingServer::start(8989, initial_cid) {
+                                        srv.set_log_provider(Arc::new(tv_log::recent_lines));
                                         ui.login_pairing_url = srv.pairing_url(&lan_ip);
                                         ui.login_auth_url = ui.login_pairing_url.clone();
                                         pairing_server = Some(srv);
@@ -2386,10 +2516,7 @@ pub fn run_tv_app() -> Result<()> {
                 WorkerEvent::AuthTokensUpdated(ts) => {
                     ts.apply_to_config(&mut config);
                     let _ = config.save(&config_path);
-                    if let Some(mut srv) = pairing_server.take() {
-                        srv.stop();
-                    }
-                    pairing_rx = None;
+                    // Keep pairing_server alive so http://<TV_IP>:8989/ and /logs stay accessible.
                     ui.screen = ScreenId::Home;
                     ui.focus = UiState::default_focus_for(ScreenId::Home);
                     if NativePlayerHandle::is_supported() {
@@ -2421,17 +2548,23 @@ pub fn run_tv_app() -> Result<()> {
                 WorkerEvent::ApiError(failure) => {
                     let (need_pairing, need_devices) =
                         apply_api_failure(failure, &mut ui, &tokens, t_ms);
-                    if need_pairing && pairing_server.is_none() {
-                        let initial_cid = if config.client_id.is_empty() {
-                            None
-                        } else {
-                            Some(config.client_id.as_str())
-                        };
-                        if let Ok((srv, rx)) = TvPairingServer::start(8989, initial_cid) {
+                    if need_pairing {
+                        if let Some(ref srv) = pairing_server {
                             ui.login_pairing_url = srv.pairing_url(&lan_ip);
                             ui.login_auth_url = ui.login_pairing_url.clone();
-                            pairing_server = Some(srv);
-                            pairing_rx = Some(rx);
+                        } else {
+                            let initial_cid = if config.client_id.is_empty() {
+                                None
+                            } else {
+                                Some(config.client_id.as_str())
+                            };
+                            if let Ok((srv, rx)) = TvPairingServer::start(8989, initial_cid) {
+                                srv.set_log_provider(Arc::new(tv_log::recent_lines));
+                                ui.login_pairing_url = srv.pairing_url(&lan_ip);
+                                ui.login_auth_url = ui.login_pairing_url.clone();
+                                pairing_server = Some(srv);
+                                pairing_rx = Some(rx);
+                            }
                         }
                     }
                     if need_devices {
@@ -2441,7 +2574,13 @@ pub fn run_tv_app() -> Result<()> {
             }
         }
         tv_log::set_phase(tv_log::PHASE_TEXTURE_UPLOAD);
-        while let Some((tid, img)) = img_pool.try_recv_decoded() {
+        let mut frame_uploads = 0usize;
+        while frame_uploads < MAX_TEXTURE_UPLOADS_PER_FRAME {
+            let (tid, img) = match img_pool.try_recv_decoded() {
+                Some(pair) => pair,
+                None => break,
+            };
+            frame_uploads += 1;
             if logged_tex_uploads < 10 {
                 logged_tex_uploads += 1;
                 tv_log::log_line(
@@ -2521,7 +2660,7 @@ mod tests {
     #[test]
     fn test_image_decoder_pool_capped_at_4_threads_and_clears_in_flight() {
         let mut pool = ImageDecoderPool::start(None);
-        assert_eq!(pool.thread_count(), 4);
+        assert_eq!(pool.thread_count(), MAX_IMAGE_DECODERS);
         assert!(pool.enqueue(12345, "http://127.0.0.1:1/missing.jpg".to_string()));
         thread::sleep(Duration::from_millis(50));
         // RAII InFlightGuard must have cleared the failed job so it can be retried later

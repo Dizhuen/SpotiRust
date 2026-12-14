@@ -19,6 +19,12 @@ pub const TOP_NP_PILL_H: f32 = 54.0;
 pub const TOP_NP_PILL_X: f32 = CONTENT_RIGHT - TOP_NP_PILL_W; // 926.0
 pub const TOP_NP_PILL_Y: f32 = 18.0;
 
+// Lyrics right-side Sync button (shown when user manually scrolls lyrics)
+pub const LYRICS_SYNC_BTN_W: f32 = 224.0;
+pub const LYRICS_SYNC_BTN_H: f32 = 46.0;
+pub const LYRICS_SYNC_BTN_X: f32 = LOGICAL_WIDTH - LYRICS_SYNC_BTN_W - 32.0; // 1024.0
+pub const LYRICS_SYNC_BTN_Y: f32 = 330.0;
+
 // Deep Obsidian Cinema Palette (Flagship TV 2025)
 pub const BG_BASE: Rgba = [0x0E, 0x0E, 0x10, 255]; // #0E0E10 deep obsidian canvas
 pub const BG_CINEMA: Rgba = [0x0A, 0x0B, 0x0E, 255]; // #0A0B0E Now Playing cinema floor

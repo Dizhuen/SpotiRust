@@ -8,6 +8,7 @@
 //!   `<dir>/spotirust_crash.log`: panic hook + POSIX fatal signal crash log.
 //! - Also mirrors lines to `stderr` for SSH / webOS journal visibility.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ pub const CRASH_LOG_PATH: &str = "/tmp/spotirust_crash.log";
 pub const FALLBACK_CRASH_LOG_PATH: &str = "/var/tmp/spotirust_crash.log";
 const MAX_LOG_BYTES: usize = 256 * 1024;
 const MAX_EARLY_BUFFER_BYTES: usize = 32 * 1024;
+const MAX_RING_LINES: usize = 400;
 
 struct LoggerState {
     start: Instant,
@@ -30,6 +32,7 @@ struct LoggerState {
     secondary_path: Option<PathBuf>,
     secondary_crash_path: Option<PathBuf>,
     early_buffer: Vec<u8>,
+    ring: VecDeque<String>,
     written: usize,
 }
 
@@ -156,6 +159,7 @@ pub fn init() {
                 secondary_path: None,
                 secondary_crash_path: None,
                 early_buffer: Vec::new(),
+                ring: VecDeque::with_capacity(MAX_RING_LINES),
                 written: 0,
             });
             msg
@@ -215,6 +219,7 @@ pub fn add_secondary_log_dir(dir: &Path) {
                 secondary_path: None,
                 secondary_crash_path: None,
                 early_buffer: Vec::new(),
+                ring: VecDeque::with_capacity(MAX_RING_LINES),
                 written: 0,
             });
         }
@@ -253,11 +258,15 @@ pub fn add_secondary_log_dir(dir: &Path) {
     }
 }
 
+fn push_ring_line(ring: &mut VecDeque<String>, line: &str) {
+    if ring.len() >= MAX_RING_LINES {
+        ring.pop_front();
+    }
+    ring.push_back(line.trim_end_matches('\n').to_string());
+}
+
 fn write_line_locked(guard: &mut Option<LoggerState>, tag: &str, msg: &str) -> Option<String> {
     if let Some(ref mut state) = *guard {
-        if state.written >= MAX_LOG_BYTES {
-            return None;
-        }
         let elapsed = state.start.elapsed();
         let line = format!(
             "[+{:4}.{:03}] [{}] {}\n",
@@ -266,28 +275,47 @@ fn write_line_locked(guard: &mut Option<LoggerState>, tag: &str, msg: &str) -> O
             tag,
             msg.trim_end()
         );
-        let bytes = line.as_bytes();
-        let mut wrote_any = false;
-        if let Some(ref mut f) = state.primary_file {
-            if f.write_all(bytes).is_ok() {
-                let _ = f.flush();
-                wrote_any = true;
+        push_ring_line(&mut state.ring, &line);
+        if state.written < MAX_LOG_BYTES {
+            let bytes = line.as_bytes();
+            let mut wrote_any = false;
+            if let Some(ref mut f) = state.primary_file {
+                if f.write_all(bytes).is_ok() {
+                    let _ = f.flush();
+                    wrote_any = true;
+                }
             }
-        }
-        if let Some(ref mut sec) = state.secondary_file {
-            if sec.write_all(bytes).is_ok() {
-                let _ = sec.flush();
-                wrote_any = true;
+            if let Some(ref mut sec) = state.secondary_file {
+                if sec.write_all(bytes).is_ok() {
+                    let _ = sec.flush();
+                    wrote_any = true;
+                }
+            } else if state.early_buffer.len().saturating_add(bytes.len()) <= MAX_EARLY_BUFFER_BYTES
+            {
+                state.early_buffer.extend_from_slice(bytes);
             }
-        } else if state.early_buffer.len().saturating_add(bytes.len()) <= MAX_EARLY_BUFFER_BYTES {
-            state.early_buffer.extend_from_slice(bytes);
-        }
-        if wrote_any {
-            state.written = state.written.saturating_add(bytes.len());
+            if wrote_any {
+                state.written = state.written.saturating_add(bytes.len());
+            }
         }
         Some(line)
     } else {
         Some(format!("[+   0.000] [{}] {}\n", tag, msg.trim_end()))
+    }
+}
+
+/// Returns up to the last `MAX_RING_LINES` (400) logged lines joined by `\n`
+/// for live display on the TV local diagnostics page (`http://<TV_IP>:8989/`).
+pub fn recent_lines() -> String {
+    let guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+    match *guard {
+        Some(ref state) => state
+            .ring
+            .iter()
+            .cloned()
+            .collect::<Vec<String>>()
+            .join("\n"),
+        None => String::new(),
     }
 }
 
@@ -429,3 +457,21 @@ mod unix_signals {
 
 #[cfg(unix)]
 use unix_signals::install_signal_handlers;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_lines_captures_logged_lines_and_respects_ring_cap() {
+        init();
+        for i in 0..(MAX_RING_LINES + 25) {
+            log_line("RING_TEST", &format!("entry-{}", i));
+        }
+        let dump = recent_lines();
+        let lines: Vec<&str> = dump.lines().collect();
+        assert_eq!(lines.len(), MAX_RING_LINES);
+        assert!(lines.last().unwrap().contains(&format!("entry-{}", MAX_RING_LINES + 24)));
+        assert!(!dump.contains("entry-0\n"));
+    }
+}

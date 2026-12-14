@@ -1294,7 +1294,56 @@ fn sample_plane(
     plane[(sy * pw + sx).min(plane.len() - 1)]
 }
 
-/// Bilinear RGBA downsampler enforcing `max_dim` (e.g. 256×256) to bound cover-art RAM on webOS 3.5.
+/// Pure-integer fixed-point bilinear RGBA resizer (zero `f32` ops in pixel loop for ARMv7 soft-float).
+fn bilinear_resize_rgba_int(src: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
+    let mut out = vec![255u8; (nw as usize) * (nh as usize) * 4];
+    let max_x = (w - 1) as u64;
+    let max_y = (h - 1) as u64;
+    let x_step: u64 = ((w as u64) << 16) / (nw as u64);
+    let y_step: u64 = ((h as u64) << 16) / (nh as u64);
+    let max_x_fp = max_x << 16;
+    let max_y_fp = max_y << 16;
+
+    // Precompute X source coordinates & 8-bit blend weights once (saves nw * nh divides/shifts).
+    let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(nw as usize);
+    for x in 0..nw {
+        let sx_fp = (((x as u64) * 2 + 1) * x_step / 2)
+            .saturating_sub(1 << 15)
+            .min(max_x_fp);
+        let x0 = (sx_fp >> 16) as usize;
+        let x1 = (x0 + 1).min(max_x as usize);
+        let fx = ((sx_fp >> 8) & 0xFF) as u32;
+        x_lut.push((x0 * 4, x1 * 4, fx));
+    }
+
+    let row_stride = (w as usize) * 4;
+    let dst_stride = (nw as usize) * 4;
+    for y in 0..nh {
+        let sy_fp = (((y as u64) * 2 + 1) * y_step / 2)
+            .saturating_sub(1 << 15)
+            .min(max_y_fp);
+        let y0 = (sy_fp >> 16) as usize;
+        let y1 = (y0 + 1).min(max_y as usize);
+        let fy = ((sy_fp >> 8) & 0xFF) as u32;
+        let inv_fy = 256 - fy;
+        let row0 = &src[y0 * row_stride..(y0 + 1) * row_stride];
+        let row1 = &src[y1 * row_stride..(y1 + 1) * row_stride];
+        let dst_row = &mut out[(y as usize) * dst_stride..((y as usize) + 1) * dst_stride];
+
+        for (x, &(x0_off, x1_off, fx)) in x_lut.iter().enumerate() {
+            let inv_fx = 256 - fx;
+            let d = x * 4;
+            for c in 0..4 {
+                let top = row0[x0_off + c] as u32 * inv_fx + row0[x1_off + c] as u32 * fx;
+                let bot = row1[x0_off + c] as u32 * inv_fx + row1[x1_off + c] as u32 * fx;
+                dst_row[d + c] = ((top * inv_fy + bot * fy + 32_768) >> 16) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Fast integer bilinear RGBA downsampler enforcing `max_dim` (e.g. 256×256) to bound cover-art RAM on webOS 3.5.
 pub fn downsample_rgba(src: &[u8], w: u32, h: u32, max_dim: u32) -> (Vec<u8>, u32, u32) {
     let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
     if w == 0 || h == 0 || max_dim == 0 || src.len() < expected {
@@ -1303,70 +1352,30 @@ pub fn downsample_rgba(src: &[u8], w: u32, h: u32, max_dim: u32) -> (Vec<u8>, u3
     if w <= max_dim && h <= max_dim {
         return (src[..expected].to_vec(), w, h);
     }
-    let scale = (max_dim as f32 / w as f32).min(max_dim as f32 / h as f32);
-    let nw = ((w as f32 * scale).round() as u32).max(1).min(max_dim);
-    let nh = ((h as f32 * scale).round() as u32).max(1).min(max_dim);
-    let mut out = vec![255u8; (nw * nh * 4) as usize];
-    let sx_ratio = w as f32 / nw as f32;
-    let sy_ratio = h as f32 / nh as f32;
-    for y in 0..nh {
-        let sy = ((y as f32 + 0.5) * sy_ratio - 0.5).clamp(0.0, (h - 1) as f32);
-        let y0 = sy.floor() as u32;
-        let y1 = (y0 + 1).min(h - 1);
-        let fy = sy - y0 as f32;
-        for x in 0..nw {
-            let sx = ((x as f32 + 0.5) * sx_ratio - 0.5).clamp(0.0, (w - 1) as f32);
-            let x0 = sx.floor() as u32;
-            let x1 = (x0 + 1).min(w - 1);
-            let fx = sx - x0 as f32;
-            let i00 = ((y0 * w + x0) * 4) as usize;
-            let i10 = ((y0 * w + x1) * 4) as usize;
-            let i01 = ((y1 * w + x0) * 4) as usize;
-            let i11 = ((y1 * w + x1) * 4) as usize;
-            let dst = ((y * nw + x) * 4) as usize;
-            for c in 0..4 {
-                let top = src[i00 + c] as f32 * (1.0 - fx) + src[i10 + c] as f32 * fx;
-                let bot = src[i01 + c] as f32 * (1.0 - fx) + src[i11 + c] as f32 * fx;
-                out[dst + c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
+    let (nw, nh) = if w >= h {
+        let nh = (((h as u64) * (max_dim as u64) + (w as u64 / 2)) / (w as u64))
+            .max(1)
+            .min(max_dim as u64) as u32;
+        (max_dim, nh)
+    } else {
+        let nw = (((w as u64) * (max_dim as u64) + (h as u64 / 2)) / (h as u64))
+            .max(1)
+            .min(max_dim as u64) as u32;
+        (nw, max_dim)
+    };
+    let out = bilinear_resize_rgba_int(&src[..expected], w, h, nw, nh);
     (out, nw, nh)
 }
 
-/// Fast bilinear downscale on an `RgbaImage` bounded by `(max_w, max_h)`.
+/// Fast integer bilinear downscale on an `RgbaImage` bounded by `(max_w, max_h)`.
 pub fn downscale_rgba(img: RgbaImage, max_w: u32, max_h: u32) -> RgbaImage {
     if (img.width <= max_w && img.height <= max_h) || max_w == 0 || max_h == 0 {
         return img;
     }
     let scale = (max_w as f32 / img.width as f32).min(max_h as f32 / img.height as f32);
-    let nw = ((img.width as f32 * scale).round() as u32).max(1);
-    let nh = ((img.height as f32 * scale).round() as u32).max(1);
-    let mut out = vec![255u8; (nw * nh * 4) as usize];
-    let sx_ratio = img.width as f32 / nw as f32;
-    let sy_ratio = img.height as f32 / nh as f32;
-    for y in 0..nh {
-        let sy = ((y as f32 + 0.5) * sy_ratio - 0.5).clamp(0.0, (img.height - 1) as f32);
-        let y0 = sy.floor() as u32;
-        let y1 = (y0 + 1).min(img.height - 1);
-        let fy = sy - y0 as f32;
-        for x in 0..nw {
-            let sx = ((x as f32 + 0.5) * sx_ratio - 0.5).clamp(0.0, (img.width - 1) as f32);
-            let x0 = sx.floor() as u32;
-            let x1 = (x0 + 1).min(img.width - 1);
-            let fx = sx - x0 as f32;
-            let i00 = ((y0 * img.width + x0) * 4) as usize;
-            let i10 = ((y0 * img.width + x1) * 4) as usize;
-            let i01 = ((y1 * img.width + x0) * 4) as usize;
-            let i11 = ((y1 * img.width + x1) * 4) as usize;
-            let dst = ((y * nw + x) * 4) as usize;
-            for c in 0..4 {
-                let top = img.data[i00 + c] as f32 * (1.0 - fx) + img.data[i10 + c] as f32 * fx;
-                let bot = img.data[i01 + c] as f32 * (1.0 - fx) + img.data[i11 + c] as f32 * fx;
-                out[dst + c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
+    let nw = ((img.width as f32 * scale).round() as u32).max(1).min(max_w);
+    let nh = ((img.height as f32 * scale).round() as u32).max(1).min(max_h);
+    let out = bilinear_resize_rgba_int(&img.data, img.width, img.height, nw, nh);
     RgbaImage {
         width: nw,
         height: nh,

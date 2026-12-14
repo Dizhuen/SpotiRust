@@ -73,7 +73,7 @@ impl ArtistProfile {
     }
 
     pub fn best_image_url(&self) -> Option<&str> {
-        self.images.first().map(|img| img.url.as_str())
+        pick_image_url(&self.images, 300)
     }
 
     pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
@@ -94,7 +94,7 @@ pub struct AlbumSummary {
 
 impl AlbumSummary {
     pub fn best_image_url(&self) -> Option<&str> {
-        self.images.first().map(|img| img.url.as_str())
+        pick_image_url(&self.images, 300)
     }
 
     pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
@@ -173,7 +173,7 @@ pub struct PlaylistSummary {
 
 impl PlaylistSummary {
     pub fn best_image_url(&self) -> Option<&str> {
-        self.images.first().map(|img| img.url.as_str())
+        pick_image_url(&self.images, 300)
     }
 
     pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
@@ -194,7 +194,7 @@ pub struct ShowSummary {
 
 impl ShowSummary {
     pub fn best_image_url(&self) -> Option<&str> {
-        self.images.first().map(|img| img.url.as_str())
+        pick_image_url(&self.images, 300)
     }
 
     pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
@@ -235,7 +235,7 @@ impl EpisodeSummary {
     }
 
     pub fn best_image_url(&self) -> Option<&str> {
-        self.images.first().map(|img| img.url.as_str())
+        pick_image_url(&self.images, 300)
     }
 
     pub fn image_for_width(&self, target_width: u32) -> Option<&str> {

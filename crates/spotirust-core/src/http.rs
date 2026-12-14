@@ -21,8 +21,8 @@ pub const DEFAULT_LOW_SPEED_TIME_SECS: i64 = 8;
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 6 * 1024 * 1024;
 pub const MAX_RESPONSE_HEADERS: usize = 128;
 pub const MAX_HEADER_LINE_BYTES: usize = 4096;
-pub const MAX_POOL_HANDLES: usize = 8;
-pub const MAX_IN_FLIGHT: usize = 6;
+pub const MAX_POOL_HANDLES: usize = 12;
+pub const MAX_IN_FLIGHT: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
@@ -816,6 +816,9 @@ impl HttpClient {
             (self.easy_setopt)(curl, 182, 3 as c_long); // CURLOPT_REDIR_PROTOCOLS = CURLPROTO_HTTP | CURLPROTO_HTTPS
             (self.easy_setopt)(curl, 10102, EMPTY_CSTR.as_ptr() as *const c_void); // CURLOPT_ACCEPT_ENCODING
             (self.easy_setopt)(curl, 99, 1 as c_long); // CURLOPT_NOSIGNAL
+            (self.easy_setopt)(curl, 75, 0 as c_long); // CURLOPT_FORBID_REUSE = 0 (keep-alive)
+            (self.easy_setopt)(curl, 84, 4 as c_long); // CURLOPT_HTTP_VERSION = CURL_HTTP_VERSION_2TLS
+            (self.easy_setopt)(curl, 92, 300 as c_long); // CURLOPT_DNS_CACHE_TIMEOUT = 300s
             (self.easy_setopt)(curl, 213, 1 as c_long); // CURLOPT_TCP_KEEPALIVE
             (self.easy_setopt)(curl, 19, DEFAULT_LOW_SPEED_LIMIT_BPS as c_long); // CURLOPT_LOW_SPEED_LIMIT
             (self.easy_setopt)(curl, 20, DEFAULT_LOW_SPEED_TIME_SECS as c_long); // CURLOPT_LOW_SPEED_TIME
