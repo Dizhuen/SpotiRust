@@ -1,4 +1,5 @@
-//! Dynamic `dlopen` FFI bindings for LG webOS 3.5 hardware audio pipelines:
+//! Dynamic `dlopen` FFI bindings for LG webOS 3.5 audio pipelines:
+//! - `libSDL2-2.0.so.0` / `libSDL2.so` (SDL2 PulseAudio PCM16 queue — preferred for PCM16)
 //! - `libNDL_directmedia.so.1` / `libndl-directmedia.so.1` (NDL DirectMedia v1)
 //! - `libstarfish-media-apis.so.1` / `libplayerAPIs.so.1` (StarfishMediaAPIs)
 //!
@@ -94,9 +95,21 @@ impl Default for AudioStreamConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioBackendKind {
+    Sdl2Audio,
     NdlDirectMedia,
     StarfishMediaApis,
     Headless,
+}
+
+impl AudioBackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AudioBackendKind::Sdl2Audio => "SDL2",
+            AudioBackendKind::NdlDirectMedia => "NDL",
+            AudioBackendKind::StarfishMediaApis => "Starfish",
+            AudioBackendKind::Headless => "Headless",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +167,229 @@ pub fn build_starfish_audio_load_json(cfg: &AudioStreamConfig) -> String {
         r#"{{"args":[{{"mediaTransportType":"BUFFERSTREAM","option":{{"appId":"{}","queryPosition":false,"seekMode":"keep-rate","externalStreamingInfo":{{"contents":{{"format":"RAW","provider":"Chrome","codec":{{"audio":"{}"}},"esInfo":{{"pauseAtDecodeTime":false,"seperatedPTS":true,"ptsToDecode":{}}},{}}},"restartStreaming":false,"totalStreamSize":256,"bufferingCtrInfo":{{"preBufferByte":0,"bufferMinLevel":0,"bufferMaxLevel":0,"qBufferLevelAudio":0,"srcBufferLevelAudio":{{"minimum":1024,"maximum":1048576}}}}}},"adaptiveStreaming":{{"audioOnly":true}}}}}}]}}"#,
         cfg.app_id, codec, pts_ns, codec_info
     )
+}
+
+// ============================================================================
+// SDL2 Audio FFI (`libSDL2-2.0.so.0` / `libSDL2.so`) — PCM16 PulseAudio queue
+// ============================================================================
+
+pub const SDL_INIT_AUDIO: u32 = 0x0000_0010;
+pub const SDL_AUDIO_S16LSB: u16 = 0x8010;
+/// ~2.0 seconds of 44100 Hz stereo 16-bit PCM (44100 * 2 * 2 * 2 = 352,800 bytes).
+pub const SDL_MAX_QUEUED_AUDIO_BYTES: u32 = 352_800;
+
+/// Exact C ABI layout of SDL2 `SDL_AudioSpec`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SdlAudioSpec {
+    pub freq: c_int,
+    pub format: u16,
+    pub channels: u8,
+    pub silence: u8,
+    pub samples: u16,
+    pub padding: u16,
+    pub size: u32,
+    pub callback: *const c_void,
+    pub userdata: *mut c_void,
+}
+
+impl SdlAudioSpec {
+    pub fn pcm16(sample_rate: u32, channels: u8, samples: u16) -> Self {
+        Self {
+            freq: sample_rate.max(8_000) as c_int,
+            format: SDL_AUDIO_S16LSB,
+            channels: channels.clamp(1, 2),
+            silence: 0,
+            samples,
+            padding: 0,
+            size: 0,
+            callback: std::ptr::null(),
+            userdata: std::ptr::null_mut(),
+        }
+    }
+}
+
+pub struct Sdl2AudioFfi {
+    _lib: *mut c_void,
+    init_subsystem: unsafe extern "C" fn(u32) -> c_int,
+    open_audio_device: unsafe extern "C" fn(
+        *const c_char,
+        c_int,
+        *const SdlAudioSpec,
+        *mut SdlAudioSpec,
+        c_int,
+    ) -> u32,
+    pause_audio_device: unsafe extern "C" fn(u32, c_int),
+    queue_audio: unsafe extern "C" fn(u32, *const c_void, u32) -> c_int,
+    get_queued_audio_size: unsafe extern "C" fn(u32) -> u32,
+    clear_queued_audio: unsafe extern "C" fn(u32),
+    close_audio_device: unsafe extern "C" fn(u32),
+}
+
+unsafe impl Send for Sdl2AudioFfi {}
+unsafe impl Sync for Sdl2AudioFfi {}
+
+impl Sdl2AudioFfi {
+    #[cfg(unix)]
+    pub fn try_load() -> Option<Self> {
+        unsafe {
+            let mut h = std::ptr::null_mut();
+            for name in ["libSDL2-2.0.so.0", "libSDL2.so"] {
+                if let Ok(c) = CString::new(name) {
+                    h = dlopen(c.as_ptr(), RTLD_LAZY_LOCAL);
+                    if !h.is_null() {
+                        break;
+                    }
+                }
+            }
+            if h.is_null() {
+                return None;
+            }
+            macro_rules! req {
+                ($n:expr, $t:ty) => {{
+                    let cs = CString::new($n).unwrap();
+                    let p = dlsym(h, cs.as_ptr());
+                    if p.is_null() {
+                        dlclose(h);
+                        return None;
+                    }
+                    std::mem::transmute::<*mut c_void, $t>(p)
+                }};
+            }
+            Some(Self {
+                _lib: h,
+                init_subsystem: req!("SDL_InitSubSystem", unsafe extern "C" fn(u32) -> c_int),
+                open_audio_device: req!(
+                    "SDL_OpenAudioDevice",
+                    unsafe extern "C" fn(
+                        *const c_char,
+                        c_int,
+                        *const SdlAudioSpec,
+                        *mut SdlAudioSpec,
+                        c_int,
+                    ) -> u32
+                ),
+                pause_audio_device: req!(
+                    "SDL_PauseAudioDevice",
+                    unsafe extern "C" fn(u32, c_int)
+                ),
+                queue_audio: req!(
+                    "SDL_QueueAudio",
+                    unsafe extern "C" fn(u32, *const c_void, u32) -> c_int
+                ),
+                get_queued_audio_size: req!(
+                    "SDL_GetQueuedAudioSize",
+                    unsafe extern "C" fn(u32) -> u32
+                ),
+                clear_queued_audio: req!("SDL_ClearQueuedAudio", unsafe extern "C" fn(u32)),
+                close_audio_device: req!("SDL_CloseAudioDevice", unsafe extern "C" fn(u32)),
+            })
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn try_load() -> Option<Self> {
+        None
+    }
+}
+
+impl Drop for Sdl2AudioFfi {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self._lib.is_null() {
+            unsafe {
+                let _ = dlclose(self._lib);
+            }
+            self._lib = std::ptr::null_mut();
+        }
+    }
+}
+
+struct Sdl2AudioSession {
+    ffi: Arc<Sdl2AudioFfi>,
+    dev_id: u32,
+}
+
+impl Sdl2AudioSession {
+    fn open(ffi: Arc<Sdl2AudioFfi>, cfg: &AudioStreamConfig) -> Result<Self> {
+        unsafe {
+            if (ffi.init_subsystem)(SDL_INIT_AUDIO) < 0 {
+                return Err(Error::Audio("SDL_InitSubSystem(SDL_INIT_AUDIO) failed".into()));
+            }
+            let desired = SdlAudioSpec::pcm16(cfg.sample_rate, cfg.channels, 2048);
+            let mut obtained = SdlAudioSpec::pcm16(cfg.sample_rate, cfg.channels, 2048);
+            let dev_id = (ffi.open_audio_device)(
+                std::ptr::null(),
+                0,
+                &desired,
+                &mut obtained,
+                0,
+            );
+            if dev_id == 0 {
+                return Err(Error::Audio("SDL_OpenAudioDevice returned 0".into()));
+            }
+            (ffi.pause_audio_device)(dev_id, 1);
+            Ok(Self { ffi, dev_id })
+        }
+    }
+
+    fn play(&self) {
+        unsafe {
+            (self.ffi.pause_audio_device)(self.dev_id, 0);
+        }
+    }
+
+    fn pause(&self) {
+        unsafe {
+            (self.ffi.pause_audio_device)(self.dev_id, 1);
+        }
+    }
+
+    fn flush(&self) {
+        unsafe {
+            (self.ffi.clear_queued_audio)(self.dev_id);
+        }
+    }
+
+    fn feed(&self, bytes: &[u8]) -> Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        unsafe {
+            let queued = (self.ffi.get_queued_audio_size)(self.dev_id);
+            if queued > SDL_MAX_QUEUED_AUDIO_BYTES {
+                return Ok(0);
+            }
+            let rc = (self.ffi.queue_audio)(
+                self.dev_id,
+                bytes.as_ptr() as *const c_void,
+                bytes.len().min(u32::MAX as usize) as u32,
+            );
+            if rc != 0 {
+                return Err(Error::Audio(format!("SDL_QueueAudio failed with rc={}", rc)));
+            }
+        }
+        Ok(bytes.len())
+    }
+}
+
+impl Drop for Sdl2AudioSession {
+    fn drop(&mut self) {
+        if self.dev_id != 0 {
+            unsafe {
+                (self.ffi.clear_queued_audio)(self.dev_id);
+                (self.ffi.close_audio_device)(self.dev_id);
+            }
+            self.dev_id = 0;
+        }
+    }
+}
+
+fn allow_sdl2_audio() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    std::env::var_os("SPOTIRUST_HEADLESS").is_none()
 }
 
 // ============================================================================
@@ -952,11 +1188,12 @@ impl Drop for StarfishAudioSession {
 }
 
 // ============================================================================
-// Unified WebOsAudioEngine (NDL -> Starfish -> Headless)
+// Unified WebOsAudioEngine (SDL2 -> NDL -> Starfish -> Headless)
 // ============================================================================
 
 enum ActiveAudioSession {
     None,
+    Sdl2(Sdl2AudioSession),
     Ndl(NdlAudioSession),
     Starfish(StarfishAudioSession),
     Headless,
@@ -965,6 +1202,7 @@ enum ActiveAudioSession {
 /// High-level LG webOS 3.5 audio FFI controller supporting stream load, feed,
 /// play, pause, seek, volume, focus transitions, pipeline recovery, and unload.
 pub struct WebOsAudioEngine {
+    sdl2_ffi: Option<Arc<Sdl2AudioFfi>>,
     ndl_ffi: Option<Arc<NdlAudioFfi>>,
     starfish_ffi: Option<Arc<StarfishAudioFfi>>,
     session: ActiveAudioSession,
@@ -978,10 +1216,16 @@ pub struct WebOsAudioEngine {
 }
 
 impl WebOsAudioEngine {
-    /// Probes `libNDL_directmedia.so.1` and `libstarfish-media-apis.so.1`,
-    /// falling back safely to headless mode when running on CI/host.
+    /// Probes `libSDL2-2.0.so.0` (when not headless/test), `libNDL_directmedia.so.1`,
+    /// and `libstarfish-media-apis.so.1`, falling back safely to headless mode on CI/host.
     pub fn open_default() -> Self {
+        let sdl2_ffi = if allow_sdl2_audio() {
+            Sdl2AudioFfi::try_load().map(Arc::new)
+        } else {
+            None
+        };
         Self {
+            sdl2_ffi,
             ndl_ffi: NdlAudioFfi::try_load().map(Arc::new),
             starfish_ffi: StarfishAudioFfi::try_load().map(Arc::new),
             session: ActiveAudioSession::None,
@@ -997,6 +1241,7 @@ impl WebOsAudioEngine {
 
     pub fn headless() -> Self {
         Self {
+            sdl2_ffi: None,
             ndl_ffi: None,
             starfish_ffi: None,
             session: ActiveAudioSession::None,
@@ -1011,13 +1256,27 @@ impl WebOsAudioEngine {
     }
 
     pub fn backend_kind(&self) -> AudioBackendKind {
-        if self.ndl_ffi.is_some() {
-            AudioBackendKind::NdlDirectMedia
-        } else if self.starfish_ffi.is_some() {
-            AudioBackendKind::StarfishMediaApis
-        } else {
-            AudioBackendKind::Headless
+        match &self.session {
+            ActiveAudioSession::Sdl2(_) => AudioBackendKind::Sdl2Audio,
+            ActiveAudioSession::Ndl(_) => AudioBackendKind::NdlDirectMedia,
+            ActiveAudioSession::Starfish(_) => AudioBackendKind::StarfishMediaApis,
+            ActiveAudioSession::Headless => AudioBackendKind::Headless,
+            ActiveAudioSession::None => {
+                if self.sdl2_ffi.is_some() {
+                    AudioBackendKind::Sdl2Audio
+                } else if self.ndl_ffi.is_some() {
+                    AudioBackendKind::NdlDirectMedia
+                } else if self.starfish_ffi.is_some() {
+                    AudioBackendKind::StarfishMediaApis
+                } else {
+                    AudioBackendKind::Headless
+                }
+            }
         }
+    }
+
+    pub fn active_backend_name(&self) -> &'static str {
+        self.backend_kind().as_str()
     }
 
     pub fn state(&self) -> AudioState {
@@ -1047,6 +1306,7 @@ impl WebOsAudioEngine {
 
     pub fn has_error(&self) -> bool {
         match &self.session {
+            ActiveAudioSession::Sdl2(_) => false,
             ActiveAudioSession::Ndl(s) => s.is_resource_released(),
             ActiveAudioSession::Starfish(s) => s.has_error(),
             ActiveAudioSession::Headless | ActiveAudioSession::None => false,
@@ -1070,17 +1330,32 @@ impl WebOsAudioEngine {
         self.position_ms = cfg.start_position_ms;
         self.bytes_fed = 0;
 
-        if let Some(ref ndl) = self.ndl_ffi {
-            let sess = NdlAudioSession::open(ndl.clone(), cfg)?;
-            sess.set_volume(self.volume);
-            self.session = ActiveAudioSession::Ndl(sess);
-        } else if let Some(ref sf) = self.starfish_ffi {
-            let mut sess = StarfishAudioSession::open(sf.clone(), cfg)?;
-            sess.set_volume(self.volume);
-            self.session = ActiveAudioSession::Starfish(sess);
-        } else {
-            self.session = ActiveAudioSession::Headless;
+        if cfg.codec == AudioCodec::Pcm16 && allow_sdl2_audio() {
+            if let Some(ref sdl) = self.sdl2_ffi {
+                if let Ok(sess) = Sdl2AudioSession::open(sdl.clone(), cfg) {
+                    self.session = ActiveAudioSession::Sdl2(sess);
+                    self.state = AudioState::Loaded;
+                    return Ok(());
+                }
+            }
         }
+        if let Some(ref ndl) = self.ndl_ffi {
+            if let Ok(sess) = NdlAudioSession::open(ndl.clone(), cfg) {
+                sess.set_volume(self.volume);
+                self.session = ActiveAudioSession::Ndl(sess);
+                self.state = AudioState::Loaded;
+                return Ok(());
+            }
+        }
+        if let Some(ref sf) = self.starfish_ffi {
+            if let Ok(mut sess) = StarfishAudioSession::open(sf.clone(), cfg) {
+                sess.set_volume(self.volume);
+                self.session = ActiveAudioSession::Starfish(sess);
+                self.state = AudioState::Loaded;
+                return Ok(());
+            }
+        }
+        self.session = ActiveAudioSession::Headless;
         self.state = AudioState::Loaded;
         Ok(())
     }
@@ -1110,6 +1385,7 @@ impl WebOsAudioEngine {
             self.pause()?;
         }
         match &mut self.session {
+            ActiveAudioSession::Sdl2(_) => {}
             ActiveAudioSession::Ndl(s) => s.set_app_state(1),
             ActiveAudioSession::Starfish(s) => s.notify_background(),
             ActiveAudioSession::Headless | ActiveAudioSession::None => {}
@@ -1119,6 +1395,7 @@ impl WebOsAudioEngine {
 
     pub fn on_focus_gained(&mut self) -> Result<()> {
         match &mut self.session {
+            ActiveAudioSession::Sdl2(_) => {}
             ActiveAudioSession::Ndl(s) => s.set_app_state(0),
             ActiveAudioSession::Starfish(s) => s.notify_foreground(),
             ActiveAudioSession::Headless | ActiveAudioSession::None => {}
@@ -1135,6 +1412,13 @@ impl WebOsAudioEngine {
 
     pub fn feed(&mut self, data: &[u8], pts_ms: u64) -> Result<bool> {
         let accepted = match &mut self.session {
+            ActiveAudioSession::Sdl2(s) => {
+                if data.is_empty() {
+                    true
+                } else {
+                    s.feed(data)? > 0
+                }
+            }
             ActiveAudioSession::Ndl(s) => s.feed(data)?,
             ActiveAudioSession::Starfish(s) => s.feed(data, pts_ms)?,
             ActiveAudioSession::Headless => true,
@@ -1151,6 +1435,7 @@ impl WebOsAudioEngine {
 
     pub fn play(&mut self) -> Result<()> {
         match &mut self.session {
+            ActiveAudioSession::Sdl2(s) => s.play(),
             ActiveAudioSession::Ndl(s) => s.play(),
             ActiveAudioSession::Starfish(s) => {
                 s.notify_foreground();
@@ -1167,6 +1452,7 @@ impl WebOsAudioEngine {
 
     pub fn pause(&mut self) -> Result<()> {
         match &mut self.session {
+            ActiveAudioSession::Sdl2(s) => s.pause(),
             ActiveAudioSession::Ndl(s) => s.pause(),
             ActiveAudioSession::Starfish(s) => {
                 let _ = s.pause();
@@ -1183,6 +1469,7 @@ impl WebOsAudioEngine {
     pub fn seek_ms(&mut self, position_ms: u64) -> Result<()> {
         let resume_after = self.state == AudioState::Playing;
         match &mut self.session {
+            ActiveAudioSession::Sdl2(s) => s.flush(),
             ActiveAudioSession::Ndl(s) => s.flush(resume_after),
             ActiveAudioSession::Starfish(s) => {
                 let _ = s.seek_ms(position_ms);
@@ -1204,6 +1491,7 @@ impl WebOsAudioEngine {
         };
         self.volume = clamped;
         match &mut self.session {
+            ActiveAudioSession::Sdl2(_) => {}
             ActiveAudioSession::Ndl(s) => s.set_volume(clamped),
             ActiveAudioSession::Starfish(s) => s.set_volume(clamped),
             ActiveAudioSession::Headless | ActiveAudioSession::None => {}
@@ -1364,5 +1652,32 @@ mod tests {
         assert_eq!(SF_LEGACY_STATUS_PTR.load(Ordering::Acquire), 0);
         assert!(acquire_legacy_sf_slot(0x2000));
         release_legacy_sf_slot(0x2000);
+    }
+
+    #[test]
+    fn test_sdl2_audio_spec_abi_layout_and_backend_kind() {
+        // SDL_AudioSpec is 16 bytes of scalar fields + 2 pointers (24 bytes on 32-bit ARM, 32 on 64-bit).
+        let expected_size = 16 + 2 * std::mem::size_of::<*const c_void>();
+        assert_eq!(std::mem::size_of::<SdlAudioSpec>(), expected_size);
+        assert_eq!(SDL_INIT_AUDIO, 0x0000_0010);
+        assert_eq!(SDL_AUDIO_S16LSB, 0x8010);
+        assert_eq!(SDL_MAX_QUEUED_AUDIO_BYTES, 352_800);
+
+        let spec = SdlAudioSpec::pcm16(44_100, 2, 2048);
+        assert_eq!(spec.freq, 44_100);
+        assert_eq!(spec.format, SDL_AUDIO_S16LSB);
+        assert_eq!(spec.channels, 2);
+        assert_eq!(spec.samples, 2048);
+        assert!(spec.callback.is_null());
+        assert!(spec.userdata.is_null());
+
+        assert_eq!(AudioBackendKind::Sdl2Audio.as_str(), "SDL2");
+        assert_eq!(AudioBackendKind::NdlDirectMedia.as_str(), "NDL");
+        assert_eq!(AudioBackendKind::StarfishMediaApis.as_str(), "Starfish");
+        assert_eq!(AudioBackendKind::Headless.as_str(), "Headless");
+        assert!(!allow_sdl2_audio());
+
+        let engine = WebOsAudioEngine::headless();
+        assert_eq!(engine.active_backend_name(), "Headless");
     }
 }

@@ -12,8 +12,8 @@ use spotirust_audio::{
     HeadlessAudioBackend, WebOsAudioBackend, STALL_THRESHOLD_MS,
 };
 use spotirust_auth::{
-    exchange_code, probe_client_id, ClientIdProbe, PkceSession, TokenManager, TokenSet,
-    TvPairingServer,
+    exchange_code, probe_client_id, ClientIdProbe, PairingGrantKind, PkceSession, TokenManager,
+    TokenSet, TvPairingServer,
 };
 use spotirust_connect::jam::{JamInviteResponder, JamManager};
 use spotirust_connect::zeroconf::{
@@ -468,6 +468,7 @@ enum WorkerCmd {
         liked: bool,
     },
     PlayUri(String),
+    PlayUris(Vec<String>),
     PlayCollectionShuffled(String),
     QueueUri(String),
     TransferDevice(String),
@@ -484,6 +485,12 @@ enum WorkerCmd {
         code: String,
         redirect_uri: String,
         code_verifier: String,
+    },
+    ExchangePlaybackCode {
+        client_id: String,
+        code: String,
+        code_verifier: String,
+        redirect_uri: String,
     },
     Shutdown,
 }
@@ -590,6 +597,7 @@ enum WorkerEvent {
     LyricsLoaded(Lyrics),
     PlaybackPolled(Option<PlaybackState>),
     AuthTokensUpdated(TokenSet),
+    PlaybackTokenReady(String),
     AuthError(String),
     ApiError(ApiFailure),
 }
@@ -856,6 +864,22 @@ impl AppWorker {
                                 );
                             }
                         }
+                        WorkerCmd::PlayUris(uris) => {
+                            if let Some(ref api) = api {
+                                if !uris.is_empty() {
+                                    tv_log::log_line(
+                                        "API",
+                                        &format!("Web API PlayUris count={}", uris.len()),
+                                    );
+                                    run_with_device_fallback(
+                                        api,
+                                        &mut active_device_id,
+                                        &ev_tx,
+                                        |a, dev| a.play_uris(dev, Some(&uris), None, None),
+                                    );
+                                }
+                            }
+                        }
                         WorkerCmd::PlayCollectionShuffled(uri) => {
                             if let Some(ref api) = api {
                                 tv_log::log_line(
@@ -1005,6 +1029,41 @@ impl AppWorker {
                                     }
                                     Err(e) => {
                                         let _ = ev_tx.send(WorkerEvent::AuthError(e.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                        WorkerCmd::ExchangePlaybackCode {
+                            client_id,
+                            code,
+                            code_verifier,
+                            redirect_uri,
+                        } => {
+                            if let Some(ref client) = http {
+                                tv_log::log_line(
+                                    "NATIVE",
+                                    "Exchanging Spotify Playback OAuth code for streaming token",
+                                );
+                                match exchange_code(
+                                    client.as_ref(),
+                                    &client_id,
+                                    &code,
+                                    &redirect_uri,
+                                    &code_verifier,
+                                ) {
+                                    Ok(ts) => {
+                                        let _ = ev_tx
+                                            .send(WorkerEvent::PlaybackTokenReady(ts.access_token));
+                                    }
+                                    Err(e) => {
+                                        tv_log::log_line(
+                                            "NATIVE",
+                                            &format!("Playback OAuth exchange failed: {}", e),
+                                        );
+                                        let _ = ev_tx.send(WorkerEvent::AuthError(format!(
+                                            "Playback auth failed: {}",
+                                            e
+                                        )));
                                     }
                                 }
                             }
@@ -1461,6 +1520,35 @@ fn apply_api_failure(
     }
 }
 
+fn collect_liked_track_uris(ui: &UiState, shuffle: bool, seed: u64) -> Vec<String> {
+    let source = if ui.collection_detail.uri == "spotify:collection:tracks"
+        && !ui.collection_detail.tracks.is_empty()
+    {
+        &ui.collection_detail.tracks
+    } else {
+        &ui.liked_tracks
+    };
+    let mut uris: Vec<String> = source
+        .iter()
+        .filter(|tr| !tr.uri.is_empty())
+        .map(|tr| tr.uri.clone())
+        .collect();
+    if shuffle && uris.len() > 1 {
+        let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+        if x == 0 {
+            x = 0x517C_C1B7_2722_0A95;
+        }
+        for i in (1..uris.len()).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let j = (x as usize) % (i + 1);
+            uris.swap(i, j);
+        }
+    }
+    uris
+}
+
 fn should_route_to_native_player(
     native_player: &Option<NativePlayerHandle>,
     native_connected: bool,
@@ -1585,14 +1673,14 @@ pub fn run_tv_app() -> Result<()> {
     let mut native_player: Option<NativePlayerHandle> = None;
     let mut native_connected = false;
     if NativePlayerHandle::is_supported() {
-        if let Some(tok) = tokens.current_token() {
+        if tokens.current_token().is_some() {
             tv_log::log_line(
                 "NATIVE",
-                "Saved Spotify token found; launching NativePlayerHandle::start_with_config_dir",
+                "Launching NativePlayerHandle::start_with_config_dir (cache/playback-grant mode)",
             );
             ui.connection_status = "Connecting to LG TV Audio...".into();
             native_player = Some(NativePlayerHandle::start_with_config_dir(
-                tok.access_token,
+                String::new(),
                 config.device_name.clone(),
                 zc_device_id.clone(),
                 Some(config_dir.clone()),
@@ -1696,7 +1784,26 @@ pub fn run_tv_app() -> Result<()> {
                                 );
                                 ui.playback.shuffle = true;
                                 queue.set_shuffle(true);
-                                if should_route_to_native_player(
+                                if uri == "spotify:collection:tracks" {
+                                    let uris = collect_liked_track_uris(&ui, true, t_ms);
+                                    if uris.is_empty() {
+                                        ui.set_status("No Liked Songs loaded yet", t_ms, 2_500);
+                                    } else if should_route_to_native_player(
+                                        &native_player,
+                                        native_connected,
+                                        &ui,
+                                    ) {
+                                        if let Some(ref np) = native_player {
+                                            np.send(NativeCmd::SetShuffle(true));
+                                            np.send(NativeCmd::PlayTrackList(uris));
+                                            ui.playback.is_playing = true;
+                                            ui.set_status("Shuffling Liked Songs on LG TV...", t_ms, 2_500);
+                                        }
+                                    } else {
+                                        worker.send(WorkerCmd::PlayUris(uris));
+                                        ui.set_status("Starting shuffled Liked Songs...", t_ms, 2_500);
+                                    }
+                                } else if should_route_to_native_player(
                                     &native_player,
                                     native_connected,
                                     &ui,
@@ -1879,7 +1986,25 @@ pub fn run_tv_app() -> Result<()> {
                                         uri, native_connected
                                     ),
                                 );
-                                if should_route_to_native_player(
+                                if uri == "spotify:collection:tracks" {
+                                    let uris = collect_liked_track_uris(&ui, false, t_ms);
+                                    if uris.is_empty() {
+                                        ui.set_status("No Liked Songs loaded yet", t_ms, 2_500);
+                                    } else if should_route_to_native_player(
+                                        &native_player,
+                                        native_connected,
+                                        &ui,
+                                    ) {
+                                        if let Some(ref np) = native_player {
+                                            np.send(NativeCmd::PlayTrackList(uris));
+                                            ui.playback.is_playing = true;
+                                            ui.set_status("Loading Liked Songs on LG TV...", t_ms, 2_500);
+                                        }
+                                    } else {
+                                        worker.send(WorkerCmd::PlayUris(uris));
+                                        ui.set_status("Starting Liked Songs...", t_ms, 2_500);
+                                    }
+                                } else if should_route_to_native_player(
                                     &native_player,
                                     native_connected,
                                     &ui,
@@ -2033,6 +2158,10 @@ pub fn run_tv_app() -> Result<()> {
                                 if let Some(np) = native_player.take() {
                                     np.send(NativeCmd::Shutdown);
                                 }
+                                let _ = std::fs::remove_file(config_dir.join("credentials.json"));
+                                let _ = std::fs::remove_file(
+                                    config_dir.join(crate::native_player::LIBRESPOT_AUTH_CACHE_FILE),
+                                );
                                 native_connected = false;
                                 ui.connection_status = "Signed out".into();
                                 ui.screen = ScreenId::Login;
@@ -2124,13 +2253,29 @@ pub fn run_tv_app() -> Result<()> {
         // 4. Drain pairing / zeroconf / worker / decoded images
         if let Some(ref rx) = pairing_rx {
             if let Ok(res) = rx.try_recv() {
-                config.client_id = res.client_id.clone();
-                worker.send(WorkerCmd::ExchangePairing {
-                    client_id: res.client_id,
-                    code: res.code,
-                    redirect_uri: res.redirect_uri,
-                    code_verifier: res.code_verifier,
-                });
+                match res.kind {
+                    PairingGrantKind::WebApi => {
+                        config.client_id = res.client_id.clone();
+                        worker.send(WorkerCmd::ExchangePairing {
+                            client_id: res.client_id,
+                            code: res.code,
+                            redirect_uri: res.redirect_uri,
+                            code_verifier: res.code_verifier,
+                        });
+                    }
+                    PairingGrantKind::Playback => {
+                        tv_log::log_line(
+                            "NATIVE",
+                            "Received Playback OAuth callback; exchanging authorization code",
+                        );
+                        worker.send(WorkerCmd::ExchangePlaybackCode {
+                            client_id: res.client_id,
+                            code: res.code,
+                            code_verifier: res.code_verifier,
+                            redirect_uri: res.redirect_uri,
+                        });
+                    }
+                }
             }
         }
         let _ = mdns.poll_once();
@@ -2519,27 +2664,40 @@ pub fn run_tv_app() -> Result<()> {
                     // Keep pairing_server alive so http://<TV_IP>:8989/ and /logs stay accessible.
                     ui.screen = ScreenId::Home;
                     ui.focus = UiState::default_focus_for(ScreenId::Home);
+                    if NativePlayerHandle::is_supported() && native_player.is_none() {
+                        tv_log::log_line(
+                            "NATIVE",
+                            "Launching NativePlayerHandle::start_with_config_dir after login (cache/playback-grant mode)",
+                        );
+                        ui.connection_status = "Connecting to LG TV Audio...".into();
+                        native_player = Some(NativePlayerHandle::start_with_config_dir(
+                            String::new(),
+                            config.device_name.clone(),
+                            zc_device_id.clone(),
+                            Some(config_dir.clone()),
+                        ));
+                    }
+                    ui.set_status("Signed in to Spotify", t_ms, 3_000);
+                    worker.send(WorkerCmd::FetchHomeAndProfile);
+                    worker.send(WorkerCmd::FetchDevices);
+                }
+                WorkerEvent::PlaybackTokenReady(playback_token) => {
+                    tv_log::log_line("NATIVE", "Playback OAuth token acquired");
                     if NativePlayerHandle::is_supported() {
-                        if let Some(ref np) = native_player {
-                            tv_log::log_line("NATIVE", "Updating native player access token");
-                            np.send(NativeCmd::UpdateAccessToken(ts.access_token.clone()));
-                        } else {
-                            tv_log::log_line(
-                                "NATIVE",
-                                "Launching NativePlayerHandle::start_with_config_dir after login",
-                            );
-                            ui.connection_status = "Connecting to LG TV Audio...".into();
+                        if native_player.is_none() {
                             native_player = Some(NativePlayerHandle::start_with_config_dir(
-                                ts.access_token.clone(),
+                                String::new(),
                                 config.device_name.clone(),
                                 zc_device_id.clone(),
                                 Some(config_dir.clone()),
                             ));
                         }
+                        if let Some(ref np) = native_player {
+                            np.send(NativeCmd::AuthenticatePlaybackToken(playback_token));
+                        }
+                        ui.connection_status = "Connecting to LG TV Audio...".into();
+                        ui.set_status("Активация звука на ТВ...", t_ms, 4_000);
                     }
-                    ui.set_status("Signed in to Spotify", t_ms, 3_000);
-                    worker.send(WorkerCmd::FetchHomeAndProfile);
-                    worker.send(WorkerCmd::FetchDevices);
                 }
                 WorkerEvent::AuthError(msg) => {
                     ui.client_id_status = msg.clone();

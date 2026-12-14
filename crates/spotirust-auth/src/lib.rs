@@ -18,6 +18,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SPOTIFY_AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";
 pub const SPOTIFY_TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
+/// Spotify's official desktop playback client identity (used by librespot / Spotifast).
+pub const PLAYBACK_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
+pub const PLAYBACK_REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
+pub const PLAYBACK_SCOPES: &str = "streaming";
 pub const DEFAULT_PAIRING_PORT: u16 = 8989;
 pub const REDIRECT_PATH: &str = "/login";
 pub const REFRESH_MARGIN_SECS: u64 = 60;
@@ -611,9 +615,17 @@ impl TokenManager {
 // TvPairingServer (Bounded HTTP Server for QR Phone Pairing)
 // ============================================================================
 
+/// Distinguishes personal Web API pairing from Spotify desktop Playback (librespot) pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingGrantKind {
+    WebApi,
+    Playback,
+}
+
 /// Authorization callback payload delivered from the phone browser to the TV app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingResult {
+    pub kind: PairingGrantKind,
     pub code: String,
     pub state: String,
     pub client_id: String,
@@ -626,6 +638,7 @@ pub type LogProvider = Arc<dyn Fn() -> String + Send + Sync>;
 
 struct PairingSharedState {
     pkce: PkceSession,
+    playback_pkce: PkceSession,
     client_id: String,
     redirect_uri: String,
     port: u16,
@@ -676,8 +689,10 @@ impl TvPairingServer {
         listener.set_nonblocking(true)?;
 
         let pkce = PkceSession::generate();
+        let playback_pkce = PkceSession::generate();
         let shared = Arc::new(Mutex::new(PairingSharedState {
             pkce,
+            playback_pkce,
             client_id: initial_client_id.unwrap_or("").trim().to_string(),
             redirect_uri: format!("http://127.0.0.1:{}{REDIRECT_PATH}", actual_port),
             port: actual_port,
@@ -718,6 +733,14 @@ impl TvPairingServer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pkce
+            .clone()
+    }
+
+    pub fn playback_pkce(&self) -> PkceSession {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .playback_pkce
             .clone()
     }
 
@@ -931,12 +954,13 @@ fn handle_pairing_connection(
 
     match path {
         "/" => {
-            let (prefill_cid, port, pkce_state, provider) = {
+            let (prefill_cid, port, pkce_state, playback_state, provider) = {
                 let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     guard.client_id.clone(),
                     guard.port,
                     guard.pkce.state.clone(),
+                    guard.playback_pkce.state.clone(),
                     guard.log_provider.clone(),
                 )
             };
@@ -947,7 +971,13 @@ fn handle_pairing_connection(
                 logs_raw
             };
             let callback_hint = format!("http://127.0.0.1:{}{REDIRECT_PATH}", port);
-            let html = render_pairing_page(&prefill_cid, &callback_hint, &pkce_state, &logs_text);
+            let html = render_pairing_page(
+                &prefill_cid,
+                &callback_hint,
+                &pkce_state,
+                &playback_state,
+                &logs_text,
+            );
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -973,6 +1003,159 @@ fn handle_pairing_connection(
                 "text/plain; charset=utf-8",
                 None,
                 &body,
+            )
+        }
+        "/start-playback" => {
+            let auth_url = {
+                let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let base = guard.playback_pkce.authorize_url(
+                    PLAYBACK_CLIENT_ID,
+                    PLAYBACK_REDIRECT_URI,
+                    &[PLAYBACK_SCOPES],
+                );
+                format!("{}&show_dialog=true", base)
+            };
+            if auth_url.contains('\r') || auth_url.contains('\n') {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    None,
+                    "Invalid redirect URL",
+                );
+            }
+            write_http_response(
+                &mut stream,
+                "302 Found",
+                "text/plain; charset=utf-8",
+                Some(&auth_url),
+                "Redirecting to Spotify Playback...",
+            )
+        }
+        "/complete-playback" => {
+            let params = parse_query_params(query);
+            let raw_input = params
+                .iter()
+                .find(|(k, _)| k == "callback_url")
+                .map(|(_, v)| v.trim().to_string())
+                .unwrap_or_default();
+            let form_state = params
+                .iter()
+                .find(|(k, _)| k == "playback_state" || k == "state")
+                .map(|(_, v)| v.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let without_fragment = match raw_input.find('#') {
+                Some(idx) => &raw_input[..idx],
+                None => raw_input.as_str(),
+            };
+            let is_url_or_query = without_fragment.contains('?')
+                || without_fragment.contains('=')
+                || without_fragment.contains("://");
+            let extracted_query = match without_fragment.find('?') {
+                Some(idx) => &without_fragment[idx + 1..],
+                None => without_fragment,
+            };
+            let parsed = parse_query_params(extracted_query);
+            let mut code: Option<String> = None;
+            let mut url_state: Option<String> = None;
+            let mut oauth_error: Option<String> = None;
+            for (k, v) in parsed {
+                match k.as_str() {
+                    "code" => code = Some(v),
+                    "state" => url_state = Some(v),
+                    "error" => oauth_error = Some(v),
+                    _ => {}
+                }
+            }
+            if code.is_none() && !without_fragment.is_empty() && !is_url_or_query {
+                code = Some(without_fragment.to_string());
+            }
+            if let Some(err) = oauth_error {
+                let html = render_error_page(&format!(
+                    "Spotify отклонил активацию звука: {}",
+                    html_escape(&err)
+                ));
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/html; charset=utf-8",
+                    None,
+                    &html,
+                );
+            }
+            let (expected_state, verifier) = {
+                let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.playback_pkce.state.clone(),
+                    guard.playback_pkce.verifier.clone(),
+                )
+            };
+            let form_state_valid = match form_state.as_deref() {
+                Some(s) => ct_eq(s.as_bytes(), expected_state.as_bytes()),
+                None => true,
+            };
+            let state_ok = if !form_state_valid {
+                false
+            } else if is_url_or_query {
+                match url_state.as_deref() {
+                    Some(s) => ct_eq(s.as_bytes(), expected_state.as_bytes()),
+                    None => match form_state.as_deref() {
+                        Some(s) => ct_eq(s.as_bytes(), expected_state.as_bytes()),
+                        None => false,
+                    },
+                }
+            } else {
+                match form_state.as_deref() {
+                    Some(s) => ct_eq(s.as_bytes(), expected_state.as_bytes()),
+                    None => false,
+                }
+            };
+            if !state_ok {
+                let html = render_error_page(
+                    "Ошибка проверки безопасности (CSRF state mismatch). Откройте вход для звука заново.",
+                );
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/html; charset=utf-8",
+                    None,
+                    &html,
+                );
+            }
+            let auth_code = match code {
+                Some(c) if !c.is_empty() => c,
+                _ => {
+                    let html = render_error_page(
+                        "Не найден параметр code=. Вставьте полную ссылку из адресной строки (http://127.0.0.1:8898/login?code=...).",
+                    );
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/html; charset=utf-8",
+                        None,
+                        &html,
+                    );
+                }
+            };
+            {
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.playback_pkce = PkceSession::generate();
+            }
+            let _ = tx.send(PairingResult {
+                kind: PairingGrantKind::Playback,
+                code: auth_code,
+                state: expected_state,
+                client_id: PLAYBACK_CLIENT_ID.to_string(),
+                redirect_uri: PLAYBACK_REDIRECT_URI.to_string(),
+                code_verifier: verifier,
+            });
+            let html = render_success_page();
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                None,
+                &html,
             )
         }
         "/start" => {
@@ -1160,6 +1343,7 @@ fn handle_pairing_connection(
                 }
             };
             let _ = tx.send(PairingResult {
+                kind: PairingGrantKind::WebApi,
                 code: auth_code,
                 state: expected_state,
                 client_id,
@@ -1243,6 +1427,7 @@ fn handle_pairing_connection(
                 }
             };
             let _ = tx.send(PairingResult {
+                kind: PairingGrantKind::WebApi,
                 code: auth_code,
                 state: expected_state,
                 client_id,
@@ -1367,11 +1552,13 @@ fn render_pairing_page(
     prefill_client_id: &str,
     callback_hint: &str,
     csrf_state: &str,
+    playback_csrf_state: &str,
     initial_logs: &str,
 ) -> String {
     let escaped_cid = html_escape(prefill_client_id);
     let escaped_cb = html_escape(callback_hint);
     let escaped_state = html_escape(csrf_state);
+    let escaped_pb_state = html_escape(playback_csrf_state);
     let escaped_logs = html_escape(initial_logs);
     format!(
         r#"<!DOCTYPE html>
@@ -1383,12 +1570,14 @@ fn render_pairing_page(
 <style>
 body{{margin:0;background:#121212;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;min-height:100vh;padding:20px;box-sizing:border-box;gap:18px}}
 .card{{background:#181818;border-radius:16px;padding:28px;max-width:560px;width:100%;box-sizing:border-box;box-shadow:0 12px 32px rgba(0,0,0,.6)}}
+.card-accent{{border:1px solid rgba(29,185,84,.45)}}
 h1{{margin:0 0 8px;font-size:24px;color:#1DB954}}
-h2{{margin:0 0 10px;font-size:16px;color:#E6E8EE}}
-p{{color:#B3B3B3;font-size:14px;line-height:1.5;margin:0 0 18px}}
+h2{{margin:0 0 10px;font-size:17px;color:#E6E8EE}}
+p{{color:#B3B3B3;font-size:14px;line-height:1.5;margin:0 0 16px}}
 label{{display:block;font-size:13px;color:#E0E0E0;margin-bottom:6px;font-weight:600}}
 input{{width:100%;padding:12px 14px;border-radius:8px;border:1px solid #333;background:#242424;color:#fff;font-size:15px;box-sizing:border-box;margin-bottom:16px}}
-button{{width:100%;padding:14px;border:none;border-radius:999px;background:#1DB954;color:#000;font-weight:700;font-size:16px;cursor:pointer}}
+button,.btn-link{{display:block;width:100%;padding:14px;border:none;border-radius:999px;background:#1DB954;color:#000;font-weight:700;font-size:16px;cursor:pointer;text-align:center;text-decoration:none;box-sizing:border-box}}
+.btn-link:hover,button:hover{{filter:brightness(1.06)}}
 .hint{{font-size:12px;color:#888;margin-top:16px;word-break:break-all}}
 code{{color:#1DB954}}
 .logs-header{{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap}}
@@ -1399,13 +1588,26 @@ code{{color:#1DB954}}
 </style>
 </head>
 <body>
+<div class="card card-accent">
+<h1>Аудио на ТВ (Spotify Connect / Нативный звук)</h1>
+<p>1 клик, свой Client ID не нужен. Выполняется один раз — далее сохраняется навсегда.</p>
+<a class="btn-link" href="/start-playback" target="_blank">1. Открыть вход для звука на ТВ</a>
+<hr style="border:none;border-top:1px solid #333;margin:20px 0">
+<p>После входа браузер перейдёт на <code>http://127.0.0.1:8898/login?code=...</code> (страница не откроется — это нормально). Скопируйте ссылку из адресной строки и вставьте сюда:</p>
+<form action="/complete-playback" method="GET">
+<input type="hidden" name="playback_state" value="{4}">
+<label for="pb_callback_url">Ссылка из адресной строки (порт 8898)</label>
+<input id="pb_callback_url" name="callback_url" type="text" placeholder="http://127.0.0.1:8898/login?code=..." required autocomplete="off">
+<button type="submit">2. Активировать звук на ТВ</button>
+</form>
+</div>
 <div class="card">
-<h1>SpotiRust TV</h1>
+<h2>SpotiRust TV — Вход в библиотеку (Web API)</h2>
 <p>1. Укажите в Spotify Dashboard Redirect URI: <code>{1}</code>, введите Client ID и откройте вход.</p>
 <form action="/start" method="GET" target="_blank">
 <label for="client_id">Spotify Client ID</label>
 <input id="client_id" name="client_id" type="text" value="{0}" placeholder="32-символьный Client ID" required autocomplete="off">
-<label for="redirect_uri">Redirect URI</label><div style="display:flex;gap:8px;margin-bottom:14px"><input id="redirect_uri" name="redirect_uri" type="text" value="{1}" style="flex:1;margin-bottom:0" /><button type="button" style="width:auto;padding:10px 14px;background:#2a2a2a;color:#fff;border:1px solid #444" onclick="navigator.clipboard?.writeText(document.getElementById('redirect_uri').value)">Копировать</button></div><button type="submit">1. Войти через Spotify</button>
+<label for="redirect_uri">Redirect URI</label><div style="display:flex;gap:8px;margin-bottom:14px"><input id="redirect_uri" name="redirect_uri" type="text" value="{1}" style="flex:1;margin-bottom:0" /><button type="button" class="btn-sm" style="padding:10px 14px" onclick="copyText(document.getElementById('redirect_uri').value, this)">Копировать</button></div><button type="submit">1. Войти через Spotify</button>
 </form>
 <hr style="border:none;border-top:1px solid #333;margin:20px 0">
 <p>2. После входа Spotify перенаправит на <code>127.0.0.1</code> (страница не откроется — это нормально). Скопируйте ссылку из адресной строки и вставьте сюда:</p>
@@ -1422,12 +1624,40 @@ code{{color:#1DB954}}
 <h2>Логи ошибок и работы ТВ</h2>
 <div class="logs-actions">
 <button type="button" class="btn-sm" onclick="refreshTvLogs(true)">Обновить</button>
-<button type="button" class="btn-sm" onclick="navigator.clipboard?.writeText(document.getElementById('tv-logs').textContent)">Копировать</button>
+<button type="button" class="btn-sm" onclick="copyText(document.getElementById('tv-logs').textContent, this)">Копировать</button>
 </div>
 </div>
 <pre id="tv-logs">{3}</pre>
 </div>
 <script>
+function copyText(text, btn) {{
+  function markCopied() {{
+    if (!btn) return;
+    var orig = btn.getAttribute('data-orig') || btn.textContent;
+    btn.setAttribute('data-orig', orig);
+    btn.textContent = 'Скопировано ✓';
+    setTimeout(function() {{ btn.textContent = orig; }}, 2000);
+  }}
+  function fallbackCopy() {{
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try {{ ta.setSelectionRange(0, 999999); }} catch (e) {{}}
+    try {{ document.execCommand('copy'); markCopied(); }} catch (e) {{}}
+    document.body.removeChild(ta);
+  }}
+  if (navigator.clipboard && window.isSecureContext) {{
+    navigator.clipboard.writeText(text).then(markCopied).catch(fallbackCopy);
+  }} else {{
+    fallbackCopy();
+  }}
+}}
 function refreshTvLogs(forceScroll) {{
   var el = document.getElementById('tv-logs');
   if (!el) return;
@@ -1445,7 +1675,7 @@ setInterval(function() {{ refreshTvLogs(false); }}, 3000);
 </script>
 </body>
 </html>"#,
-        escaped_cid, escaped_cb, escaped_state, escaped_logs
+        escaped_cid, escaped_cb, escaped_state, escaped_logs, escaped_pb_state
     )
 }
 
@@ -1941,6 +2171,84 @@ mod tests {
         assert!(logs_resp.contains("Cache-Control: no-store"));
         assert!(logs_resp.contains("[+   0.100] [BOOT] TV ready"));
         assert!(logs_resp.contains("[+   0.250] [NATIVE] <connected> & ok"));
+
+        srv.stop();
+    }
+
+    #[test]
+    fn test_playback_grant_routes_rotation_and_copy_fallback_html() {
+        let (mut srv, rx) = TvPairingServer::start(0, None).unwrap();
+        let port = srv.port();
+        let pb_pkce_1 = srv.playback_pkce();
+
+        // Root HTML contains Playback card + universal HTTP copyText fallback
+        let root_resp = http_get_raw(port, "/");
+        assert!(root_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(root_resp.contains("Аудио на ТВ (Spotify Connect / Нативный звук)"));
+        assert!(root_resp.contains(r#"href="/start-playback""#));
+        assert!(root_resp.contains(&format!(
+            r#"name="playback_state" value="{}""#,
+            pb_pkce_1.state
+        )));
+        assert!(root_resp.contains("function copyText(text, btn)"));
+        assert!(root_resp.contains("document.execCommand('copy')"));
+        assert!(root_resp.contains("window.isSecureContext"));
+
+        // GET /start-playback redirects to official Spotify desktop client ID with show_dialog=true
+        let start_pb = http_get_raw(port, "/start-playback");
+        assert!(start_pb.starts_with("HTTP/1.1 302 Found"));
+        assert!(start_pb.contains(PLAYBACK_CLIENT_ID));
+        assert!(start_pb.contains("127.0.0.1%3A8898%2Flogin"));
+        assert!(start_pb.contains("scope=streaming"));
+        assert!(start_pb.contains("show_dialog=true"));
+        assert!(start_pb.contains(&pb_pkce_1.state));
+
+        // Wrong CSRF state is rejected
+        let bad_pb = http_get_raw(
+            port,
+            "/complete-playback?callback_url=RAW_CODE&playback_state=WRONG",
+        );
+        assert!(bad_pb.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(rx.try_recv().is_err());
+
+        // Valid full callback URL succeeds and delivers PairingGrantKind::Playback
+        let pasted = format!(
+            "http://127.0.0.1:8898/login?code=PB_CODE_1&state={}#_=_",
+            pb_pkce_1.state
+        );
+        let q = spotirust_core::http::url_encode(&pasted);
+        let ok_pb = http_get_raw(
+            port,
+            &format!(
+                "/complete-playback?playback_state={}&callback_url={}",
+                pb_pkce_1.state, q
+            ),
+        );
+        assert!(ok_pb.starts_with("HTTP/1.1 200 OK"));
+        let delivered = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(delivered.kind, PairingGrantKind::Playback);
+        assert_eq!(delivered.client_id, PLAYBACK_CLIENT_ID);
+        assert_eq!(delivered.redirect_uri, PLAYBACK_REDIRECT_URI);
+        assert_eq!(delivered.code, "PB_CODE_1");
+        assert_eq!(delivered.code_verifier, pb_pkce_1.verifier);
+
+        // playback_pkce rotated after completion
+        let pb_pkce_2 = srv.playback_pkce();
+        assert_ne!(pb_pkce_2.state, pb_pkce_1.state);
+
+        // Raw code with new playback_state also works
+        let raw_pb = http_get_raw(
+            port,
+            &format!(
+                "/complete-playback?playback_state={}&callback_url=PB_RAW_2",
+                pb_pkce_2.state
+            ),
+        );
+        assert!(raw_pb.starts_with("HTTP/1.1 200 OK"));
+        let delivered2 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(delivered2.kind, PairingGrantKind::Playback);
+        assert_eq!(delivered2.code, "PB_RAW_2");
+        assert_eq!(delivered2.code_verifier, pb_pkce_2.verifier);
 
         srv.stop();
     }
