@@ -500,7 +500,13 @@ mod imp {
                 spirc.load(request)
             }
             NativeCmd::QueueUri(uri) => match SpotifyUri::from_uri(&uri) {
-                Ok(spotify_uri) => spirc.add_to_queue(spotify_uri),
+                Ok(_) => {
+                    let opts = LoadRequestOptions {
+                        start_playing: true,
+                        ..LoadRequestOptions::default()
+                    };
+                    spirc.load(LoadRequest::from_tracks(vec![uri], opts))
+                }
                 Err(err) => {
                     let _ = ev_tx.send(NativeEvent::Error(format!(
                         "Invalid Spotify URI '{}': {}",
@@ -574,7 +580,7 @@ mod imp {
                     .unwrap_or_default();
 
                 let _ = ev_tx.send(NativeEvent::TrackChanged {
-                    track_id: audio_item.track_id.to_id(),
+                    track_id: audio_item.track_id.to_id().unwrap_or_default(),
                     uri: audio_item.uri.clone(),
                     name: audio_item.name.clone(),
                     artist,
@@ -608,9 +614,12 @@ mod imp {
                 let _ = ev_tx.send(NativeEvent::VolumeChanged(volume_u16_to_u8(volume)));
             }
             PlayerEvent::Unavailable { track_id, .. } => {
+                let uri_str = track_id
+                    .to_uri()
+                    .unwrap_or_else(|_| format!("{:?}", track_id));
                 let _ = ev_tx.send(NativeEvent::Error(format!(
                     "Track unavailable: {}",
-                    track_id.to_uri()
+                    uri_str
                 )));
             }
             _ => {}
