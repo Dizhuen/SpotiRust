@@ -185,6 +185,38 @@ pub mod keymap {
             _ => None,
         }
     }
+    /// RustTube-exact SDL2 keycode mapper (separated from scancodes to avoid collisions).
+    pub fn map_sdl_keycode_only(sym: i32) -> Option<RemoteKey> {
+        match sym {
+            0x4000_0052 => Some(RemoteKey::Up),
+            0x4000_0051 => Some(RemoteKey::Down),
+            0x4000_0050 => Some(RemoteKey::Left),
+            0x4000_004F => Some(RemoteKey::Right),
+            13 | 0x4000_0058 | 0x4000_0077 => Some(RemoteKey::Enter),
+            27 | 8 | 0x4000_010E | 0x4000_01E2 | 0x4000_01CD | WEBOS_KEY_BACK => Some(RemoteKey::Back),
+            32 | 0x4000_0105 => Some(RemoteKey::PlayPause),
+            WEBOS_KEY_PLAY => Some(RemoteKey::Play),
+            WEBOS_KEY_PAUSE | 0x4000_0048 => Some(RemoteKey::Pause),
+            WEBOS_KEY_STOP | 0x4000_0104 => Some(RemoteKey::Stop),
+            WEBOS_KEY_REWIND | 0x4000_011E => Some(RemoteKey::Rewind),
+            WEBOS_KEY_FASTFORWARD | 0x4000_011F => Some(RemoteKey::FastForward),
+            0x4000_0103 | 424 => Some(RemoteKey::PrevTrack),
+            0x4000_0102 | 425 => Some(RemoteKey::NextTrack),
+            WEBOS_KEY_RED | 0x4000_01E6 => Some(RemoteKey::Red),
+            WEBOS_KEY_GREEN | 0x4000_01E7 => Some(RemoteKey::Green),
+            WEBOS_KEY_YELLOW | 0x4000_01E8 => Some(RemoteKey::Yellow),
+            WEBOS_KEY_BLUE | 0x4000_01E9 => Some(RemoteKey::Blue),
+            33 | WEBOS_KEY_CH_UP | 0x4000_01E0 | 0x4000_004B => Some(RemoteKey::ChannelUp),
+            34 | WEBOS_KEY_CH_DOWN | 0x4000_01E1 | 0x4000_004E => Some(RemoteKey::ChannelDown),
+            447 | 0x4000_0080 => Some(RemoteKey::VolumeUp),
+            448 | 0x4000_0081 => Some(RemoteKey::VolumeDown),
+            449 | 0x4000_007F | 0x4000_0106 => Some(RemoteKey::Mute),
+            48..=57 => Some(RemoteKey::Digit((sym - 48) as u8)),
+            0x4000_0062 => Some(RemoteKey::Digit(0)),
+            0x4000_0059..=0x4000_0061 => Some(RemoteKey::Digit((sym - 0x4000_0059 + 1) as u8)),
+            _ => None,
+        }
+    }
 
     pub fn map_sdl_scancode_only(scancode: i32) -> Option<RemoteKey> {
         match scancode {
@@ -230,13 +262,10 @@ pub mod keymap {
         let is_webos = webos_abi || looks_like_webos_abi;
 
         if is_webos {
-            if is_exit_keycode(sym_webos, true) || is_exit_scancode(sc_webos, true) {
+            if is_exit_keycode(sym_webos, is_webos) || is_exit_scancode(sc_webos, is_webos) {
                 return Some(PlatformEvent::Quit);
             }
-            if let Some(ev) = map_sdl_scancode_or_key(sym_webos) {
-                return Some(ev);
-            }
-            if let Some(k) = map_sdl_scancode_only(sc_webos) {
+            if let Some(k) = map_sdl_keycode_only(sym_webos).or_else(||  map_sdl_scancode_only(sc_webos)) {
                 return Some(PlatformEvent::Key(k));
             }
         }
@@ -244,11 +273,9 @@ pub mod keymap {
         if is_exit_keycode(sym_std, is_webos) || is_exit_scancode(sc_std, is_webos) {
             return Some(PlatformEvent::Quit);
         }
-        if !is_webos && sym_std == 27 {
-            return Some(PlatformEvent::Key(RemoteKey::Back));
-        }
-        map_sdl_scancode_or_key(sym_std)
-            .or_else(|| map_sdl_scancode_only(sc_std).map(PlatformEvent::Key))
+        map_sdl_keycode_only(sym_std)
+            .or_else(|| map_sdl_scancode_only(sc_std))
+            .map(PlatformEvent::Key)
     }
 }
 
