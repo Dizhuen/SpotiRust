@@ -10,6 +10,8 @@ use std::sync::Once;
 
 /// Strict maximum decoded dimension for PNG/WebP to stay well within webOS 3.5 RAM ceiling.
 pub const MAX_IMAGE_DIM: usize = 1280;
+/// Strict maximum decoded dimension for JPEG SOF0/SOF1/SOF2 to prevent OOM on 512 MB TVs.
+pub const MAX_JPEG_DIM: usize = 2048;
 
 #[cfg(unix)]
 extern "C" {
@@ -182,7 +184,7 @@ impl<'a> BitReader<'a> {
 }
 
 fn extend(v: u16, n: u8) -> i32 {
-    if n == 0 {
+    if n == 0 || n > 15 {
         return 0;
     }
     let vt = 1u16 << (n - 1);
@@ -382,8 +384,10 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                 let ncomp = seg[5] as usize;
                 if width == 0
                     || height == 0
-                    || width > 8192
-                    || height > 8192
+                    || width > MAX_JPEG_DIM
+                    || height > MAX_JPEG_DIM
+                    || ncomp == 0
+                    || ncomp > 4
                     || seg.len() < 6 + ncomp * 3
                 {
                     return None;
@@ -393,8 +397,8 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                     let o = 6 + i * 3;
                     comps.push(Component {
                         id: seg[o],
-                        h_samp: ((seg[o + 1] >> 4) as usize).max(1),
-                        v_samp: ((seg[o + 1] & 0x0F) as usize).max(1),
+                        h_samp: ((seg[o + 1] >> 4) as usize).clamp(1, 4),
+                        v_samp: ((seg[o + 1] & 0x0F) as usize).clamp(1, 4),
                         q_id: (seg[o + 2] as usize).min(3),
                         ..Component::default()
                     });
@@ -410,11 +414,12 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                     prog_blocks_w.clear();
                     prog_blocks_h.clear();
                     for c in &comps {
-                        let bw = mcu_cols * c.h_samp;
-                        let bh = mcu_rows * c.v_samp;
+                        let bw = mcu_cols.checked_mul(c.h_samp)?;
+                        let bh = mcu_rows.checked_mul(c.v_samp)?;
+                        let nblocks = bw.checked_mul(bh)?;
                         prog_blocks_w.push(bw);
                         prog_blocks_h.push(bh);
-                        prog_coeffs.push(vec![[0i32; 64]; bw * bh]);
+                        prog_coeffs.push(vec![[0i32; 64]; nblocks]);
                     }
                 }
             }
@@ -436,6 +441,9 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                         scan_comps.push(ci);
                     }
                 }
+                if scan_comps.is_empty() {
+                    return None;
+                }
                 let ss = seg[1 + ns * 2] as usize;
                 let se = seg[2 + ns * 2] as usize;
                 let ah_al = seg[3 + ns * 2];
@@ -448,7 +456,8 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                 if !is_progressive {
                     let mcu_w = max_h * 8;
                     let mcu_h = max_v * 8;
-                    let mut rgba = vec![255u8; width * height * 4];
+                    let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
+                    let mut rgba = vec![255u8; rgba_len];
                     let mut mcu_count = 0usize;
 
                     for mr in 0..mcu_rows {
@@ -458,21 +467,28 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                 && mcu_count % restart_interval == 0
                             {
                                 br.consume_restart_marker();
-                                for c in &mut comps {
-                                    c.dc_pred = 0;
+                                for &ci in &scan_comps {
+                                    comps[ci].dc_pred = 0;
                                 }
                             }
                             mcu_count += 1;
 
-                            let mut planes: Vec<Vec<u8>> = Vec::with_capacity(comps.len());
-                            for c in &mut comps {
-                                let pw = c.h_samp * 8;
-                                let ph = c.v_samp * 8;
-                                let mut plane = vec![128u8; pw * ph];
-                                for bv in 0..c.v_samp {
-                                    for bh in 0..c.h_samp {
+                            let mut planes: Vec<Vec<u8>> = comps
+                                .iter()
+                                .map(|c| vec![128u8; c.h_samp * 8 * c.v_samp * 8])
+                                .collect();
+                            for &ci in &scan_comps {
+                                let h_samp = comps[ci].h_samp;
+                                let v_samp = comps[ci].v_samp;
+                                let dc_id = comps[ci].dc_id;
+                                let ac_id = comps[ci].ac_id;
+                                let q_id = comps[ci].q_id;
+                                let pw = h_samp * 8;
+                                let plane = &mut planes[ci];
+                                for bv in 0..v_samp {
+                                    for bh in 0..h_samp {
                                         let mut block = [0i32; 64];
-                                        let s = match dc_huff[c.dc_id].decode(&mut br) {
+                                        let s = match dc_huff[dc_id].decode(&mut br) {
                                             Some(v) => v,
                                             None => {
                                                 return Some(RgbaImage {
@@ -482,18 +498,21 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                                 });
                                             }
                                         };
+                                        if s > 15 {
+                                            return None;
+                                        }
                                         let diff = if s > 0 {
                                             let bits = br.read_bits(s).unwrap_or(0);
                                             extend(bits, s)
                                         } else {
                                             0
                                         };
-                                        c.dc_pred += diff;
-                                        block[0] = c.dc_pred * qtables[c.q_id][0] as i32;
+                                        comps[ci].dc_pred = comps[ci].dc_pred.wrapping_add(diff);
+                                        block[0] = comps[ci].dc_pred.wrapping_mul(qtables[q_id][0] as i32);
 
                                         let mut k = 1usize;
                                         while k < 64 {
-                                            let rs = match ac_huff[c.ac_id].decode(&mut br) {
+                                            let rs = match ac_huff[ac_id].decode(&mut br) {
                                                 Some(v) => v,
                                                 None => break,
                                             };
@@ -516,7 +535,7 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                             let bits = br.read_bits(size).unwrap_or(0);
                                             let val = extend(bits, size);
                                             let zz = ZIGZAG[k];
-                                            block[zz] = val * qtables[c.q_id][zz] as i32;
+                                            block[zz] = val.wrapping_mul(qtables[q_id][zz] as i32);
                                             k += 1;
                                         }
                                         let mut px8 = [0u8; 64];
@@ -529,7 +548,6 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                         }
                                     }
                                 }
-                                planes.push(plane);
                             }
 
                             for py in 0..mcu_h {
@@ -628,13 +646,16 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                     let blk = &mut prog_coeffs[ci][by * bw + bx];
                                     if ah == 0 {
                                         if let Some(s) = dc_huff[dc_id].decode(&mut br) {
+                                            if s > 15 {
+                                                return None;
+                                            }
                                             let diff = if s > 0 {
                                                 extend(br.read_bits(s).unwrap_or(0), s)
                                             } else {
                                                 0
                                             };
-                                            comps[ci].dc_pred += diff;
-                                            blk[0] = comps[ci].dc_pred << al;
+                                            comps[ci].dc_pred = comps[ci].dc_pred.wrapping_add(diff);
+                                            blk[0] = comps[ci].dc_pred.wrapping_shl(al as u32);
                                         }
                                     } else if let Some(bit) = br.read_bit() {
                                         blk[0] |= (bit as i32) << al;
@@ -667,13 +688,16 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                                 if ah == 0 {
                                                     if let Some(s) = dc_huff[dc_id].decode(&mut br)
                                                     {
+                                                        if s > 15 {
+                                                            return None;
+                                                        }
                                                         let diff = if s > 0 {
                                                             extend(br.read_bits(s).unwrap_or(0), s)
                                                         } else {
                                                             0
                                                         };
-                                                        comps[ci].dc_pred += diff;
-                                                        blk[0] = comps[ci].dc_pred << al;
+                                                        comps[ci].dc_pred = comps[ci].dc_pred.wrapping_add(diff);
+                                                        blk[0] = comps[ci].dc_pred.wrapping_shl(al as u32);
                                                     }
                                                 } else if let Some(bit) = br.read_bit() {
                                                     blk[0] |= (bit as i32) << al;
@@ -817,7 +841,8 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
     if is_progressive && had_scan && width > 0 && height > 0 && !comps.is_empty() {
         let mcu_w = max_h * 8;
         let mcu_h = max_v * 8;
-        let mut rgba = vec![255u8; width * height * 4];
+        let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
+        let mut rgba = vec![255u8; rgba_len];
         for mr in 0..mcu_rows {
             for mc in 0..mcu_cols {
                 let mut planes: Vec<Vec<u8>> = Vec::with_capacity(comps.len());
@@ -1435,5 +1460,46 @@ mod tests {
         png.extend_from_slice(&ihdr);
         png.extend_from_slice(&[0, 0, 0, 0]);
         assert!(decode_png_rgba(&png).is_none());
+    }
+
+    #[test]
+    fn test_jpeg_extend_bounds_and_corrupted_dc_and_dim_cap() {
+        // extend() must never panic on out-of-range n (shift overflow guard)
+        assert_eq!(extend(0, 0), 0);
+        assert_eq!(extend(0, 16), 0);
+        assert_eq!(extend(0, 20), 0);
+        assert_eq!(extend(0xFFFF, 255), 0);
+        assert_eq!(extend(1, 1), 1);
+        assert_eq!(extend(0, 1), -1);
+
+        // Oversized JPEG SOF0 (4096x4096 > MAX_JPEG_DIM) must be rejected
+        let oversized_jpeg: &[u8] = &[
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x0B, // SOF0, len=11
+            0x08, // 8-bit precision
+            0x10, 0x00, // height = 4096
+            0x10, 0x00, // width = 4096
+            0x01, // 1 component
+            0x01, 0x11, 0x00,
+            0xFF, 0xD9, // EOI
+        ];
+        assert!(decode_jpeg_rgba(oversized_jpeg).is_none());
+
+        // Corrupted JPEG with DC Huffman symbol 20 (> 15) must return None without panicking
+        let mut bad_dc_jpeg = vec![
+            0xFF, 0xD8, // SOI
+            // DHT: DC table 0 with 1-bit code 0 -> symbol 20 (invalid DC category)
+            0xFF, 0xC4, 0x00, 0x14, 0x00,
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            20,
+            // SOF0: 8x8 grayscale
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+            // SOS: 1 component id=1, dc=0 ac=0
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+            // Entropy data: bit 0 -> decodes symbol 20
+            0x00, 0x00, 0xFF, 0xD9,
+        ];
+        assert!(decode_jpeg_rgba(&bad_dc_jpeg).is_none());
+        bad_dc_jpeg.clear();
     }
 }

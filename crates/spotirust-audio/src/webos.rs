@@ -3,17 +3,18 @@
 //!
 //! ABI signatures ported directly from `RustTube/crates/rusttube-webos/src/starfish.rs` and `ndl.rs`.
 
-use crate::backend::{AudioBackend, AudioQuality};
+use crate::backend::{AudioBackend, AudioQuality, DEFAULT_BACKEND_SAMPLE_RATE_HZ};
 use spotirust_core::error::{Error, Result};
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int, c_uint, c_ulonglong};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
 }
 
 #[cfg(unix)]
@@ -29,6 +30,11 @@ const SF_EVENT_SEEK_DONE: c_int = 0x19;
 const SF_EVENT_PLAYING: c_int = 0x1a;
 const SF_EVENT_PAUSED: c_int = 0x1b;
 const SF_EVENT_END_OF_STREAM: c_int = 0x1c;
+
+/// 30 ms linear volume ramp (matches spotifast `VOLUME_RAMP`) to eliminate volume-change clicks.
+const WEBOS_VOLUME_RAMP_MS: u32 = 30;
+/// Stereo 16-bit PCM bytes per frame (2 channels * 2 bytes).
+const STEREO_S16LE_FRAME_BYTES: usize = 4;
 
 pub const MAX_PCM_SINK_BYTES: usize = 262_144;
 
@@ -135,6 +141,7 @@ impl NdlV1Ffi {
                     let cs = CString::new($n).unwrap();
                     let p = dlsym(h, cs.as_ptr());
                     if p.is_null() {
+                        let _ = dlclose(h);
                         return None;
                     }
                     std::mem::transmute::<*mut c_void, $t>(p)
@@ -196,6 +203,64 @@ impl NdlV1Ffi {
     }
 }
 
+impl Drop for NdlV1Ffi {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self._lib.is_null() {
+            unsafe {
+                let _ = dlclose(self._lib);
+            }
+            self._lib = std::ptr::null_mut();
+        }
+    }
+}
+
+struct NdlOpenResult {
+    initialized: bool,
+    audio_open: bool,
+}
+
+fn open_ndl_audio(ffi: &NdlV1Ffi, app_id: &str, sample_rate: u32) -> NdlOpenResult {
+    NDL_RESOURCE_RELEASED.store(false, Ordering::Release);
+    if let Ok(c_app) = CString::new(app_id) {
+        unsafe {
+            if (ffi.init)(c_app.as_ptr(), Some(ndl_resource_released)) == 0 {
+                if let Some(set_state) = ffi.set_app_state {
+                    let _ = set_state(0);
+                }
+                if let Some(open_fn) = ffi.audio_open {
+                    let mut info = NdlAudioInfo {
+                        number_of_channel: 2,
+                        bit_per_sample: 16,
+                        no_delay_mode: -1,
+                        no_delay_upper_time: 0,
+                        no_delay_lower_time: 0,
+                        channel: 0,
+                        source: 1, // PCM s16le
+                        frequency: ndl_freq_enum(sample_rate),
+                    };
+                    if open_fn(&mut info) == 0 {
+                        return NdlOpenResult {
+                            initialized: true,
+                            audio_open: true,
+                        };
+                    }
+                }
+                // DirectMediaInit succeeded even if DirectAudioOpen is absent/unavailable;
+                // caller can fall back cleanly to `NDL_DirectMediaLoad` / `NDL_DirectMediaFeed`.
+                return NdlOpenResult {
+                    initialized: true,
+                    audio_open: false,
+                };
+            }
+        }
+    }
+    NdlOpenResult {
+        initialized: false,
+        audio_open: false,
+    }
+}
+
 // ============================================================================
 // Real `StarfishMediaAPIs` C++ ABI (from RustTube starfish.rs)
 // ============================================================================
@@ -203,6 +268,18 @@ impl NdlV1Ffi {
 #[repr(C, align(16))]
 struct StarfishStorage {
     _data: [u8; 4096],
+}
+
+#[repr(C)]
+struct LegacyStdString {
+    ptr: *const c_char,
+}
+
+#[repr(C)]
+struct ModernStdString {
+    ptr: *const c_char,
+    len: usize,
+    inline_or_cap: [usize; 4],
 }
 
 type SfCallbackWithData =
@@ -220,11 +297,17 @@ struct StarfishFfi {
     >,
     load_legacy:
         Option<unsafe extern "C" fn(*mut c_void, *const c_char, SfCallbackLegacy) -> bool>,
+    feed_modern: Option<unsafe extern "C" fn(*mut ModernStdString, *mut c_void, *const c_char)>,
+    feed_legacy: Option<unsafe extern "C" fn(*mut LegacyStdString, *mut c_void, *const c_char)>,
+    dtor_str_modern: Option<unsafe extern "C" fn(*mut ModernStdString)>,
+    dtor_str_legacy: Option<unsafe extern "C" fn(*mut LegacyStdString)>,
     notify_foreground: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+    notify_background: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
     play: unsafe extern "C" fn(*mut c_void) -> bool,
     pause: unsafe extern "C" fn(*mut c_void) -> bool,
     unload: unsafe extern "C" fn(*mut c_void) -> bool,
     seek: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> bool>,
+    set_volume: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> bool>,
 }
 
 unsafe impl Send for StarfishFfi {}
@@ -256,12 +339,28 @@ impl StarfishFfi {
                 ($sym:expr, $ty:ty) => {{
                     let cs = CString::new($sym).unwrap();
                     let p = dlsym(handle, cs.as_ptr());
+                    let p = if p.is_null() {
+                        dlsym(std::ptr::null_mut(), cs.as_ptr())
+                    } else {
+                        p
+                    };
                     if p.is_null() {
                         None
                     } else {
                         Some(std::mem::transmute::<*mut c_void, $ty>(p))
                     }
                 }};
+            }
+            macro_rules! req_opt {
+                ($opt:expr) => {
+                    match $opt {
+                        Some(v) => v,
+                        None => {
+                            let _ = dlclose(handle);
+                            return None;
+                        }
+                    }
+                };
             }
             let ctor_uid = opt_sym!(
                 "_ZN17StarfishMediaAPIsC1EPKc",
@@ -272,20 +371,21 @@ impl StarfishFfi {
                 unsafe extern "C" fn(*mut c_void)
             );
             if ctor_uid.is_none() && ctor_void.is_none() {
+                let _ = dlclose(handle);
                 return None;
             }
-            let play = opt_sym!(
+            let play = req_opt!(opt_sym!(
                 "_ZN17StarfishMediaAPIs4PlayEv",
                 unsafe extern "C" fn(*mut c_void) -> bool
-            )?;
-            let pause = opt_sym!(
+            ));
+            let pause = req_opt!(opt_sym!(
                 "_ZN17StarfishMediaAPIs5PauseEv",
                 unsafe extern "C" fn(*mut c_void) -> bool
-            )?;
-            let unload = opt_sym!(
+            ));
+            let unload = req_opt!(opt_sym!(
                 "_ZN17StarfishMediaAPIs6UnloadEv",
                 unsafe extern "C" fn(*mut c_void) -> bool
-            )?;
+            ));
             Some(Self {
                 _lib: handle,
                 ctor_uid,
@@ -311,8 +411,28 @@ impl StarfishFfi {
                     "_ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_E",
                     unsafe extern "C" fn(*mut c_void, *const c_char, SfCallbackLegacy) -> bool
                 ),
+                feed_modern: opt_sym!(
+                    "_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc",
+                    unsafe extern "C" fn(*mut ModernStdString, *mut c_void, *const c_char)
+                ),
+                feed_legacy: opt_sym!(
+                    "_ZN17StarfishMediaAPIs4FeedEPKc",
+                    unsafe extern "C" fn(*mut LegacyStdString, *mut c_void, *const c_char)
+                ),
+                dtor_str_modern: opt_sym!(
+                    "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEED1Ev",
+                    unsafe extern "C" fn(*mut ModernStdString)
+                ),
+                dtor_str_legacy: opt_sym!(
+                    "_ZNSsD1Ev",
+                    unsafe extern "C" fn(*mut LegacyStdString)
+                ),
                 notify_foreground: opt_sym!(
                     "_ZN17StarfishMediaAPIs16notifyForegroundEv",
+                    unsafe extern "C" fn(*mut c_void) -> bool
+                ),
+                notify_background: opt_sym!(
+                    "_ZN17StarfishMediaAPIs16notifyBackgroundEv",
                     unsafe extern "C" fn(*mut c_void) -> bool
                 ),
                 play,
@@ -322,6 +442,10 @@ impl StarfishFfi {
                     "_ZN17StarfishMediaAPIs4SeekEPKc",
                     unsafe extern "C" fn(*mut c_void, *const c_char) -> bool
                 ),
+                set_volume: opt_sym!(
+                    "_ZN17StarfishMediaAPIs9SetVolumeEPKc",
+                    unsafe extern "C" fn(*mut c_void, *const c_char) -> bool
+                ),
             })
         }
     }
@@ -329,6 +453,58 @@ impl StarfishFfi {
     #[cfg(not(unix))]
     fn try_load() -> Option<Self> {
         None
+    }
+
+    fn feed_json(&self, obj: *mut c_void, payload: &str) -> Result<String> {
+        let c_payload =
+            CString::new(payload).map_err(|_| Error::Audio("Invalid Starfish feed JSON".into()))?;
+        unsafe {
+            if let Some(f) = self.feed_modern {
+                let mut out = ModernStdString {
+                    ptr: std::ptr::null(),
+                    len: 0,
+                    inline_or_cap: [0; 4],
+                };
+                f(&mut out, obj, c_payload.as_ptr());
+                let text = if !out.ptr.is_null() {
+                    CStr::from_ptr(out.ptr).to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                };
+                if let Some(d) = self.dtor_str_modern {
+                    d(&mut out);
+                }
+                return Ok(text);
+            }
+            if let Some(f) = self.feed_legacy {
+                let mut out = LegacyStdString {
+                    ptr: std::ptr::null(),
+                };
+                f(&mut out, obj, c_payload.as_ptr());
+                let text = if !out.ptr.is_null() {
+                    CStr::from_ptr(out.ptr).to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                };
+                if let Some(d) = self.dtor_str_legacy {
+                    d(&mut out);
+                }
+                return Ok(text);
+            }
+        }
+        Err(Error::Audio("Starfish Feed symbol unavailable".into()))
+    }
+}
+
+impl Drop for StarfishFfi {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self._lib.is_null() {
+            unsafe {
+                let _ = dlclose(self._lib);
+            }
+            self._lib = std::ptr::null_mut();
+        }
     }
 }
 
@@ -354,9 +530,46 @@ impl StarfishStatus {
             frame_ms: AtomicI64::new(-1),
         }
     }
+
+    fn reset(&self) {
+        self.loaded.store(0, Ordering::Release);
+        self.unloaded.store(0, Ordering::Release);
+        self.error.store(0, Ordering::Release);
+        self.playing.store(0, Ordering::Release);
+        self.ended.store(0, Ordering::Release);
+        self.resetting.store(0, Ordering::Release);
+        self.frame_ms.store(-1, Ordering::Release);
+    }
 }
 
-static LEGACY_SF_STATUS_PTR: AtomicU64 = AtomicU64::new(0);
+/// Legacy webOS 3.5 Starfish `Load` callback ABI has no `user_data` parameter.
+/// Ownership of this slot is strictly guarded via `compare_exchange` on acquire/release
+/// so concurrent sessions cannot silently clobber or dangle another session's status pointer.
+static LEGACY_SF_STATUS_PTR: AtomicUsize = AtomicUsize::new(0);
+
+fn acquire_legacy_sf_slot(status_ptr: usize) -> Result<()> {
+    match LEGACY_SF_STATUS_PTR.compare_exchange(
+        0,
+        status_ptr,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => Ok(()),
+        Err(existing) if existing == status_ptr => Ok(()),
+        Err(_) => Err(Error::Audio(
+            "Another legacy Starfish session already owns the callback slot".into(),
+        )),
+    }
+}
+
+fn release_legacy_sf_slot(status_ptr: usize) {
+    let _ = LEGACY_SF_STATUS_PTR.compare_exchange(
+        status_ptr,
+        0,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
 
 fn handle_sf_event(status: &StarfishStatus, kind: c_int, value: i64) {
     if (kind == SF_EVENT_FRAME_READY || kind == SF_EVENT_END_OF_STREAM)
@@ -380,7 +593,9 @@ fn handle_sf_event(status: &StarfishStatus, kind: c_int, value: i64) {
         SF_EVENT_UNLOADED => {
             status.unloaded.store(1, Ordering::Release);
         }
-        SF_EVENT_SEEK_DONE => { status.resetting.store(0, Ordering::Release); }
+        SF_EVENT_SEEK_DONE => {
+            status.resetting.store(0, Ordering::Release);
+        }
         SF_EVENT_PLAYING => {
             status.playing.store(1, Ordering::Release);
         }
@@ -418,6 +633,8 @@ struct StarfishSession {
     status: Box<StarfishStatus>,
     media_id: String,
     loaded: bool,
+    bufferstream_mode: bool,
+    owns_legacy_slot: bool,
 }
 
 impl StarfishSession {
@@ -449,6 +666,8 @@ impl StarfishSession {
             status: Box::new(StarfishStatus::new()),
             media_id,
             loaded: false,
+            bufferstream_mode: false,
+            owns_legacy_slot: false,
         }
     }
 
@@ -456,9 +675,19 @@ impl StarfishSession {
         self.storage.as_mut() as *mut StarfishStorage as *mut c_void
     }
 
+    fn status_addr(&self) -> usize {
+        (&*self.status as *const StarfishStatus) as usize
+    }
+
     fn load(&mut self, load_json: &str) -> Result<()> {
-        let c_load = CString::new(load_json).map_err(|_| Error::Audio("Invalid Starfish JSON".into()))?;
-        let status_ptr = (&*self.status as *const StarfishStatus) as *mut c_void;
+        if self.loaded {
+            self.unload();
+        }
+        self.status.reset();
+        let c_load =
+            CString::new(load_json).map_err(|_| Error::Audio("Invalid Starfish JSON".into()))?;
+        let status_addr = self.status_addr();
+        let status_ptr = status_addr as *mut c_void;
         let obj = self.obj();
         let ok = unsafe {
             if let Some(fg) = self.sf.notify_foreground {
@@ -467,17 +696,48 @@ impl StarfishSession {
             if let Some(load_fn) = self.sf.load_with_data {
                 load_fn(obj, c_load.as_ptr(), starfish_cb_with_data, status_ptr)
             } else if let Some(load_fn) = self.sf.load_legacy {
-                LEGACY_SF_STATUS_PTR.store(status_ptr as u64, Ordering::Release);
+                acquire_legacy_sf_slot(status_addr)?;
+                self.owns_legacy_slot = true;
                 load_fn(obj, c_load.as_ptr(), starfish_cb_legacy)
             } else {
                 false
             }
         };
         if !ok {
+            if self.owns_legacy_slot {
+                release_legacy_sf_slot(status_addr);
+                self.owns_legacy_slot = false;
+            }
             return Err(Error::Audio("StarfishMediaAPIs::Load failed".into()));
         }
         self.loaded = true;
         Ok(())
+    }
+
+    fn feed(&mut self, data: &[u8], pts_ms: u64) -> Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if self.status.error.load(Ordering::Acquire) != 0 {
+            return Err(Error::Audio("Starfish pipeline is in error state".into()));
+        }
+        let pts_ns = (pts_ms as i64).saturating_mul(1_000_000);
+        let body = format!(
+            r#"{{"bufferAddr":"0x{:x}","bufferSize":{},"pts":{},"esData":2}}"#,
+            data.as_ptr() as usize,
+            data.len(),
+            pts_ns
+        );
+        let obj = self.obj();
+        let reply = self.sf.feed_json(obj, &body)?;
+        if reply.contains("BufferFull") || reply.contains("Pending") {
+            return Ok(0);
+        }
+        if reply.contains("Ok") {
+            return Ok(data.len());
+        }
+        self.status.error.store(-1, Ordering::Release);
+        Err(Error::Audio(format!("Starfish Feed rejected: {}", reply)))
     }
 
     fn play(&mut self) -> bool {
@@ -490,9 +750,41 @@ impl StarfishSession {
         unsafe { (self.sf.pause)(obj) }
     }
 
+    fn notify_foreground(&mut self) {
+        if let Some(fg) = self.sf.notify_foreground {
+            let obj = self.obj();
+            unsafe {
+                let _ = fg(obj);
+            }
+        }
+    }
+
+    fn notify_background(&mut self) {
+        if let Some(bg) = self.sf.notify_background {
+            let obj = self.obj();
+            unsafe {
+                let _ = bg(obj);
+            }
+        }
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        if let Some(vol_fn) = self.sf.set_volume {
+            let pct = (volume.clamp(0.0, 1.0) * 100.0).round() as i32;
+            let body = format!(r#"{{"volume":{}}}"#, pct);
+            if let Ok(c) = CString::new(body) {
+                let obj = self.obj();
+                unsafe {
+                    let _ = vol_fn(obj, c.as_ptr());
+                }
+            }
+        }
+    }
+
     fn seek_ms(&mut self, pos_ms: u32) -> bool {
         self.status.resetting.store(1, Ordering::Release);
         self.status.frame_ms.store(-1, Ordering::Release);
+        self.status.ended.store(0, Ordering::Release);
         if let Some(seek_fn) = self.sf.seek {
             if let Ok(msg) = CString::new(pos_ms.to_string()) {
                 let obj = self.obj();
@@ -515,13 +807,17 @@ impl StarfishSession {
             }
             self.loaded = false;
         }
+        self.bufferstream_mode = false;
+        if self.owns_legacy_slot {
+            release_legacy_sf_slot(self.status_addr());
+            self.owns_legacy_slot = false;
+        }
     }
 }
 
 impl Drop for StarfishSession {
     fn drop(&mut self) {
         self.unload();
-        LEGACY_SF_STATUS_PTR.store(0, Ordering::Release);
         let obj = self.obj();
         if let Some(dtor) = self.sf.dtor {
             unsafe { dtor(obj) };
@@ -551,10 +847,111 @@ fn lazy_starfish() -> Option<Arc<StarfishFfi>> {
 enum ActivePipeline {
     Ndl {
         ffi: Arc<NdlV1Ffi>,
+        initialized: bool,
         audio_open: bool,
+        media_loaded: bool,
     },
     Starfish(StarfishSession),
     DesktopFallback,
+}
+
+/// Stereo-linked per-frame linear volume ramp for click-free standalone PCM scaling.
+#[derive(Debug, Clone)]
+struct WebOsVolumeRamp {
+    current: f32,
+    target: f32,
+    remaining_frames: u32,
+    ramp_frames: u32,
+    initialized: bool,
+}
+
+impl WebOsVolumeRamp {
+    fn new(sample_rate: u32, ramp_ms: u32) -> Self {
+        let ramp_frames = ((sample_rate as u64 * ramp_ms as u64) / 1_000).max(1) as u32;
+        Self {
+            current: 1.0,
+            target: 1.0,
+            remaining_frames: 0,
+            ramp_frames,
+            initialized: false,
+        }
+    }
+
+    fn set_sample_rate(&mut self, sample_rate: u32, ramp_ms: u32) {
+        self.ramp_frames = ((sample_rate as u64 * ramp_ms as u64) / 1_000).max(1) as u32;
+    }
+
+    fn reset_for_new_stream(&mut self, initial_volume: f32) {
+        self.current = initial_volume;
+        self.target = initial_volume;
+        self.remaining_frames = 0;
+        self.initialized = false;
+    }
+
+    fn set_target(&mut self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if !self.initialized {
+            self.current = clamped;
+            self.target = clamped;
+            self.remaining_frames = 0;
+        } else if (clamped - self.target).abs() > 1e-6 {
+            self.target = clamped;
+            self.remaining_frames = self.ramp_frames;
+        }
+    }
+
+    fn apply_s16le(&mut self, pcm: &mut [u8]) {
+        self.initialized = true;
+        if self.remaining_frames == 0 && (self.current - 1.0).abs() < 1e-6 {
+            return;
+        }
+        let mut chunks = pcm.chunks_exact_mut(STEREO_S16LE_FRAME_BYTES);
+        for frame in &mut chunks {
+            let gain = self.next_gain();
+            let l = i16::from_le_bytes([frame[0], frame[1]]);
+            let r = i16::from_le_bytes([frame[2], frame[3]]);
+            let sl = ((l as f32) * gain)
+                .round()
+                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let sr = ((r as f32) * gain)
+                .round()
+                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let lb = sl.to_le_bytes();
+            let rb = sr.to_le_bytes();
+            frame[0] = lb[0];
+            frame[1] = lb[1];
+            frame[2] = rb[0];
+            frame[3] = rb[1];
+        }
+        let rem = chunks.into_remainder();
+        if rem.len() >= 2 {
+            let gain = self.current;
+            let s = i16::from_le_bytes([rem[0], rem[1]]);
+            let scaled = ((s as f32) * gain)
+                .round()
+                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let b = scaled.to_le_bytes();
+            rem[0] = b[0];
+            rem[1] = b[1];
+        }
+    }
+
+    #[inline]
+    fn next_gain(&mut self) -> f32 {
+        let gain = self.current;
+        if self.remaining_frames > 0 {
+            self.current += (self.target - self.current) / (self.remaining_frames as f32);
+            self.remaining_frames -= 1;
+            if self.remaining_frames == 0 {
+                self.current = self.target;
+            }
+        }
+        gain
+    }
 }
 
 /// Scales signed 16-bit little-endian PCM samples in-place by `volume` (`0.0..=1.0`).
@@ -569,7 +966,9 @@ pub fn scale_pcm_s16le(pcm: &mut [u8], volume: f32) {
     }
     for pair in pcm.chunks_exact_mut(2) {
         let sample = i16::from_le_bytes([pair[0], pair[1]]);
-        let scaled = ((sample as f32) * gain).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let scaled = ((sample as f32) * gain)
+            .round()
+            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
         let bytes = scaled.to_le_bytes();
         pair[0] = bytes[0];
         pair[1] = bytes[1];
@@ -577,15 +976,22 @@ pub fn scale_pcm_s16le(pcm: &mut [u8], volume: f32) {
 }
 
 /// Audio backend targeting LG webOS NDL DirectMedia / Starfish Media APIs with safe desktop fallback.
-/// Tracks playback position strictly from actual fed PCM / Starfish frame callbacks (never blind wall-clock).
+/// Tracks playback position strictly from exact fed PCM frames / Starfish frame callbacks (zero drift).
 pub struct WebOsAudioBackend {
     app_id: String,
     pipeline: ActivePipeline,
     kind: WebOsPipelineKind,
     current_url: Option<String>,
     quality: AudioQuality,
+    sample_rate: u32,
     playing: bool,
+    was_playing_before_focus_loss: bool,
     volume: f32,
+    volume_ramp: WebOsVolumeRamp,
+    // Exact drift-free frame/byte position accumulator
+    pcm_base_position_ms: u32,
+    pcm_frames_fed: u64,
+    pcm_byte_remainder: usize,
     hw_position_ms: u32,
     stalled: bool,
     opening_device: bool,
@@ -594,36 +1000,15 @@ pub struct WebOsAudioBackend {
 
 impl WebOsAudioBackend {
     pub fn new(app_id: &str) -> Self {
+        let sample_rate = DEFAULT_BACKEND_SAMPLE_RATE_HZ;
         let (pipeline, kind) = if let Some(ndl) = lazy_ndl() {
-            let mut audio_open = false;
-            if let Ok(c_app) = CString::new(app_id) {
-                unsafe {
-                    if (ndl.init)(c_app.as_ptr(), Some(ndl_resource_released)) == 0 {
-                        if let Some(set_state) = ndl.set_app_state {
-                            let _ = set_state(0);
-                        }
-                        if let Some(open_fn) = ndl.audio_open {
-                            let mut info = NdlAudioInfo {
-                                number_of_channel: 2,
-                                bit_per_sample: 16,
-                                no_delay_mode: -1,
-                                no_delay_upper_time: 0,
-                                no_delay_lower_time: 0,
-                                channel: 0,
-                                source: 3,
-                                frequency: ndl_freq_enum(44100),
-                            };
-                            if open_fn(&mut info) == 0 {
-                                audio_open = true;
-                            }
-                        }
-                    }
-                }
-            }
+            let open = open_ndl_audio(&ndl, app_id, sample_rate);
             (
                 ActivePipeline::Ndl {
                     ffi: ndl,
-                    audio_open,
+                    initialized: open.initialized,
+                    audio_open: open.audio_open,
+                    media_loaded: false,
                 },
                 WebOsPipelineKind::NdlDirectMedia,
             )
@@ -645,8 +1030,14 @@ impl WebOsAudioBackend {
             kind,
             current_url: None,
             quality: AudioQuality::High320,
+            sample_rate,
             playing: false,
+            was_playing_before_focus_loss: false,
             volume: 1.0,
+            volume_ramp: WebOsVolumeRamp::new(sample_rate, WEBOS_VOLUME_RAMP_MS),
+            pcm_base_position_ms: 0,
+            pcm_frames_fed: 0,
+            pcm_byte_remainder: 0,
             hw_position_ms: 0,
             stalled: false,
             opening_device: false,
@@ -681,20 +1072,218 @@ impl WebOsAudioBackend {
         }
     }
 
-    /// Simulates advancing hardware/fed playback position in host tests.
+    /// Simulates advancing hardware/fed playback position in host unit tests.
+    #[cfg(test)]
     pub fn advance_hw_position_ms(&mut self, delta_ms: u32) {
         if self.playing && !self.stalled {
-            self.hw_position_ms = self.hw_position_ms.saturating_add(delta_ms);
+            self.pcm_base_position_ms = self.pcm_base_position_ms.saturating_add(delta_ms);
+            self.recompute_hw_position_ms();
         }
     }
 
+    fn is_pcm_bufferstream_url(url: &str) -> bool {
+        let trimmed = url.trim();
+        trimmed.is_empty() || trimmed.starts_with("pcm://")
+    }
+
+    /// Builds a StarfishMediaAPIs audio-only `BUFFERSTREAM` Load JSON payload for raw s16le PCM.
+    pub fn build_bufferstream_pcm_load_json(&self, start_position_ms: u32) -> String {
+        let pts_ns = (start_position_ms as i64).saturating_mul(1_000_000);
+        let freq_khz = (self.sample_rate.max(8_000) as f64) / 1000.0;
+        format!(
+            r#"{{"args":[{{"mediaTransportType":"BUFFERSTREAM","option":{{"appId":"{}","queryPosition":false,"seekMode":"keep-rate","externalStreamingInfo":{{"contents":{{"format":"RAW","provider":"Chrome","codec":{{"audio":"PCM"}},"esInfo":{{"pauseAtDecodeTime":false,"seperatedPTS":true,"ptsToDecode":{}}},"pcmInfo":{{"channels":2,"frequency":{:.3},"bitsPerSample":16,"format":"S16LE"}}}},"restartStreaming":false,"totalStreamSize":256,"bufferingCtrInfo":{{"preBufferByte":0,"bufferMinLevel":0,"bufferMaxLevel":0,"qBufferLevelAudio":0,"srcBufferLevelAudio":{{"minimum":1024,"maximum":1048576}}}}}},"adaptiveStreaming":{{"audioOnly":true}}}}}}]}}"#,
+            self.app_id, pts_ns, freq_khz
+        )
+    }
+
     pub fn build_audio_load_json(&self, url: &str, quality: AudioQuality) -> String {
+        if Self::is_pcm_bufferstream_url(url) {
+            return self.build_bufferstream_pcm_load_json(0);
+        }
         format!(
             r#"{{"args":[{{"mediaTransportType":"URI","option":{{"appId":"{}","audioOnly":true,"bitrateKbps":{},"uri":"{}"}}}}]}}"#,
             self.app_id,
             quality.bitrate_kbps(),
             spotirust_core::json::escape_json_str(url)
         )
+    }
+
+    fn reset_position_at(&mut self, pos_ms: u32) {
+        self.pcm_base_position_ms = pos_ms;
+        self.pcm_frames_fed = 0;
+        self.pcm_byte_remainder = 0;
+        self.hw_position_ms = pos_ms;
+    }
+
+    fn advance_position_by_bytes(&mut self, accepted_bytes: usize) {
+        let total_bytes = self.pcm_byte_remainder + accepted_bytes;
+        let frames = total_bytes / STEREO_S16LE_FRAME_BYTES;
+        self.pcm_byte_remainder = total_bytes % STEREO_S16LE_FRAME_BYTES;
+        self.pcm_frames_fed = self.pcm_frames_fed.saturating_add(frames as u64);
+        self.recompute_hw_position_ms();
+    }
+
+    fn recompute_hw_position_ms(&mut self) {
+        let sr = self.sample_rate.max(1) as u64;
+        let elapsed_ms = (self.pcm_frames_fed.saturating_mul(1_000) / sr) as u32;
+        self.hw_position_ms = self.pcm_base_position_ms.saturating_add(elapsed_ms);
+    }
+
+    fn reopen_ndl_if_needed(&mut self) -> Result<()> {
+        let app_id = self.app_id.clone();
+        let sample_rate = self.sample_rate;
+        if let ActivePipeline::Ndl {
+            ref ffi,
+            ref mut initialized,
+            ref mut audio_open,
+            ref mut media_loaded,
+        } = self.pipeline
+        {
+            let resource_released = NDL_RESOURCE_RELEASED.load(Ordering::Acquire);
+            let need_reopen = resource_released || !*initialized;
+            if need_reopen {
+                self.opening_device = true;
+                unsafe {
+                    if *media_loaded {
+                        if let Some(unload) = ffi.media_unload {
+                            let _ = unload();
+                        }
+                        *media_loaded = false;
+                    }
+                    if *audio_open {
+                        if let Some(close_fn) = ffi.audio_close {
+                            let _ = close_fn();
+                        }
+                        *audio_open = false;
+                    }
+                    if *initialized {
+                        let _ = (ffi.quit)();
+                        *initialized = false;
+                    }
+                }
+                let res = open_ndl_audio(ffi, &app_id, sample_rate);
+                *initialized = res.initialized;
+                *audio_open = res.audio_open;
+                self.opening_device = false;
+                if !*initialized {
+                    self.stalled = true;
+                    return Err(Error::Audio(
+                        "Failed to reopen NDL DirectMedia after resource release".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn feed_pcm_internal(&mut self, pcm: &[u8], apply_volume: bool) -> Result<usize> {
+        if pcm.is_empty() {
+            return Ok(0);
+        }
+        if matches!(self.pipeline, ActivePipeline::Ndl { .. })
+            && NDL_RESOURCE_RELEASED.load(Ordering::Acquire)
+        {
+            self.stalled = true;
+            return Err(Error::Audio("NDL audio resource released by webOS".into()));
+        }
+
+        let mut owned_buf: Vec<u8>;
+        let data: &[u8] = if apply_volume {
+            owned_buf = pcm.to_vec();
+            self.volume_ramp.apply_s16le(&mut owned_buf);
+            &owned_buf
+        } else {
+            pcm
+        };
+
+        let pts_ms = self.hw_position_ms as u64;
+        // If Starfish was loaded in URI mode (or not yet loaded for PCM), switch to BUFFERSTREAM
+        // before calling StarfishMediaAPIs::Feed.
+        let need_starfish_bs = matches!(
+            &self.pipeline,
+            ActivePipeline::Starfish(session) if !session.loaded || !session.bufferstream_mode
+        );
+        if need_starfish_bs {
+            let bs_json = self.build_bufferstream_pcm_load_json(self.hw_position_ms);
+            let vol = self.volume;
+            let is_playing = self.playing;
+            if let ActivePipeline::Starfish(ref mut session) = self.pipeline {
+                session.load(&bs_json)?;
+                session.bufferstream_mode = true;
+                session.set_volume(vol);
+                if is_playing {
+                    session.notify_foreground();
+                    let _ = session.play();
+                }
+            }
+        }
+        let accepted = match &mut self.pipeline {
+            ActivePipeline::Ndl {
+                ffi,
+                audio_open,
+                media_loaded,
+                ..
+            } => {
+                if *audio_open {
+                    if let Some(play_fn) = ffi.audio_play {
+                        let rc = unsafe {
+                            play_fn(data.as_ptr() as *mut c_void, data.len() as c_uint)
+                        };
+                        if rc != 0 {
+                            self.stalled = true;
+                            return Err(Error::Audio(format!(
+                                "NDL_DirectAudioPlay failed with rc={}",
+                                rc
+                            )));
+                        }
+                    }
+                    data.len()
+                } else if *media_loaded {
+                    if let Some(feed_fn) = ffi.media_feed {
+                        let rc = unsafe {
+                            feed_fn(
+                                data.as_ptr() as *const c_void,
+                                data.len() as c_uint,
+                                pts_ms as c_ulonglong,
+                                1,
+                            )
+                        };
+                        if rc != 0 {
+                            self.stalled = true;
+                            return Err(Error::Audio(format!(
+                                "NDL_DirectMediaFeed failed with rc={}",
+                                rc
+                            )));
+                        }
+                    }
+                    data.len()
+                } else {
+                    self.stalled = true;
+                    return Err(Error::Audio("NDL audio pipeline is not open".into()));
+                }
+            }
+            ActivePipeline::Starfish(session) => session.feed(data, pts_ms)?,
+            ActivePipeline::DesktopFallback => {
+                if data.len() >= MAX_PCM_SINK_BYTES {
+                    self.pcm_sink_buffer.clear();
+                    let start = data.len() - MAX_PCM_SINK_BYTES;
+                    self.pcm_sink_buffer.extend_from_slice(&data[start..]);
+                } else {
+                    let total = self.pcm_sink_buffer.len() + data.len();
+                    if total > MAX_PCM_SINK_BYTES {
+                        let excess = total - MAX_PCM_SINK_BYTES;
+                        self.pcm_sink_buffer.drain(..excess);
+                    }
+                    self.pcm_sink_buffer.extend_from_slice(data);
+                }
+                data.len()
+            }
+        };
+
+        if accepted > 0 {
+            self.advance_position_by_bytes(accepted);
+        }
+        Ok(accepted)
     }
 }
 
@@ -710,9 +1299,17 @@ impl Default for WebOsAudioBackend {
 impl Drop for WebOsAudioBackend {
     fn drop(&mut self) {
         match &mut self.pipeline {
-            ActivePipeline::Ndl { ffi, audio_open } => unsafe {
-                if let Some(unload) = ffi.media_unload {
-                    let _ = unload();
+            ActivePipeline::Ndl {
+                ffi,
+                initialized,
+                audio_open,
+                media_loaded,
+            } => unsafe {
+                if *media_loaded {
+                    if let Some(unload) = ffi.media_unload {
+                        let _ = unload();
+                    }
+                    *media_loaded = false;
                 }
                 if *audio_open {
                     if let Some(close_fn) = ffi.audio_close {
@@ -720,7 +1317,10 @@ impl Drop for WebOsAudioBackend {
                     }
                     *audio_open = false;
                 }
-                let _ = (ffi.quit)();
+                if *initialized {
+                    let _ = (ffi.quit)();
+                    *initialized = false;
+                }
             },
             ActivePipeline::Starfish(session) => {
                 session.unload();
@@ -732,31 +1332,62 @@ impl Drop for WebOsAudioBackend {
 
 impl AudioBackend for WebOsAudioBackend {
     fn load_stream(&mut self, url: &str, quality: AudioQuality) -> Result<()> {
-        if url.trim().is_empty() {
-            return Err(Error::InvalidInput("Stream URL cannot be empty".into()));
-        }
+        let is_pcm_bs = Self::is_pcm_bufferstream_url(url);
         self.pcm_sink_buffer.clear();
-        self.current_url = Some(url.to_string());
+        self.current_url = Some(if url.trim().is_empty() {
+            "pcm://local".to_string()
+        } else {
+            url.to_string()
+        });
         self.quality = quality;
-        self.hw_position_ms = 0;
+        self.reset_position_at(0);
         self.playing = false;
         self.stalled = false;
+        self.volume_ramp.reset_for_new_stream(self.volume);
+
+        self.reopen_ndl_if_needed()?;
 
         let load_json = self.build_audio_load_json(url, quality);
+        let volume = self.volume;
+        let sample_rate = self.sample_rate;
         match &mut self.pipeline {
-            ActivePipeline::Ndl { ffi, .. } => {
-                if let Some(load_fn) = ffi.media_load {
-                    let info = NdlDirectMediaDataInfo {
-                        audio_channels: 2,
-                        audio_sample_rate: 44100,
-                        audio_codec: 1,
-                        pts: 0,
-                    };
-                    let _ = unsafe { load_fn(&info, None) };
+            ActivePipeline::Ndl {
+                ffi,
+                audio_open,
+                media_loaded,
+                ..
+            } => {
+                // If NDL_DirectAudioOpen wasn't available, fall back to NDL_DirectMediaLoad.
+                if !*audio_open {
+                    if let Some(load_fn) = ffi.media_load {
+                        if *media_loaded {
+                            if let Some(unload) = ffi.media_unload {
+                                let _ = unsafe { unload() };
+                            }
+                            *media_loaded = false;
+                        }
+                        let info = NdlDirectMediaDataInfo {
+                            audio_channels: 2,
+                            audio_sample_rate: sample_rate as c_int,
+                            audio_codec: 1,
+                            pts: 0,
+                        };
+                        let rc = unsafe { load_fn(&info, None) };
+                        if rc != 0 {
+                            self.stalled = true;
+                            return Err(Error::Audio(format!(
+                                "NDL_DirectMediaLoad failed with rc={}",
+                                rc
+                            )));
+                        }
+                        *media_loaded = true;
+                    }
                 }
             }
             ActivePipeline::Starfish(session) => {
                 session.load(&load_json)?;
+                session.bufferstream_mode = is_pcm_bs;
+                session.set_volume(volume);
             }
             ActivePipeline::DesktopFallback => {}
         }
@@ -767,9 +1398,12 @@ impl AudioBackend for WebOsAudioBackend {
         if self.current_url.is_none() {
             return Err(Error::Audio("No stream loaded".into()));
         }
+        self.reopen_ndl_if_needed()?;
         if !self.playing {
             match &mut self.pipeline {
-                ActivePipeline::Ndl { ffi, audio_open } => {
+                ActivePipeline::Ndl {
+                    ffi, audio_open, ..
+                } => {
                     if *audio_open {
                         if let Some(resume_fn) = ffi.audio_resume {
                             let _ = unsafe { resume_fn() };
@@ -777,7 +1411,11 @@ impl AudioBackend for WebOsAudioBackend {
                     }
                 }
                 ActivePipeline::Starfish(session) => {
-                    let _ = session.play();
+                    session.notify_foreground();
+                    if !session.play() {
+                        self.stalled = true;
+                        return Err(Error::Audio("StarfishMediaAPIs::Play failed".into()));
+                    }
                 }
                 ActivePipeline::DesktopFallback => {}
             }
@@ -789,7 +1427,9 @@ impl AudioBackend for WebOsAudioBackend {
     fn pause(&mut self) -> Result<()> {
         if self.playing {
             match &mut self.pipeline {
-                ActivePipeline::Ndl { ffi, audio_open } => {
+                ActivePipeline::Ndl {
+                    ffi, audio_open, ..
+                } => {
                     if *audio_open {
                         if let Some(pause_fn) = ffi.audio_pause {
                             let _ = unsafe { pause_fn() };
@@ -808,7 +1448,7 @@ impl AudioBackend for WebOsAudioBackend {
 
     fn seek_ms(&mut self, position_ms: u32) -> Result<()> {
         self.flush_buffers();
-        self.hw_position_ms = position_ms;
+        self.reset_position_at(position_ms);
         self.stalled = false;
         if let ActivePipeline::Starfish(ref mut session) = self.pipeline {
             let _ = session.seek_ms(position_ms);
@@ -817,11 +1457,16 @@ impl AudioBackend for WebOsAudioBackend {
     }
 
     fn set_volume(&mut self, volume: f32) -> Result<()> {
-        self.volume = if volume.is_finite() {
+        let clamped = if volume.is_finite() {
             volume.clamp(0.0, 1.0)
         } else {
             0.0
         };
+        self.volume = clamped;
+        self.volume_ramp.set_target(clamped);
+        if let ActivePipeline::Starfish(ref mut session) = self.pipeline {
+            session.set_volume(clamped);
+        }
         Ok(())
     }
 
@@ -840,23 +1485,44 @@ impl AudioBackend for WebOsAudioBackend {
     }
 
     fn is_stalled(&self) -> bool {
-        if let ActivePipeline::Starfish(ref session) = self.pipeline {
-            if session.status.error.load(Ordering::Acquire) != 0 {
-                return true;
+        match &self.pipeline {
+            ActivePipeline::Ndl { .. } => {
+                if NDL_RESOURCE_RELEASED.load(Ordering::Acquire) {
+                    return true;
+                }
             }
+            ActivePipeline::Starfish(session) => {
+                if session.status.error.load(Ordering::Acquire) != 0 {
+                    return true;
+                }
+            }
+            ActivePipeline::DesktopFallback => {}
         }
         self.stalled
     }
 
+    fn is_ended(&self) -> bool {
+        match &self.pipeline {
+            ActivePipeline::Starfish(session) => session.status.ended.load(Ordering::Acquire) != 0,
+            _ => false,
+        }
+    }
+
     fn stop(&mut self) -> Result<()> {
         self.playing = false;
-        self.hw_position_ms = 0;
+        self.was_playing_before_focus_loss = false;
+        self.reset_position_at(0);
         self.stalled = false;
         self.pcm_sink_buffer.clear();
         match &mut self.pipeline {
-            ActivePipeline::Ndl { ffi, .. } => {
-                if let Some(unload) = ffi.media_unload {
-                    let _ = unsafe { unload() };
+            ActivePipeline::Ndl {
+                ffi, media_loaded, ..
+            } => {
+                if *media_loaded {
+                    if let Some(unload) = ffi.media_unload {
+                        let _ = unsafe { unload() };
+                    }
+                    *media_loaded = false;
                 }
             }
             ActivePipeline::Starfish(session) => {
@@ -868,58 +1534,91 @@ impl AudioBackend for WebOsAudioBackend {
     }
 
     fn feed_pcm(&mut self, pcm: &[u8]) -> Result<usize> {
-        if pcm.is_empty() {
-            return Ok(0);
-        }
-        let mut scaled = pcm.to_vec();
-        scale_pcm_s16le(&mut scaled, self.volume);
+        self.feed_pcm_internal(pcm, true)
+    }
 
-        // Advance hardware position based on 44.1kHz stereo 16-bit PCM duration (176.4 bytes/ms)
-        let delta_ms = ((scaled.len() as u64) * 1000 / 176_400) as u32;
-        if delta_ms > 0 {
-            self.hw_position_ms = self.hw_position_ms.saturating_add(delta_ms);
-        }
+    fn feed_processed_pcm(&mut self, pcm: &[u8]) -> Result<usize> {
+        // Already processed by AudioEngine's single-pass DSP chain — do NOT scale twice!
+        self.feed_pcm_internal(pcm, false)
+    }
 
-        match &mut self.pipeline {
-            ActivePipeline::Ndl { ffi, audio_open } => {
+    fn applies_software_volume(&self) -> bool {
+        true
+    }
+
+    fn set_sample_rate(&mut self, sample_rate: u32) -> Result<()> {
+        if sample_rate < 8_000 {
+            return Err(Error::InvalidInput("Sample rate must be >= 8000 Hz".into()));
+        }
+        if sample_rate != self.sample_rate {
+            // Preserve current hw_position_ms smoothly across sample-rate changes.
+            let current_pos = self.hw_position_ms;
+            let was_playing = self.playing;
+            self.sample_rate = sample_rate;
+            self.reset_position_at(current_pos);
+            self.volume_ramp
+                .set_sample_rate(sample_rate, WEBOS_VOLUME_RAMP_MS);
+
+            // Reopen NDL_DirectAudioOpen with the new sampling frequency enum if currently open.
+            if let ActivePipeline::Ndl {
+                ref ffi,
+                ref mut audio_open,
+                ..
+            } = self.pipeline
+            {
                 if *audio_open {
-                    if let Some(play_fn) = ffi.audio_play {
-                        let _ = unsafe {
-                            play_fn(scaled.as_mut_ptr() as *mut c_void, scaled.len() as c_uint)
+                    unsafe {
+                        if let Some(close_fn) = ffi.audio_close {
+                            let _ = close_fn();
+                        }
+                    }
+                    *audio_open = false;
+                    if let Some(open_fn) = ffi.audio_open {
+                        let mut info = NdlAudioInfo {
+                            number_of_channel: 2,
+                            bit_per_sample: 16,
+                            no_delay_mode: -1,
+                            no_delay_upper_time: 0,
+                            no_delay_lower_time: 0,
+                            channel: 0,
+                            source: 1, // PCM s16le
+                            frequency: ndl_freq_enum(sample_rate),
                         };
+                        let rc = unsafe { open_fn(&mut info) };
+                        if rc != 0 {
+                            self.stalled = true;
+                            return Err(Error::Audio(format!(
+                                "NDL_DirectAudioOpen failed for {} Hz with rc={}",
+                                sample_rate, rc
+                            )));
+                        }
+                        *audio_open = true;
+                        if was_playing {
+                            if let Some(resume_fn) = ffi.audio_resume {
+                                unsafe {
+                                    let _ = resume_fn();
+                                }
+                            }
+                        }
                     }
-                } else if let Some(feed_fn) = ffi.media_feed {
-                    let _ = unsafe {
-                        feed_fn(
-                            scaled.as_ptr() as *const c_void,
-                            scaled.len() as c_uint,
-                            self.hw_position_ms as c_ulonglong,
-                            1,
-                        )
-                    };
-                }
-            }
-            ActivePipeline::Starfish(_) | ActivePipeline::DesktopFallback => {
-                if scaled.len() >= MAX_PCM_SINK_BYTES {
-                    self.pcm_sink_buffer.clear();
-                    let start = scaled.len() - MAX_PCM_SINK_BYTES;
-                    self.pcm_sink_buffer.extend_from_slice(&scaled[start..]);
-                } else {
-                    let total = self.pcm_sink_buffer.len() + scaled.len();
-                    if total > MAX_PCM_SINK_BYTES {
-                        let excess = total - MAX_PCM_SINK_BYTES;
-                        self.pcm_sink_buffer.drain(..excess);
-                    }
-                    self.pcm_sink_buffer.extend_from_slice(&scaled);
                 }
             }
         }
-        Ok(scaled.len())
+        Ok(())
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
     }
 
     fn flush_buffers(&mut self) {
         self.pcm_sink_buffer.clear();
-        if let ActivePipeline::Ndl { ref ffi, audio_open } = self.pipeline {
+        if let ActivePipeline::Ndl {
+            ref ffi,
+            audio_open,
+            ..
+        } = self.pipeline
+        {
             if audio_open {
                 unsafe {
                     if let Some(p) = ffi.audio_pause {
@@ -942,6 +1641,129 @@ impl AudioBackend for WebOsAudioBackend {
         self.opening_device
     }
 
+    fn on_focus_lost(&mut self) -> Result<()> {
+        self.was_playing_before_focus_loss = self.playing;
+        self.pause()?;
+        match &mut self.pipeline {
+            ActivePipeline::Ndl { ffi, .. } => {
+                if let Some(set_state) = ffi.set_app_state {
+                    unsafe {
+                        let _ = set_state(1); // background
+                    }
+                }
+            }
+            ActivePipeline::Starfish(session) => {
+                session.notify_background();
+            }
+            ActivePipeline::DesktopFallback => {}
+        }
+        Ok(())
+    }
+
+    fn on_focus_gained(&mut self) -> Result<()> {
+        match &mut self.pipeline {
+            ActivePipeline::Ndl { ffi, .. } => {
+                if let Some(set_state) = ffi.set_app_state {
+                    unsafe {
+                        let _ = set_state(0); // foreground
+                    }
+                }
+            }
+            ActivePipeline::Starfish(session) => {
+                session.notify_foreground();
+            }
+            ActivePipeline::DesktopFallback => {}
+        }
+        if self.is_stalled() {
+            self.recover_pipeline()?;
+        }
+        if self.was_playing_before_focus_loss && self.current_url.is_some() {
+            self.was_playing_before_focus_loss = false;
+            self.play()?;
+        }
+        Ok(())
+    }
+
+    fn recover_pipeline(&mut self) -> Result<()> {
+        let resume_pos = self.position_ms();
+        let was_playing = self.playing;
+        let url_opt = self.current_url.clone();
+        let quality = self.quality;
+        self.stalled = false;
+
+        match &self.pipeline {
+            ActivePipeline::Ndl { .. } => {
+                self.reopen_ndl_if_needed()?;
+                let sample_rate = self.sample_rate;
+                if url_opt.is_some() {
+                    if let ActivePipeline::Ndl {
+                        ref ffi,
+                        initialized,
+                        audio_open,
+                        ref mut media_loaded,
+                    } = self.pipeline
+                    {
+                        if initialized && !audio_open && !*media_loaded {
+                            if let Some(load_fn) = ffi.media_load {
+                                let info = NdlDirectMediaDataInfo {
+                                    audio_channels: 2,
+                                    audio_sample_rate: sample_rate as c_int,
+                                    audio_codec: 1,
+                                    pts: resume_pos as c_ulonglong,
+                                };
+                                let rc = unsafe { load_fn(&info, None) };
+                                if rc != 0 {
+                                    self.stalled = true;
+                                    return Err(Error::Audio(format!(
+                                        "NDL_DirectMediaLoad recovery failed with rc={}",
+                                        rc
+                                    )));
+                                }
+                                *media_loaded = true;
+                            }
+                        }
+                    }
+                }
+            }
+            ActivePipeline::Starfish(_) => {
+                let is_bs = matches!(
+                    &self.pipeline,
+                    ActivePipeline::Starfish(s) if s.bufferstream_mode
+                );
+                if is_bs || url_opt.is_some() {
+                    let load_json = if is_bs {
+                        self.build_bufferstream_pcm_load_json(resume_pos)
+                    } else if let Some(ref url) = url_opt {
+                        self.build_audio_load_json(url, quality)
+                    } else {
+                        self.build_bufferstream_pcm_load_json(resume_pos)
+                    };
+                    let volume = self.volume;
+                    if let ActivePipeline::Starfish(ref mut session) = self.pipeline {
+                        session.load(&load_json)?;
+                        session.bufferstream_mode = is_bs
+                            || url_opt
+                                .as_deref()
+                                .map(Self::is_pcm_bufferstream_url)
+                                .unwrap_or(true);
+                        session.set_volume(volume);
+                        if resume_pos > 0 && !session.bufferstream_mode {
+                            let _ = session.seek_ms(resume_pos);
+                        }
+                        if was_playing {
+                            session.notify_foreground();
+                            let _ = session.play();
+                        }
+                    }
+                }
+            }
+            ActivePipeline::DesktopFallback => {}
+        }
+        self.reset_position_at(resume_pos);
+        self.playing = was_playing;
+        Ok(())
+    }
+
     fn name(&self) -> &'static str {
         match self.kind {
             WebOsPipelineKind::NdlDirectMedia => "webos-ndl-directmedia",
@@ -950,7 +1772,6 @@ impl AudioBackend for WebOsAudioBackend {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -964,7 +1785,6 @@ mod tests {
             .unwrap();
         backend.play().unwrap();
 
-        // Feed > 1 MB (32 * 32 KB = 1,048,576 bytes) of PCM
         let chunk = vec![0x11u8; 32 * 1024];
         for _ in 0..32 {
             backend.feed_pcm(&chunk).unwrap();
@@ -974,26 +1794,147 @@ mod tests {
     }
 
     #[test]
+    fn test_drift_free_position_accounting_on_small_chunks_44100_and_48000() {
+        // 44.1 kHz: 1764 chunks of 100 bytes = 176,400 bytes = 44,100 frames = EXACTLY 1000 ms
+        let mut b44 = WebOsAudioBackend::new("com.spotirust.app");
+        b44.load_stream("https://audio.example/s44.ogg", AudioQuality::High320)
+            .unwrap();
+        b44.play().unwrap();
+        let small = vec![0u8; 100];
+        for _ in 0..1764 {
+            b44.feed_processed_pcm(&small).unwrap();
+        }
+        assert_eq!(b44.position_ms(), 1_000);
+
+        // 48 kHz: 1500 chunks of 128 bytes = 192,000 bytes = 48,000 frames = EXACTLY 1000 ms
+        let mut b48 = WebOsAudioBackend::new("com.spotirust.app");
+        b48.set_sample_rate(48_000).unwrap();
+        b48.load_stream("https://audio.example/s48.ogg", AudioQuality::High320)
+            .unwrap();
+        b48.play().unwrap();
+        let small128 = vec![0u8; 128];
+        for _ in 0..1500 {
+            b48.feed_processed_pcm(&small128).unwrap();
+        }
+        assert_eq!(b48.position_ms(), 1_000);
+    }
+
+    #[test]
+    fn test_legacy_starfish_slot_guard_prevents_clobbering() {
+        let a = 0x1000usize;
+        let b = 0x2000usize;
+        release_legacy_sf_slot(a);
+        release_legacy_sf_slot(b);
+        assert!(acquire_legacy_sf_slot(a).is_ok());
+        assert!(acquire_legacy_sf_slot(b).is_err());
+        release_legacy_sf_slot(b); // non-owner cannot clear `a`
+        assert!(acquire_legacy_sf_slot(b).is_err());
+        release_legacy_sf_slot(a); // owner clears cleanly
+        assert!(acquire_legacy_sf_slot(b).is_ok());
+        release_legacy_sf_slot(b);
+    }
+
+    #[test]
     fn test_starfish_status_resets_frame_ms_on_seek_and_ignores_stale_frames() {
         let status = StarfishStatus::new();
         assert_eq!(status.frame_ms.load(Ordering::Acquire), -1);
 
-        // Normal frame delivery at 42_000 ms
         handle_sf_event(&status, SF_EVENT_FRAME_READY, 42_000_000_000);
         assert_eq!(status.frame_ms.load(Ordering::Acquire), 42_000);
 
-        // Simulate seek: resetting=1, frame_ms=-1
         status.resetting.store(1, Ordering::Release);
         status.frame_ms.store(-1, Ordering::Release);
 
-        // Stale pre-seek frame arrives before SEEK_DONE -> must be ignored
         handle_sf_event(&status, SF_EVENT_FRAME_READY, 42_500_000_000);
+        handle_sf_event(&status, SF_EVENT_END_OF_STREAM, 0);
         assert_eq!(status.frame_ms.load(Ordering::Acquire), -1);
+        assert_eq!(status.ended.load(Ordering::Acquire), 0);
 
-        // SEEK_DONE clears resetting, new frame at 10_000 ms is accepted
         handle_sf_event(&status, SF_EVENT_SEEK_DONE, 0);
         assert_eq!(status.resetting.load(Ordering::Acquire), 0);
         handle_sf_event(&status, SF_EVENT_FRAME_READY, 10_000_000_000);
         assert_eq!(status.frame_ms.load(Ordering::Acquire), 10_000);
+
+        handle_sf_event(&status, SF_EVENT_ERROR, 5);
+        handle_sf_event(&status, SF_EVENT_END_OF_STREAM, 0);
+        assert_eq!(status.error.load(Ordering::Acquire), 5);
+        assert_eq!(status.ended.load(Ordering::Acquire), 1);
+        status.reset();
+        assert_eq!(status.error.load(Ordering::Acquire), 0);
+        assert_eq!(status.ended.load(Ordering::Acquire), 0);
+        assert_eq!(status.frame_ms.load(Ordering::Acquire), -1);
+    }
+
+    #[test]
+    fn test_webos_backend_smooth_volume_ramp_and_focus_recovery() {
+        let mut backend = WebOsAudioBackend::new("com.spotirust.app");
+        backend
+            .load_stream("https://audio.example/ramp.ogg", AudioQuality::High320)
+            .unwrap();
+        backend.play().unwrap();
+
+        let mut init_pcm = Vec::with_capacity(400);
+        for _ in 0..100 {
+            init_pcm.extend_from_slice(&10_000i16.to_le_bytes());
+            init_pcm.extend_from_slice(&10_000i16.to_le_bytes());
+        }
+        backend.feed_pcm(&init_pcm).unwrap();
+
+        backend.set_volume(0.25).unwrap();
+        let ramp_frames =
+            (DEFAULT_BACKEND_SAMPLE_RATE_HZ as usize * WEBOS_VOLUME_RAMP_MS as usize) / 1000;
+        let mut ramp_pcm = Vec::with_capacity((ramp_frames + 16) * 4);
+        for _ in 0..(ramp_frames + 16) {
+            ramp_pcm.extend_from_slice(&10_000i16.to_le_bytes());
+            ramp_pcm.extend_from_slice(&10_000i16.to_le_bytes());
+        }
+        backend.feed_pcm(&ramp_pcm).unwrap();
+
+        let out = backend.last_pcm_bytes();
+        let chunk_start = out.len() - ramp_pcm.len();
+        let first_l = i16::from_le_bytes([out[chunk_start], out[chunk_start + 1]]);
+        let first_r = i16::from_le_bytes([out[chunk_start + 2], out[chunk_start + 3]]);
+        assert_eq!(first_l, first_r);
+        assert!(
+            first_l > 9_000,
+            "expected smooth start near 10000, got {}",
+            first_l
+        );
+
+        let last_l = i16::from_le_bytes([out[out.len() - 4], out[out.len() - 3]]);
+        let last_r = i16::from_le_bytes([out[out.len() - 2], out[out.len() - 1]]);
+        assert_eq!(last_l, last_r);
+        assert!(
+            (last_l - 2_500).abs() <= 2,
+            "expected settled 2500, got {}",
+            last_l
+        );
+
+        backend.on_focus_lost().unwrap();
+        assert!(!backend.playing);
+        backend.on_focus_gained().unwrap();
+        assert!(backend.playing);
+    }
+
+    #[test]
+    fn test_starfish_pcm_bufferstream_json_for_pcm_and_empty_url() {
+        let mut backend = WebOsAudioBackend::new("com.spotirust.tv");
+        let uri_json = backend.build_audio_load_json("https://audio.example/track.ogg", AudioQuality::High320);
+        assert!(uri_json.contains(r#""mediaTransportType":"URI""#));
+
+        let pcm_json = backend.build_audio_load_json("pcm://track1", AudioQuality::High320);
+        assert!(pcm_json.contains(r#""mediaTransportType":"BUFFERSTREAM""#));
+        assert!(pcm_json.contains(r#""audio":"PCM""#));
+        assert!(pcm_json.contains(r#""frequency":44.100"#));
+        assert!(pcm_json.contains(r#""audioOnly":true"#));
+
+        backend.set_sample_rate(48_000).unwrap();
+        let empty_json = backend.build_audio_load_json("", AudioQuality::High320);
+        assert!(empty_json.contains(r#""mediaTransportType":"BUFFERSTREAM""#));
+        assert!(empty_json.contains(r#""frequency":48.000"#));
+
+        // load_stream accepts both empty URL and pcm:// without InvalidInput
+        backend.load_stream("", AudioQuality::High320).unwrap();
+        backend.load_stream("pcm://local", AudioQuality::High320).unwrap();
     }
 }

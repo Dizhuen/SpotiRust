@@ -83,6 +83,45 @@ impl LibraryTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchFilter {
+    All,
+    Tracks,
+    Artists,
+    Albums,
+    Playlists,
+}
+
+impl SearchFilter {
+    pub const ALL: [SearchFilter; 5] = [
+        SearchFilter::All,
+        SearchFilter::Tracks,
+        SearchFilter::Artists,
+        SearchFilter::Albums,
+        SearchFilter::Playlists,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            SearchFilter::All => 0,
+            SearchFilter::Tracks => 1,
+            SearchFilter::Artists => 2,
+            SearchFilter::Albums => 3,
+            SearchFilter::Playlists => 4,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchFilter::All => "All",
+            SearchFilter::Tracks => "Tracks",
+            SearchFilter::Artists => "Artists",
+            SearchFilter::Albums => "Albums",
+            SearchFilter::Playlists => "Playlists",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusZone {
     MiniPlayer,
     TopNav(usize),
@@ -94,6 +133,9 @@ pub enum FocusZone {
     LibraryTabs(usize),
     LibraryGrid(usize),
     SearchKeyboard(usize, usize),
+    SearchLangToggle,
+    SearchDigits(usize),
+    SearchFilter(usize),
     SearchResults(usize),
     RadioActions(usize),
     RadioTracks(usize),
@@ -122,6 +164,7 @@ pub enum UiAction {
     ToggleJamGuests,
     SearchQueryChanged { query: String, generation: u64 },
     RefreshPairing,
+    ToggleLanguage,
     Quit,
 }
 
@@ -132,6 +175,18 @@ pub const SEARCH_KB_ROWS: [&[&str]; 5] = [
     &["V", "W", "X", "Y", "Z", "0", "1"],
     &["SPACE", "DEL", "CLR", "GO", "2", "3", "4"],
 ];
+
+pub const SEARCH_KB_ROWS_RU: [&[&str]; 4] = [
+    &["А", "Б", "В", "Г", "Д", "Е", "Ж"],
+    &["З", "И", "Й", "К", "Л", "М", "Н"],
+    &["О", "П", "Р", "С", "Т", "У", "Ф"],
+    &["Х", "Ц", "Ч", "Ш", "Щ", "Ы", "Я"],
+];
+
+pub const SEARCH_KB_DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+/// Left-to-right visual order of Now Playing transport controls matching `render.rs`.
+pub const NOW_PLAYING_VISUAL_ORDER: [usize; 10] = [5, 3, 0, 1, 2, 4, 6, 7, 8, 9];
 
 pub struct UiState {
     pub screen: ScreenId,
@@ -152,6 +207,8 @@ pub struct UiState {
     pub search_results: SearchResults,
     pub search_gen: SearchGeneration,
     pub search_pending: bool,
+    pub search_kb_ru: bool,
+    pub search_filter: SearchFilter,
     pub radio: RadioStation,
     pub jam: JamSession,
     pub show_jam_guests: bool,
@@ -160,13 +217,94 @@ pub struct UiState {
     pub login_pairing_url: String,
     pub client_id_status: String,
     pub audio_quality_badge: String,
+    pub status_message: Option<String>,
+    pub status_expires_ms: u64,
+    pub offline: bool,
+    pub rate_limit_until_ms: u64,
     pub scroll_y: f32,
     pub target_scroll_y: f32,
 }
 
 impl UiState {
+    /// Clean production state starting on `ScreenId::Login` with zero demo/hardcoded data.
     pub fn new() -> Self {
-        Self::demo_for_screen(ScreenId::Home)
+        Self {
+            screen: ScreenId::Login,
+            history: Vec::new(),
+            focus: Self::default_focus_for(ScreenId::Login),
+            user: UserProfile::default(),
+            home: HomeFeed::default(),
+            playback: PlaybackState::default(),
+            lyrics: Lyrics::default(),
+            queue_up_next: Vec::new(),
+            library_tab: LibraryTab::LikedSongs,
+            liked_tracks: Vec::new(),
+            playlists: Vec::new(),
+            albums: Vec::new(),
+            artists: Vec::new(),
+            shows: Vec::new(),
+            search_query: String::new(),
+            search_results: SearchResults::default(),
+            search_gen: SearchGeneration::new(),
+            search_pending: false,
+            search_kb_ru: false,
+            search_filter: SearchFilter::All,
+            radio: RadioStation::default(),
+            jam: JamSession::default(),
+            show_jam_guests: false,
+            devices: Vec::new(),
+            login_auth_url: String::new(),
+            login_pairing_url: String::new(),
+            client_id_status: String::new(),
+            audio_quality_badge: String::new(),
+            status_message: None,
+            status_expires_ms: 0,
+            offline: false,
+            rate_limit_until_ms: 0,
+            scroll_y: 0.0,
+            target_scroll_y: 0.0,
+        }
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>, now_ms: u64, duration_ms: u64) {
+        self.status_message = Some(msg.into());
+        self.status_expires_ms = now_ms.saturating_add(duration_ms);
+    }
+
+    pub fn clear_expired_status(&mut self, now_ms: u64) {
+        if self.status_expires_ms > 0 && now_ms >= self.status_expires_ms && !self.offline {
+            self.status_message = None;
+            self.status_expires_ms = 0;
+        }
+        if self.rate_limit_until_ms > 0 && now_ms >= self.rate_limit_until_ms {
+            self.rate_limit_until_ms = 0;
+        }
+    }
+
+    pub fn set_rate_limited(&mut self, retry_after_secs: u64, now_ms: u64) {
+        let secs = retry_after_secs.max(1);
+        let dur_ms = secs.saturating_mul(1000);
+        self.rate_limit_until_ms = now_ms.saturating_add(dur_ms);
+        self.set_status(
+            format!("Spotify API rate limit: retry in {}s", secs),
+            now_ms,
+            dur_ms.max(4000),
+        );
+    }
+
+    pub fn is_rate_limited(&self, now_ms: u64) -> bool {
+        self.rate_limit_until_ms > now_ms
+    }
+
+    pub fn set_offline(&mut self, offline: bool, now_ms: u64) {
+        if offline {
+            self.offline = true;
+            self.status_message = Some("Offline: reconnecting to Spotify...".into());
+            self.status_expires_ms = 0;
+        } else if self.offline {
+            self.offline = false;
+            self.set_status("Connection restored", now_ms, 3000);
+        }
     }
 
     pub fn navigate(&mut self, next: ScreenId) {
@@ -282,7 +420,15 @@ impl UiState {
                     actions.push(act);
                 }
             }
-            RemoteKey::Play | RemoteKey::Pause | RemoteKey::PlayPause => {
+            RemoteKey::Play => {
+                self.playback.is_playing = true;
+                actions.push(UiAction::TogglePlayPause);
+            }
+            RemoteKey::Pause => {
+                self.playback.is_playing = false;
+                actions.push(UiAction::TogglePlayPause);
+            }
+            RemoteKey::PlayPause => {
                 self.playback.is_playing = !self.playback.is_playing;
                 actions.push(UiAction::TogglePlayPause);
             }
@@ -344,12 +490,12 @@ impl UiState {
 
     fn move_focus(&mut self, dir: RemoteKey) {
         match (self.screen, self.focus, dir) {
-            // Top bar horizontal navigation shared across Home/Library/Search
+            // Top bar horizontal navigation shared across screens with top bar
             (_, FocusZone::MiniPlayer, RemoteKey::Right) => {
                 self.focus = FocusZone::TopNav(0);
             }
             (_, FocusZone::MiniPlayer, RemoteKey::Down) => {
-                self.focus = Self::default_focus_for(self.screen);
+                self.focus = self.body_focus_for_current_screen();
             }
             (_, FocusZone::TopNav(i), RemoteKey::Left) => {
                 self.focus = if i == 0 {
@@ -364,7 +510,7 @@ impl UiState {
                 }
             }
             (_, FocusZone::TopNav(_), RemoteKey::Down) => {
-                self.focus = Self::default_focus_for(self.screen);
+                self.focus = self.body_focus_for_current_screen();
             }
 
             // Home: 2x4 Shortcuts grid + horizontal Shelf
@@ -388,10 +534,16 @@ impl UiState {
             }
             (ScreenId::Home, FocusZone::Shortcuts(idx), RemoteKey::Down) => {
                 let max = self.home.shortcuts.len().min(8);
+                let shelf_len = self
+                    .home
+                    .shelves
+                    .first()
+                    .map(|s| s.items.len().min(6))
+                    .unwrap_or(0);
                 if idx + 4 < max {
                     self.focus = FocusZone::Shortcuts(idx + 4);
-                } else {
-                    self.focus = FocusZone::Shelf(idx % 4);
+                } else if shelf_len > 0 {
+                    self.focus = FocusZone::Shelf((idx % 4).min(shelf_len - 1));
                 }
             }
             (ScreenId::Home, FocusZone::Shelf(idx), RemoteKey::Left) => {
@@ -404,48 +556,51 @@ impl UiState {
                     .home
                     .shelves
                     .first()
-                    .map(|s| s.items.len())
+                    .map(|s| s.items.len().min(6))
                     .unwrap_or(0);
                 if idx + 1 < shelf_len {
                     self.focus = FocusZone::Shelf(idx + 1);
                 }
             }
             (ScreenId::Home, FocusZone::Shelf(idx), RemoteKey::Up) => {
-                let row2 = 4 + (idx.min(3));
+                let row2 = 4 + idx.min(3);
                 let max = self.home.shortcuts.len().min(8);
                 if row2 < max {
                     self.focus = FocusZone::Shortcuts(row2);
                 } else if max > 0 {
                     self.focus = FocusZone::Shortcuts(max - 1);
+                } else {
+                    self.focus = FocusZone::TopNav(0);
                 }
             }
 
-            // Now Playing: 10 transport & quick buttons
+            // Now Playing: visual left-to-right order [5, 3, 0, 1, 2, 4, 6, 7, 8, 9]
             (ScreenId::NowPlaying, FocusZone::NowPlayingControls(i), RemoteKey::Left) => {
-                if i > 0 {
-                    self.focus = FocusZone::NowPlayingControls(i - 1);
+                if let Some(pos) = NOW_PLAYING_VISUAL_ORDER.iter().position(|&x| x == i) {
+                    if pos > 0 {
+                        self.focus = FocusZone::NowPlayingControls(NOW_PLAYING_VISUAL_ORDER[pos - 1]);
+                    }
                 }
             }
             (ScreenId::NowPlaying, FocusZone::NowPlayingControls(i), RemoteKey::Right) => {
-                if i < 9 {
-                    self.focus = FocusZone::NowPlayingControls(i + 1);
+                if let Some(pos) = NOW_PLAYING_VISUAL_ORDER.iter().position(|&x| x == i) {
+                    if pos + 1 < NOW_PLAYING_VISUAL_ORDER.len() {
+                        self.focus = FocusZone::NowPlayingControls(NOW_PLAYING_VISUAL_ORDER[pos + 1]);
+                    }
                 }
             }
-            (ScreenId::NowPlaying, FocusZone::NowPlayingControls(_), RemoteKey::Up) => {
-                self.focus = FocusZone::TopNav(0);
-            }
 
-            // Lyrics
+            // Lyrics (fullscreen without top bar)
             (ScreenId::Lyrics, FocusZone::LyricsLine(i), RemoteKey::Up) => {
                 if i > 0 {
                     self.focus = FocusZone::LyricsLine(i - 1);
-                } else {
-                    self.focus = FocusZone::TopNav(0);
+                    self.target_scroll_y = ((i - 1).saturating_sub(2) as f32 * 78.0).max(0.0);
                 }
             }
             (ScreenId::Lyrics, FocusZone::LyricsLine(i), RemoteKey::Down) => {
                 if i + 1 < self.lyrics.lines.len() {
                     self.focus = FocusZone::LyricsLine(i + 1);
+                    self.target_scroll_y = ((i + 1).saturating_sub(2) as f32 * 78.0).min(900.0);
                 }
             }
 
@@ -461,7 +616,7 @@ impl UiState {
                 }
             }
 
-            // Library
+            // Library (4-column grid matching render.rs)
             (ScreenId::Library, FocusZone::LibraryTabs(i), RemoteKey::Up) => {
                 if i > 0 {
                     self.focus = FocusZone::LibraryTabs(i - 1);
@@ -477,10 +632,12 @@ impl UiState {
                 }
             }
             (ScreenId::Library, FocusZone::LibraryTabs(_), RemoteKey::Right) => {
-                self.focus = FocusZone::LibraryGrid(0);
+                if self.library_item_count() > 0 {
+                    self.focus = FocusZone::LibraryGrid(0);
+                }
             }
             (ScreenId::Library, FocusZone::LibraryGrid(i), RemoteKey::Left) => {
-                if i % 3 == 0 {
+                if i % 4 == 0 {
                     let tab_idx = LibraryTab::ALL
                         .iter()
                         .position(|t| *t == self.library_tab)
@@ -491,61 +648,141 @@ impl UiState {
                 }
             }
             (ScreenId::Library, FocusZone::LibraryGrid(i), RemoteKey::Right) => {
-                let max = self.library_item_count();
+                let max = self.library_item_count().min(8);
                 if i + 1 < max {
                     self.focus = FocusZone::LibraryGrid(i + 1);
                 }
             }
             (ScreenId::Library, FocusZone::LibraryGrid(i), RemoteKey::Down) => {
-                let max = self.library_item_count();
-                if i + 3 < max {
-                    self.focus = FocusZone::LibraryGrid(i + 3);
+                let max = self.library_item_count().min(8);
+                if i + 4 < max {
+                    self.focus = FocusZone::LibraryGrid(i + 4);
                 }
             }
             (ScreenId::Library, FocusZone::LibraryGrid(i), RemoteKey::Up) => {
-                if i >= 3 {
-                    self.focus = FocusZone::LibraryGrid(i - 3);
+                if i >= 4 {
+                    self.focus = FocusZone::LibraryGrid(i - 4);
                 } else {
                     self.focus = FocusZone::TopNav(2);
                 }
             }
 
-            // Search OSK + results
+            // Search OSK: rows 0..=2 (7 keys), row 3 (5 keys + EN/RU), digits 0..=9, actions (SPACE/DEL/CLR/GO), filter pills, results
             (ScreenId::Search, FocusZone::SearchKeyboard(r, c), RemoteKey::Left) => {
                 if c > 0 {
                     self.focus = FocusZone::SearchKeyboard(r, c - 1);
                 }
             }
             (ScreenId::Search, FocusZone::SearchKeyboard(r, c), RemoteKey::Right) => {
-                if c + 1 < SEARCH_KB_ROWS[r].len() {
-                    self.focus = FocusZone::SearchKeyboard(r, c + 1);
-                } else if !self.search_results.tracks.is_empty() {
-                    self.focus = FocusZone::SearchResults(0);
+                if r < 3 {
+                    if c + 1 < 7 {
+                        self.focus = FocusZone::SearchKeyboard(r, c + 1);
+                    } else {
+                        self.focus = self.search_right_pane_focus();
+                    }
+                } else if r == 3 {
+                    if c + 1 < 5 {
+                        self.focus = FocusZone::SearchKeyboard(3, c + 1);
+                    } else {
+                        self.focus = FocusZone::SearchLangToggle;
+                    }
+                } else {
+                    // Row 4: SPACE(0), DEL(1), CLR(2), GO(3)
+                    if c + 1 < 4 {
+                        self.focus = FocusZone::SearchKeyboard(4, c + 1);
+                    } else {
+                        self.focus = self.search_right_pane_focus();
+                    }
                 }
             }
             (ScreenId::Search, FocusZone::SearchKeyboard(r, c), RemoteKey::Up) => {
-                if r > 0 {
-                    self.focus = FocusZone::SearchKeyboard(r - 1, c);
-                } else {
+                if r == 0 {
                     self.focus = FocusZone::TopNav(1);
+                } else if r == 4 {
+                    self.focus = FocusZone::SearchDigits((c * 2).min(9));
+                } else {
+                    self.focus = FocusZone::SearchKeyboard(r - 1, c.min(6));
                 }
             }
             (ScreenId::Search, FocusZone::SearchKeyboard(r, c), RemoteKey::Down) => {
-                if r + 1 < SEARCH_KB_ROWS.len() {
+                if r < 2 {
                     self.focus = FocusZone::SearchKeyboard(r + 1, c);
+                } else if r == 2 {
+                    if c < 5 {
+                        self.focus = FocusZone::SearchKeyboard(3, c);
+                    } else {
+                        self.focus = FocusZone::SearchLangToggle;
+                    }
+                } else if r == 3 {
+                    self.focus = FocusZone::SearchDigits(c.min(9));
                 }
             }
-            (ScreenId::Search, FocusZone::SearchResults(i), RemoteKey::Left) => {
-                let _ = i;
+            (ScreenId::Search, FocusZone::SearchLangToggle, RemoteKey::Left) => {
+                self.focus = FocusZone::SearchKeyboard(3, 4);
+            }
+            (ScreenId::Search, FocusZone::SearchLangToggle, RemoteKey::Right) => {
+                self.focus = self.search_right_pane_focus();
+            }
+            (ScreenId::Search, FocusZone::SearchLangToggle, RemoteKey::Up) => {
+                self.focus = FocusZone::SearchKeyboard(2, 5);
+            }
+            (ScreenId::Search, FocusZone::SearchLangToggle, RemoteKey::Down) => {
+                self.focus = FocusZone::SearchDigits(7);
+            }
+            (ScreenId::Search, FocusZone::SearchDigits(d), RemoteKey::Left) => {
+                if d > 0 {
+                    self.focus = FocusZone::SearchDigits(d - 1);
+                }
+            }
+            (ScreenId::Search, FocusZone::SearchDigits(d), RemoteKey::Right) => {
+                if d + 1 < SEARCH_KB_DIGITS.len() {
+                    self.focus = FocusZone::SearchDigits(d + 1);
+                } else {
+                    self.focus = self.search_right_pane_focus();
+                }
+            }
+            (ScreenId::Search, FocusZone::SearchDigits(d), RemoteKey::Up) => {
+                if d < 5 {
+                    self.focus = FocusZone::SearchKeyboard(3, d);
+                } else {
+                    self.focus = FocusZone::SearchLangToggle;
+                }
+            }
+            (ScreenId::Search, FocusZone::SearchDigits(d), RemoteKey::Down) => {
+                self.focus = FocusZone::SearchKeyboard(4, (d / 3).min(3));
+            }
+            (ScreenId::Search, FocusZone::SearchFilter(f), RemoteKey::Left) => {
+                if f > 0 {
+                    self.focus = FocusZone::SearchFilter(f - 1);
+                } else {
+                    self.focus = FocusZone::SearchKeyboard(0, 6);
+                }
+            }
+            (ScreenId::Search, FocusZone::SearchFilter(f), RemoteKey::Right) => {
+                if f + 1 < SearchFilter::ALL.len() {
+                    self.focus = FocusZone::SearchFilter(f + 1);
+                }
+            }
+            (ScreenId::Search, FocusZone::SearchFilter(_), RemoteKey::Up) => {
+                self.focus = FocusZone::TopNav(1);
+            }
+            (ScreenId::Search, FocusZone::SearchFilter(_), RemoteKey::Down) => {
+                if self.search_result_count() > 0 {
+                    self.focus = FocusZone::SearchResults(0);
+                }
+            }
+            (ScreenId::Search, FocusZone::SearchResults(_), RemoteKey::Left) => {
                 self.focus = FocusZone::SearchKeyboard(0, 6);
             }
             (ScreenId::Search, FocusZone::SearchResults(i), RemoteKey::Up) => {
                 if i > 0 {
                     self.focus = FocusZone::SearchResults(i - 1);
+                } else {
+                    self.focus = FocusZone::SearchFilter(self.search_filter.index());
                 }
             }
             (ScreenId::Search, FocusZone::SearchResults(i), RemoteKey::Down) => {
-                if i + 1 < self.search_results.tracks.len() {
+                if i + 1 < self.search_result_count() {
                     self.focus = FocusZone::SearchResults(i + 1);
                 }
             }
@@ -560,6 +797,9 @@ impl UiState {
                 if i > 0 {
                     self.focus = FocusZone::RadioActions(i - 1);
                 }
+            }
+            (ScreenId::Radio, FocusZone::RadioActions(_), RemoteKey::Up) => {
+                self.focus = FocusZone::TopNav(0);
             }
             (ScreenId::Radio, FocusZone::RadioActions(_), RemoteKey::Down) => {
                 if !self.radio.tracks.is_empty() {
@@ -593,10 +833,12 @@ impl UiState {
                 }
             }
 
-            // Devices
+            // Devices (has top bar)
             (ScreenId::Devices, FocusZone::DevicesList(i), RemoteKey::Up) => {
                 if i > 0 {
                     self.focus = FocusZone::DevicesList(i - 1);
+                } else {
+                    self.focus = FocusZone::TopNav(0);
                 }
             }
             (ScreenId::Devices, FocusZone::DevicesList(i), RemoteKey::Down) => {
@@ -620,6 +862,78 @@ impl UiState {
                 self.focus = FocusZone::LoginActions(0);
             }
             _ => {}
+        }
+    }
+
+    fn body_focus_for_current_screen(&self) -> FocusZone {
+        match self.screen {
+            ScreenId::Home => {
+                if !self.home.shortcuts.is_empty() {
+                    FocusZone::Shortcuts(0)
+                } else if self.home.shelves.first().map(|s| !s.items.is_empty()).unwrap_or(false) {
+                    FocusZone::Shelf(0)
+                } else {
+                    self.focus
+                }
+            }
+            ScreenId::Devices => {
+                if !self.devices.is_empty() {
+                    FocusZone::DevicesList(0)
+                } else {
+                    self.focus
+                }
+            }
+            other => Self::default_focus_for(other),
+        }
+    }
+
+    fn search_right_pane_focus(&self) -> FocusZone {
+        if self.search_result_count() > 0 {
+            FocusZone::SearchResults(0)
+        } else {
+            FocusZone::SearchFilter(self.search_filter.index())
+        }
+    }
+
+    pub fn search_result_count(&self) -> usize {
+        match self.search_filter {
+            SearchFilter::All => {
+                self.search_results.tracks.len()
+                    + self.search_results.artists.len()
+                    + self.search_results.albums.len()
+                    + self.search_results.playlists.len()
+            }
+            SearchFilter::Tracks => self.search_results.tracks.len(),
+            SearchFilter::Artists => self.search_results.artists.len(),
+            SearchFilter::Albums => self.search_results.albums.len(),
+            SearchFilter::Playlists => self.search_results.playlists.len(),
+        }
+    }
+
+    fn search_result_uri_at(&self, i: usize) -> Option<String> {
+        match self.search_filter {
+            SearchFilter::Tracks => self.search_results.tracks.get(i).map(|t| t.uri.clone()),
+            SearchFilter::Artists => self.search_results.artists.get(i).map(|a| a.uri.clone()),
+            SearchFilter::Albums => self.search_results.albums.get(i).map(|a| a.uri.clone()),
+            SearchFilter::Playlists => self.search_results.playlists.get(i).map(|p| p.uri.clone()),
+            SearchFilter::All => {
+                let t_len = self.search_results.tracks.len();
+                if i < t_len {
+                    return Some(self.search_results.tracks[i].uri.clone());
+                }
+                let i = i - t_len;
+                let a_len = self.search_results.artists.len();
+                if i < a_len {
+                    return Some(self.search_results.artists[i].uri.clone());
+                }
+                let i = i - a_len;
+                let al_len = self.search_results.albums.len();
+                if i < al_len {
+                    return Some(self.search_results.albums[i].uri.clone());
+                }
+                let i = i - al_len;
+                self.search_results.playlists.get(i).map(|p| p.uri.clone())
+            }
         }
     }
 
@@ -683,11 +997,12 @@ impl UiState {
                     actions.push(UiAction::Navigate(ScreenId::Queue));
                 }
                 8 => {
+                    self.navigate(ScreenId::Radio);
                     if let Some(ref tr) = self.playback.track {
                         actions.push(UiAction::StartRadio(tr.uri.clone()));
+                    } else {
+                        actions.push(UiAction::Navigate(ScreenId::Radio));
                     }
-                    self.navigate(ScreenId::Radio);
-                    actions.push(UiAction::Navigate(ScreenId::Radio));
                 }
                 9 => {
                     self.navigate(ScreenId::Devices);
@@ -711,7 +1026,12 @@ impl UiState {
                 }
             }
             FocusZone::SearchKeyboard(r, c) => {
-                if let Some(key) = SEARCH_KB_ROWS.get(r).and_then(|row| row.get(c)) {
+                let key_opt = if r < 4 && self.search_kb_ru {
+                    SEARCH_KB_ROWS_RU.get(r).and_then(|row| row.get(c))
+                } else {
+                    SEARCH_KB_ROWS.get(r).and_then(|row| row.get(c))
+                };
+                if let Some(key) = key_opt {
                     match *key {
                         "SPACE" => self.push_search_char(' ', actions),
                         "DEL" => {
@@ -751,9 +1071,24 @@ impl UiState {
                     }
                 }
             }
+            FocusZone::SearchLangToggle => {
+                self.search_kb_ru = !self.search_kb_ru;
+            }
+            FocusZone::SearchDigits(d) => {
+                if let Some(s) = SEARCH_KB_DIGITS.get(d) {
+                    if let Some(c0) = s.chars().next() {
+                        self.push_search_char(c0, actions);
+                    }
+                }
+            }
+            FocusZone::SearchFilter(f) => {
+                if let Some(filter) = SearchFilter::ALL.get(f) {
+                    self.search_filter = *filter;
+                }
+            }
             FocusZone::SearchResults(i) => {
-                if let Some(tr) = self.search_results.tracks.get(i) {
-                    actions.push(UiAction::PlayUri(tr.uri.clone()));
+                if let Some(uri) = self.search_result_uri_at(i) {
+                    actions.push(UiAction::PlayUri(uri));
                 }
             }
             FocusZone::RadioActions(0) => {
@@ -797,15 +1132,14 @@ impl UiState {
                 actions.push(UiAction::RefreshPairing);
             }
             FocusZone::LoginActions(1) => {
-                self.navigate(ScreenId::Home);
-                actions.push(UiAction::Navigate(ScreenId::Home));
+                actions.push(UiAction::ToggleLanguage);
             }
             _ => {}
         }
     }
 
     fn push_search_char(&mut self, ch: char, actions: &mut Vec<UiAction>) {
-        if self.search_query.len() < 48 {
+        if self.search_query.chars().count() < 48 {
             self.search_query.push(ch);
             let g = self.search_gen.next();
             self.search_pending = true;
@@ -1240,6 +1574,8 @@ impl UiState {
             search_results,
             search_gen: SearchGeneration::new(),
             search_pending: false,
+            search_kb_ru: false,
+            search_filter: SearchFilter::All,
             radio,
             jam,
             show_jam_guests: false,
@@ -1248,6 +1584,10 @@ impl UiState {
             login_pairing_url: "http://192.168.1.42:8989/".into(),
             client_id_status: "Client ID Verified (PKCE Ready)".into(),
             audio_quality_badge: "AAC 320 kbps | ReplayGain -2.4 dB".into(),
+            status_message: None,
+            status_expires_ms: 0,
+            offline: false,
+            rate_limit_until_ms: 0,
             scroll_y: 0.0,
             target_scroll_y: 0.0,
         };
@@ -1296,5 +1636,139 @@ fn sample_track(
         preview_url: None,
         track_number: 1,
         liked,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_production_ui_state_new_is_clean_without_demo_stubs() {
+        let st = UiState::new();
+        assert_eq!(st.screen, ScreenId::Login);
+        assert_eq!(st.focus, FocusZone::LoginActions(0));
+        assert!(st.user.display_name.is_empty());
+        assert!(st.playback.track.is_none());
+        assert!(st.home.shortcuts.is_empty());
+        assert!(st.home.shelves.is_empty());
+        assert!(st.devices.is_empty());
+        assert!(st.queue_up_next.is_empty());
+        assert!(st.liked_tracks.is_empty());
+        assert!(st.playlists.is_empty());
+        assert!(st.search_query.is_empty());
+    }
+
+    #[test]
+    fn test_search_keyboard_digits_ru_layout_and_filters() {
+        let mut st = UiState::demo_for_screen(ScreenId::Search);
+        st.search_query.clear();
+        st.focus = FocusZone::SearchKeyboard(3, 4); // 'Z'
+        st.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(st.focus, FocusZone::SearchLangToggle);
+
+        // Toggle to Russian layout
+        st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert!(st.search_kb_ru);
+
+        // Type Cyrillic 'А' at (0, 0)
+        st.focus = FocusZone::SearchKeyboard(0, 0);
+        st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.search_query, "А");
+
+        // Navigate down to digits 0..9 and type '9'
+        st.focus = FocusZone::SearchDigits(0);
+        for _ in 0..9 {
+            st.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        }
+        assert_eq!(st.focus, FocusZone::SearchDigits(9));
+        st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.search_query, "А9");
+
+        // Direct hardware digit key on Search screen
+        st.handle_event(PlatformEvent::Key(RemoteKey::Digit(5)));
+        assert_eq!(st.search_query, "А95");
+
+        // Navigate across search filters
+        st.focus = FocusZone::SearchFilter(0);
+        st.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(st.focus, FocusZone::SearchFilter(1));
+        st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.search_filter, SearchFilter::Tracks);
+    }
+
+    #[test]
+    fn test_library_4_column_grid_and_now_playing_visual_order() {
+        let mut st = UiState::demo_for_screen(ScreenId::Library);
+        st.focus = FocusZone::LibraryGrid(0);
+        st.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        assert_eq!(st.focus, FocusZone::LibraryGrid(4));
+        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(st.focus, FocusZone::LibraryTabs(1));
+
+        let mut np = UiState::demo_for_screen(ScreenId::NowPlaying);
+        assert_eq!(np.focus, FocusZone::NowPlayingControls(1)); // Play/Pause
+        np.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(np.focus, FocusZone::NowPlayingControls(0)); // Prev
+        np.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(np.focus, FocusZone::NowPlayingControls(3)); // Shuffle
+        np.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(np.focus, FocusZone::NowPlayingControls(5)); // Like
+    }
+
+    #[test]
+    fn test_all_10_screens_dpad_no_panic_or_oob() {
+        for &screen in &ScreenId::ALL {
+            let mut st = UiState::demo_for_screen(screen);
+            for key in [
+                RemoteKey::Up,
+                RemoteKey::Down,
+                RemoteKey::Left,
+                RemoteKey::Right,
+                RemoteKey::Right,
+                RemoteKey::Down,
+                RemoteKey::Up,
+                RemoteKey::Left,
+            ] {
+                let _ = st.handle_event(PlatformEvent::Key(key));
+            }
+        }
+    }
+
+    #[test]
+    fn test_status_rate_limit_and_offline_helpers() {
+        let mut st = UiState::new();
+        st.set_rate_limited(10, 1000);
+        assert!(st.is_rate_limited(5000));
+        assert!(!st.is_rate_limited(11_000));
+        st.clear_expired_status(12_000);
+        assert!(st.status_message.is_none());
+
+        st.set_offline(true, 12_000);
+        assert!(st.offline);
+        assert!(st.status_message.is_some());
+        st.set_offline(false, 15_000);
+        assert!(!st.offline);
+        assert_eq!(st.status_message.as_deref(), Some("Connection restored"));
+    }
+
+    #[test]
+    fn test_now_playing_radio_emits_single_start_radio_without_duplicate_navigate() {
+        let mut st = UiState::demo_for_screen(ScreenId::NowPlaying);
+        st.focus = FocusZone::NowPlayingControls(8);
+        let actions = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.screen, ScreenId::Radio);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(actions[0], UiAction::StartRadio(_)));
+    }
+
+    #[test]
+    fn test_login_secondary_action_stays_on_login_and_toggles_language() {
+        let mut st = UiState::new();
+        assert_eq!(st.screen, ScreenId::Login);
+        st.focus = FocusZone::LoginActions(1);
+        let actions = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.screen, ScreenId::Login);
+        assert_eq!(actions, vec![UiAction::ToggleLanguage]);
     }
 }

@@ -18,9 +18,10 @@ use spotirust_auth::{
 use spotirust_connect::jam::{JamInviteResponder, JamManager};
 use spotirust_connect::zeroconf::{
     decrypt_inner_credential, encrypt_inner_credential, DhKeyPair, MdnsBroadcaster,
-    SpotifyCredential, ZeroconfConfig, ZeroconfServer,
+    SpotifyCredential, ZeroconfConfig, ConnectEvent, ZeroconfServer,
 };
 use spotirust_core::config::AppConfig;
+use spotirust_core::i18n::Lang;
 use spotirust_core::error::{Error, Result};
 use spotirust_core::http::{HttpClient, HttpRequest, HttpResponse, HttpTransport};
 use spotirust_core::jpeg::{decode_jpeg_rgba, RgbaImage};
@@ -217,7 +218,7 @@ impl ImageDecoderPool {
             let tx_clone = tx.clone();
             let http_clone = http.clone();
             let builder = thread::Builder::new().name(format!("img-dec-{}", idx));
-            let handle = builder
+            if let Ok(handle) = builder
                 .spawn(move || loop {
                     let job = {
                         let (lock, cv) = &*pair;
@@ -254,8 +255,9 @@ impl ImageDecoderPool {
                         }
                     }
                 })
-                .expect("spawn image decoder thread");
-            workers.push(handle);
+            {
+                workers.push(handle);
+            }
         }
 
         Self {
@@ -380,6 +382,42 @@ enum WorkerCmd {
     Shutdown,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ApiFailure {
+    Unauthorized(String),
+    RateLimited { retry_after_secs: u64 },
+    Network(String),
+    NoActiveDevice,
+    Other(String),
+}
+
+fn classify_api_error(err: &Error) -> ApiFailure {
+    match err {
+        Error::SignInExpired | Error::Auth(_) | Error::HttpStatus { status: 401, .. } => {
+            ApiFailure::Unauthorized(err.to_string())
+        }
+        Error::RateLimited { retry_after_secs } => ApiFailure::RateLimited {
+            retry_after_secs: (*retry_after_secs).max(1),
+        },
+        Error::QuotaExhausted => ApiFailure::RateLimited {
+            retry_after_secs: 30,
+        },
+        Error::Network(msg) => ApiFailure::Network(msg.clone()),
+        Error::HttpStatus { status: 404, body }
+            if body.is_empty()
+                || body.contains("NO_ACTIVE_DEVICE")
+                || body.contains("Device not found") =>
+        {
+            ApiFailure::NoActiveDevice
+        }
+        _ => ApiFailure::Other(err.to_string()),
+    }
+}
+
+fn report_api_err(ev_tx: &mpsc::Sender<WorkerEvent>, err: Error) {
+    let _ = ev_tx.send(WorkerEvent::ApiError(classify_api_error(&err)));
+}
+
 enum WorkerEvent {
     ProfileLoaded(UserProfile),
     HomeLoaded(HomeFeed),
@@ -401,6 +439,7 @@ enum WorkerEvent {
     PlaybackPolled(Option<PlaybackState>),
     AuthTokensUpdated(TokenSet),
     AuthError(String),
+    ApiError(ApiFailure),
 }
 
 struct AppWorker {
@@ -434,27 +473,39 @@ impl AppWorker {
                         WorkerCmd::Shutdown => break,
                         WorkerCmd::FetchHomeAndProfile => {
                             if let Some(ref api) = api {
-                                if let Ok(me) = api.get_me() {
-                                    let _ = ev_tx.send(WorkerEvent::ProfileLoaded(me));
+                                match api.get_me() {
+                                    Ok(me) => {
+                                        let _ = ev_tx.send(WorkerEvent::ProfileLoaded(me));
+                                    }
+                                    Err(e) => report_api_err(&ev_tx, e),
                                 }
-                                if let Ok(home) = api.fetch_home_feed() {
-                                    let _ = ev_tx.send(WorkerEvent::HomeLoaded(home));
+                                match api.fetch_home_feed() {
+                                    Ok(home) => {
+                                        let _ = ev_tx.send(WorkerEvent::HomeLoaded(home));
+                                    }
+                                    Err(e) => report_api_err(&ev_tx, e),
                                 }
                             }
                         }
                         WorkerCmd::FetchDevices => {
                             if let Some(ref api) = api {
-                                if let Ok(devs) = api.get_devices() {
-                                    let _ = ev_tx.send(WorkerEvent::DevicesLoaded(devs));
+                                match api.get_devices() {
+                                    Ok(devs) => {
+                                        let _ = ev_tx.send(WorkerEvent::DevicesLoaded(devs));
+                                    }
+                                    Err(e) => report_api_err(&ev_tx, e),
                                 }
                             }
                         }
                         WorkerCmd::FetchLibrary => {
                             if let Some(ref api) = api {
-                                let liked = api
-                                    .fetch_liked_songs(50, 0)
-                                    .map(|p| p.items)
-                                    .unwrap_or_default();
+                                let liked = match api.fetch_liked_songs(50, 0) {
+                                    Ok(p) => p.items,
+                                    Err(e) => {
+                                        report_api_err(&ev_tx, e);
+                                        Vec::new()
+                                    }
+                                };
                                 let playlists = api
                                     .fetch_playlists(50, 0)
                                     .map(|p| p.items)
@@ -480,8 +531,11 @@ impl AppWorker {
                         }
                         WorkerCmd::FetchQueue => {
                             if let Some(ref api) = api {
-                                if let Ok(q) = api.get_queue() {
-                                    let _ = ev_tx.send(WorkerEvent::QueueLoaded(q.queue));
+                                match api.get_queue() {
+                                    Ok(q) => {
+                                        let _ = ev_tx.send(WorkerEvent::QueueLoaded(q.queue));
+                                    }
+                                    Err(e) => report_api_err(&ev_tx, e),
                                 }
                             }
                         }
@@ -500,8 +554,11 @@ impl AppWorker {
                                     ..Track::default()
                                 });
                                 if !seed.id.is_empty() {
-                                    if let Ok(radio) = api.fetch_track_radio(&seed) {
-                                        let _ = ev_tx.send(WorkerEvent::RadioLoaded(radio));
+                                    match api.fetch_track_radio(&seed) {
+                                        Ok(radio) => {
+                                            let _ = ev_tx.send(WorkerEvent::RadioLoaded(radio));
+                                        }
+                                        Err(e) => report_api_err(&ev_tx, e),
                                     }
                                 }
                             }
@@ -509,7 +566,7 @@ impl AppWorker {
                         WorkerCmd::Search { query, ticket } => {
                             if let Some(ref api) = api {
                                 let local_ticket = worker_search_gen.next();
-                                if let Ok(Some(res)) = api.search_with_generation(
+                                match api.search_with_generation(
                                     &worker_search_gen,
                                     local_ticket,
                                     &query,
@@ -517,10 +574,14 @@ impl AppWorker {
                                     10,
                                     0,
                                 ) {
-                                    let _ = ev_tx.send(WorkerEvent::SearchLoaded {
-                                        ticket,
-                                        results: res,
-                                    });
+                                    Ok(Some(res)) => {
+                                        let _ = ev_tx.send(WorkerEvent::SearchLoaded {
+                                            ticket,
+                                            results: res,
+                                        });
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => report_api_err(&ev_tx, e),
                                 }
                             }
                         }
@@ -533,69 +594,96 @@ impl AppWorker {
                         }
                         WorkerCmd::PollPlayback => {
                             if let Some(ref api) = api {
-                                if let Ok(pb) = api.get_playback_state() {
-                                    let _ = ev_tx.send(WorkerEvent::PlaybackPolled(pb));
+                                match api.get_playback_state() {
+                                    Ok(pb) => {
+                                        let _ = ev_tx.send(WorkerEvent::PlaybackPolled(pb));
+                                    }
+                                    Err(e) => report_api_err(&ev_tx, e),
                                 }
                             }
                         }
                         WorkerCmd::ToggleLike { track_id, liked } => {
                             if let Some(ref api) = api {
-                                let _ = api.set_track_liked(&track_id, liked);
+                                if let Err(e) = api.set_track_liked(&track_id, liked) {
+                                    report_api_err(&ev_tx, e);
+                                }
                             }
                         }
                         WorkerCmd::PlayUri(uri) => {
                             if let Some(ref api) = api {
-                                let _ = api.play_uris(None, None, Some(&uri), None);
+                                if let Err(e) = api.play_uris(None, None, Some(&uri), None) {
+                                    report_api_err(&ev_tx, e);
+                                }
                             }
                         }
                         WorkerCmd::QueueUri(uri) => {
                             if let Some(ref api) = api {
-                                let _ = api.add_to_queue(None, &uri);
+                                if let Err(e) = api.add_to_queue(None, &uri) {
+                                    report_api_err(&ev_tx, e);
+                                }
                             }
                         }
                         WorkerCmd::TransferDevice(dev_id) => {
                             if let Some(ref api) = api {
-                                let _ = api.transfer_playback(&dev_id, true);
+                                if let Err(e) = api.transfer_playback(&dev_id, true) {
+                                    report_api_err(&ev_tx, e);
+                                }
                             }
                         }
                         WorkerCmd::Pause => {
                             if let Some(ref api) = api {
-                                let _ = api.pause(None);
+                                if let Err(e) = api.pause(None) {
+                                    report_api_err(&ev_tx, e);
+                                }
                             }
                         }
                         WorkerCmd::Resume => {
                             if let Some(ref api) = api {
-                                let _ = api.play_uris(None, None, None, None);
+                                if let Err(e) = api.play_uris(None, None, None, None) {
+                                    report_api_err(&ev_tx, e);
+                                }
                             }
                         }
                         WorkerCmd::NextTrack => {
                             if let Some(ref api) = api {
-                                let _ = api.next_track(None);
+                                if let Err(e) = api.next_track(None) {
+                                    report_api_err(&ev_tx, e);
+                                }
                             }
                         }
                         WorkerCmd::PrevTrack => {
                             if let Some(ref api) = api {
-                                let _ = api.prev_track(None);
+                                if let Err(e) = api.prev_track(None) {
+                                    report_api_err(&ev_tx, e);
+                                }
                             }
                         }
                         WorkerCmd::SeekMs(ms) => {
                             if let Some(ref api) = api {
-                                let _ = api.seek(None, ms);
+                                if let Err(e) = api.seek(None, ms) {
+                                    report_api_err(&ev_tx, e);
+                                }
                             }
                         }
                         WorkerCmd::SetVolume(vol) => {
                             if let Some(ref api) = api {
-                                let _ = api.set_volume(None, vol);
+                                if let Err(e) = api.set_volume(None, vol) {
+                                    report_api_err(&ev_tx, e);
+                                }
                             }
                         }
                         WorkerCmd::SetShuffle(state) => {
                             if let Some(ref api) = api {
-                                let _ = api.set_shuffle(None, state);
+                                if let Err(e) = api.set_shuffle(None, state) {
+                                    report_api_err(&ev_tx, e);
+                                }
                             }
                         }
                         WorkerCmd::SetRepeat(mode) => {
                             if let Some(ref api) = api {
-                                let _ = api.set_repeat(None, mode);
+                                if let Err(e) = api.set_repeat(None, mode) {
+                                    report_api_err(&ev_tx, e);
+                                }
                             }
                         }
                         WorkerCmd::ExchangePairing {
@@ -639,12 +727,12 @@ impl AppWorker {
                     }
                 }
             })
-            .expect("spawn network worker");
+            .ok();
 
         Self {
             tx: cmd_tx,
             rx: ev_rx,
-            handle: Some(handle),
+            handle,
         }
     }
 
@@ -1013,6 +1101,57 @@ fn dispatch_navigate_lazy_fetch(screen: ScreenId, ui: &UiState, worker: &AppWork
     }
 }
 
+fn interpolate_remote_progress(
+    polled_progress_ms: u32,
+    last_poll_ms: u64,
+    now_ms: u64,
+    duration_ms: u32,
+) -> u32 {
+    let elapsed = now_ms.saturating_sub(last_poll_ms).min(u32::MAX as u64) as u32;
+    let advanced = polled_progress_ms.saturating_add(elapsed);
+    if duration_ms > 0 {
+        advanced.min(duration_ms)
+    } else {
+        advanced
+    }
+}
+
+fn apply_api_failure(
+    failure: ApiFailure,
+    ui: &mut UiState,
+    tokens: &TokenManager,
+    now_ms: u64,
+) -> (bool, bool) {
+    // Returns (need_login_pairing_server, need_fetch_devices)
+    match failure {
+        ApiFailure::Unauthorized(msg) => {
+            tokens.sign_out();
+            ui.screen = ScreenId::Login;
+            ui.focus = UiState::default_focus_for(ScreenId::Login);
+            ui.client_id_status = msg;
+            ui.set_status("Session expired. Please sign in again.", now_ms, 8_000);
+            (true, false)
+        }
+        ApiFailure::RateLimited { retry_after_secs } => {
+            ui.set_rate_limited(retry_after_secs, now_ms);
+            (false, false)
+        }
+        ApiFailure::Network(_) => {
+            ui.set_offline(true, now_ms);
+            (false, false)
+        }
+        ApiFailure::NoActiveDevice => {
+            ui.set_status("No active Spotify device. Select a device.", now_ms, 5_000);
+            ui.navigate(ScreenId::Devices);
+            (false, true)
+        }
+        ApiFailure::Other(msg) => {
+            ui.set_status(msg, now_ms, 4_000);
+            (false, false)
+        }
+    }
+}
+
 pub fn run_tv_app() -> Result<()> {
     let (config_dir, cache_dir) = resolve_app_dirs();
     let config_path = config_dir.join("config.json");
@@ -1021,16 +1160,7 @@ pub fn run_tv_app() -> Result<()> {
     let mut config = AppConfig::load_or_default(&config_path);
     let http = HttpClient::new().ok().map(Arc::new);
 
-    let initial_tokens = match (config.access_token.as_ref(), config.refresh_token.as_ref()) {
-        (Some(acc), Some(refr)) if !acc.is_empty() && !refr.is_empty() => Some(TokenSet {
-            client_id: config.client_id.clone(),
-            access_token: acc.clone(),
-            refresh_token: refr.clone(),
-            expires_at_epoch: config.token_expires_epoch,
-            scope: String::new(),
-        }),
-        _ => None,
-    };
+    let initial_tokens = TokenSet::from_config(&config);
     let tokens = Arc::new(TokenManager::new(initial_tokens));
     let mut queue = SmartQueue::load_snapshot(&queue_path).unwrap_or_else(|_| SmartQueue::new());
     let mut audio = AudioEngine::new(
@@ -1040,19 +1170,23 @@ pub fn run_tv_app() -> Result<()> {
     let _ = audio.set_volume(config.last_volume as f32);
     let _ = audio.set_replay_gain(0.0, 1.0, config.normalize_volume);
 
+    let lan_ip = detect_lan_ip();
+    let lan_ipv4 = lan_ip.parse::<Ipv4Addr>().unwrap_or(Ipv4Addr::LOCALHOST);
+
     let zc_cfg = ZeroconfConfig {
         remote_name: config.device_name.clone(),
         ..ZeroconfConfig::default()
     };
-    let mdns = MdnsBroadcaster::new(&zc_cfg, Ipv4Addr::UNSPECIFIED);
+    let zc_device_id = zc_cfg.device_id.clone();
+    let mdns = MdnsBroadcaster::new(&zc_cfg, lan_ipv4);
     let _ = mdns.announce_once();
     let mut zeroconf =
         ZeroconfServer::start(zc_cfg, Ipv4Addr::UNSPECIFIED, config.client_id.clone()).ok();
 
     let jam_mgr = Arc::new(Mutex::new(JamManager::new()));
-    let mut jam_http = JamInviteResponder::start(Arc::clone(&jam_mgr), Ipv4Addr::UNSPECIFIED, 0).ok();
+    let mut jam_http =
+        JamInviteResponder::start(Arc::clone(&jam_mgr), Ipv4Addr::UNSPECIFIED, 0).ok();
 
-    let lan_ip = detect_lan_ip();
     let mut pairing_server: Option<TvPairingServer> = None;
     let mut pairing_rx = None;
     if tokens.current_token().is_none() {
@@ -1068,13 +1202,17 @@ pub fn run_tv_app() -> Result<()> {
     }
 
     let mut ui = UiState::new();
-    if tokens.current_token().is_none() {
-        ui.screen = ScreenId::Login;
-        ui.focus = UiState::default_focus_for(ScreenId::Login);
-        if let Some(ref srv) = pairing_server {
-            ui.login_pairing_url = srv.pairing_url(&lan_ip);
-            ui.login_auth_url = ui.login_pairing_url.clone();
-        }
+    if let Some(ref jh) = jam_http {
+        let jam_port = jh.local_addr().port();
+        ui.jam.join_url = format!("http://{}:{}/jam/join", lan_ip, jam_port);
+        ui.jam.host_name = config.device_name.clone();
+    }
+    if tokens.current_token().is_some() {
+        ui.screen = ScreenId::Home;
+        ui.focus = UiState::default_focus_for(ScreenId::Home);
+    } else if let Some(ref srv) = pairing_server {
+        ui.login_pairing_url = srv.pairing_url(&lan_ip);
+        ui.login_auth_url = ui.login_pairing_url.clone();
     }
 
     let mut surface = WebOsSurface::open_or_headless("SpotiRust", NATIVE_WIDTH, NATIVE_HEIGHT, true);
@@ -1099,6 +1237,9 @@ pub fn run_tv_app() -> Result<()> {
     let mut pending_event: Option<PlatformEvent> = None;
     let mut muted = false;
     let mut pre_mute_volume: u8 = config.last_volume.max(10);
+    let mut last_playback_poll_ms: u64 = now_ms();
+    let mut last_polled_progress_ms: u32 = 0;
+    let mut last_mdns_announce_ms: u64 = now_ms();
 
     while running.load(Ordering::Acquire) {
         let frame_start = Instant::now();
@@ -1116,22 +1257,28 @@ pub fn run_tv_app() -> Result<()> {
                 PlatformEvent::Background => scheduler.set_backgrounded(true),
                 PlatformEvent::Foreground => scheduler.set_backgrounded(false),
                 _ => {
+                    let mut radio_fetch_dispatched = false;
                     for action in ui.handle_event(ev) {
                         match action {
                             UiAction::Navigate(screen) => {
                                 ui.navigate(screen);
-                                dispatch_navigate_lazy_fetch(screen, &ui, &worker);
+                                if !(screen == ScreenId::Radio && radio_fetch_dispatched) {
+                                    dispatch_navigate_lazy_fetch(screen, &ui, &worker);
+                                }
                             }
                             UiAction::Quit => running.store(false, Ordering::Release),
                             UiAction::TogglePlayPause => {
+                                // `ui.handle_event` already updated `ui.playback.is_playing`.
                                 if ui.playback.is_playing {
-                                    let _ = audio.pause(t_ms);
-                                    ui.playback.is_playing = false;
-                                    worker.send(WorkerCmd::Pause);
-                                } else {
                                     let _ = audio.play(t_ms);
-                                    ui.playback.is_playing = true;
+                                    last_playback_poll_ms = t_ms;
+                                    last_polled_progress_ms = ui.playback.progress_ms;
                                     worker.send(WorkerCmd::Resume);
+                                } else {
+                                    let _ = audio.pause(t_ms);
+                                    last_playback_poll_ms = t_ms;
+                                    last_polled_progress_ms = ui.playback.progress_ms;
+                                    worker.send(WorkerCmd::Pause);
                                 }
                                 scheduler.on_user_command(frame_start);
                             }
@@ -1164,26 +1311,28 @@ pub fn run_tv_app() -> Result<()> {
                                 let target = cur.clamp(0, dur.max(0)) as u32;
                                 let _ = audio.seek_ms(target, t_ms);
                                 ui.playback.progress_ms = target;
+                                last_playback_poll_ms = t_ms;
+                                last_polled_progress_ms = target;
                                 worker.send(WorkerCmd::SeekMs(target));
                                 scheduler.on_user_command(frame_start);
                             }
                             UiAction::ToggleShuffle => {
-                                let next_shuffle = !ui.playback.shuffle;
-                                ui.playback.shuffle = next_shuffle;
+                                // `ui.handle_event` already toggled `ui.playback.shuffle`.
+                                let next_shuffle = ui.playback.shuffle;
                                 queue.set_shuffle(next_shuffle);
                                 worker.send(WorkerCmd::SetShuffle(next_shuffle));
                                 scheduler.on_user_command(frame_start);
                             }
                             UiAction::CycleRepeat => {
-                                let next_repeat = ui.playback.repeat.cycle();
-                                ui.playback.repeat = next_repeat;
+                                // `ui.handle_event` already cycled `ui.playback.repeat`.
+                                let next_repeat = ui.playback.repeat;
                                 queue.set_repeat(next_repeat);
                                 worker.send(WorkerCmd::SetRepeat(next_repeat));
                                 scheduler.on_user_command(frame_start);
                             }
                             UiAction::ToggleLike => {
-                                if let Some(ref mut tr) = ui.playback.track {
-                                    tr.liked = !tr.liked;
+                                // `ui.handle_event` already toggled `tr.liked`.
+                                if let Some(ref tr) = ui.playback.track {
                                     worker.send(WorkerCmd::ToggleLike {
                                         track_id: tr.id.clone(),
                                         liked: tr.liked,
@@ -1199,10 +1348,13 @@ pub fn run_tv_app() -> Result<()> {
                             }
                             UiAction::StartRadio(uri) => {
                                 ui.navigate(ScreenId::Radio);
-                                worker.send(WorkerCmd::FetchRadio {
-                                    seed_uri: uri,
-                                    fallback_track: ui.playback.track.clone(),
-                                });
+                                if !radio_fetch_dispatched {
+                                    radio_fetch_dispatched = true;
+                                    worker.send(WorkerCmd::FetchRadio {
+                                        seed_uri: uri,
+                                        fallback_track: ui.playback.track.clone(),
+                                    });
+                                }
                             }
                             UiAction::TransferDevice(dev_id) => {
                                 worker.send(WorkerCmd::TransferDevice(dev_id));
@@ -1241,7 +1393,7 @@ pub fn run_tv_app() -> Result<()> {
                                 ui.jam.active = false;
                             }
                             UiAction::ToggleJamGuests => {
-                                ui.show_jam_guests = !ui.show_jam_guests;
+                                // Already toggled by `UiState::activate_focused`.
                             }
                             UiAction::SearchQueryChanged {
                                 query,
@@ -1251,10 +1403,41 @@ pub fn run_tv_app() -> Result<()> {
                                 worker.send(WorkerCmd::Search { query, ticket });
                             }
                             UiAction::RefreshPairing => {
-                                if let Some(ref srv) = pairing_server {
-                                    ui.login_pairing_url = srv.pairing_url(&lan_ip);
-                                    ui.login_auth_url = ui.login_pairing_url.clone();
+                                if let Some(mut old_srv) = pairing_server.take() {
+                                    old_srv.stop();
                                 }
+                                pairing_rx = None;
+                                let initial_cid = if config.client_id.is_empty() {
+                                    None
+                                } else {
+                                    Some(config.client_id.as_str())
+                                };
+                                match TvPairingServer::start(8989, initial_cid) {
+                                    Ok((srv, rx)) => {
+                                        ui.login_pairing_url = srv.pairing_url(&lan_ip);
+                                        ui.login_auth_url = ui.login_pairing_url.clone();
+                                        ui.client_id_status =
+                                            "Pairing QR refreshed (PKCE Ready)".into();
+                                        pairing_server = Some(srv);
+                                        pairing_rx = Some(rx);
+                                    }
+                                    Err(e) => {
+                                        ui.client_id_status =
+                                            format!("Pairing server error: {}", e);
+                                    }
+                                }
+                            }
+                            UiAction::ToggleLanguage => {
+                                config.language = match config.language {
+                                    Lang::En => Lang::Ru,
+                                    Lang::Ru => Lang::En,
+                                };
+                                let _ = config.save(&config_path);
+                                let msg = match config.language {
+                                    Lang::Ru => "Язык интерфейса: Русский",
+                                    Lang::En => "Interface language: English",
+                                };
+                                ui.set_status(msg, t_ms, 3_000);
                             }
                         }
                     }
@@ -1275,7 +1458,28 @@ pub fn run_tv_app() -> Result<()> {
             }
         }
         if ui.playback.is_playing {
-            ui.playback.progress_ms = audio.interpolated_position_ms(t_ms);
+            let is_local_tv = ui
+                .playback
+                .device
+                .as_ref()
+                .map(|d| d.is_local_tv)
+                .unwrap_or(false);
+            if is_local_tv && audio.interpolated_position_ms(t_ms) > 0 {
+                ui.playback.progress_ms = audio.interpolated_position_ms(t_ms);
+            } else {
+                let dur = ui
+                    .playback
+                    .track
+                    .as_ref()
+                    .map(|t| t.duration_ms)
+                    .unwrap_or(0);
+                ui.playback.progress_ms = interpolate_remote_progress(
+                    last_polled_progress_ms,
+                    last_playback_poll_ms,
+                    t_ms,
+                    dur,
+                );
+            }
         }
 
         // 3. Request lyrics + artwork when active track changes
@@ -1312,12 +1516,60 @@ pub fn run_tv_app() -> Result<()> {
                 });
             }
         }
+        let _ = mdns.poll_once();
+        if t_ms.saturating_sub(last_mdns_announce_ms) >= 60_000 {
+            let _ = mdns.announce_once();
+            last_mdns_announce_ms = t_ms;
+        }
         if let Some(ref zc) = zeroconf {
-            let _ = zc.take_events();
+            for zev in zc.take_events() {
+                match zev {
+                    ConnectEvent::UserAdded(user) => {
+                        ui.client_id_status =
+                            format!("Spotify Connect: {} active", user.username);
+                        ui.set_status(
+                            format!("Connected via Spotify Connect: {}", user.username),
+                            t_ms,
+                            5_000,
+                        );
+                        if !ui.devices.iter().any(|d| d.is_local_tv) {
+                            ui.devices.insert(
+                                0,
+                                ConnectDevice {
+                                    id: zc_device_id.clone(),
+                                    name: if user.device_name.is_empty() {
+                                        config.device_name.clone()
+                                    } else {
+                                        user.device_name.clone()
+                                    },
+                                    kind: "TV".into(),
+                                    is_active: true,
+                                    is_restricted: false,
+                                    volume_percent: ui.playback.volume_percent,
+                                    is_local_tv: true,
+                                },
+                            );
+                        }
+                        worker.send(WorkerCmd::FetchDevices);
+                        worker.send(WorkerCmd::PollPlayback);
+                    }
+                    ConnectEvent::UsersReset => {
+                        for d in &mut ui.devices {
+                            if d.is_local_tv {
+                                d.is_active = false;
+                            }
+                        }
+                        ui.set_status("Spotify Connect session disconnected", t_ms, 4_000);
+                    }
+                }
+            }
         }
         while let Ok(wev) = worker.rx.try_recv() {
             match wev {
-                WorkerEvent::ProfileLoaded(p) => ui.user = p,
+                WorkerEvent::ProfileLoaded(p) => {
+                    ui.set_offline(false, t_ms);
+                    ui.user = p;
+                }
                 WorkerEvent::HomeLoaded(h) => {
                     for s in &h.shortcuts {
                         enqueue_artwork_url(&surface, &img_pool, &s.image_url);
@@ -1404,6 +1656,7 @@ pub fn run_tv_app() -> Result<()> {
                 }
                 WorkerEvent::LyricsLoaded(lyr) => ui.lyrics = lyr,
                 WorkerEvent::PlaybackPolled(pb) => {
+                    ui.set_offline(false, t_ms);
                     scheduler.on_poll_completed(frame_start, pb.as_ref());
                     if let Some(state) = pb {
                         if let Some(ref tr) = state.track {
@@ -1411,18 +1664,46 @@ pub fn run_tv_app() -> Result<()> {
                                 enqueue_artwork_url(&surface, &img_pool, url);
                             }
                         }
+                        last_playback_poll_ms = t_ms;
+                        last_polled_progress_ms = state.progress_ms;
                         ui.playback = state;
                     }
                 }
                 WorkerEvent::AuthTokensUpdated(ts) => {
-                    config.access_token = Some(ts.access_token);
-                    config.refresh_token = Some(ts.refresh_token);
-                    config.token_expires_epoch = ts.expires_at_epoch;
+                    ts.apply_to_config(&mut config);
+                    let _ = config.save(&config_path);
+                    if let Some(mut srv) = pairing_server.take() {
+                        srv.stop();
+                    }
+                    pairing_rx = None;
                     ui.screen = ScreenId::Home;
+                    ui.focus = UiState::default_focus_for(ScreenId::Home);
+                    ui.set_status("Signed in to Spotify", t_ms, 3_000);
                     worker.send(WorkerCmd::FetchHomeAndProfile);
                 }
                 WorkerEvent::AuthError(msg) => {
-                    ui.client_id_status = msg;
+                    ui.client_id_status = msg.clone();
+                    ui.set_status(msg, t_ms, 6_000);
+                }
+                WorkerEvent::ApiError(failure) => {
+                    let (need_pairing, need_devices) =
+                        apply_api_failure(failure, &mut ui, &tokens, t_ms);
+                    if need_pairing && pairing_server.is_none() {
+                        let initial_cid = if config.client_id.is_empty() {
+                            None
+                        } else {
+                            Some(config.client_id.as_str())
+                        };
+                        if let Ok((srv, rx)) = TvPairingServer::start(8989, initial_cid) {
+                            ui.login_pairing_url = srv.pairing_url(&lan_ip);
+                            ui.login_auth_url = ui.login_pairing_url.clone();
+                            pairing_server = Some(srv);
+                            pairing_rx = Some(rx);
+                        }
+                    }
+                    if need_devices {
+                        worker.send(WorkerCmd::FetchDevices);
+                    }
                 }
             }
         }
@@ -1430,13 +1711,21 @@ pub fn run_tv_app() -> Result<()> {
             surface.upload_rgba_texture(tid, &img);
         }
 
-        if scheduler.should_poll(frame_start) && tokens.current_token().is_some() {
+        ui.clear_expired_status(t_ms);
+        if scheduler.should_poll(frame_start)
+            && tokens.current_token().is_some()
+            && !ui.is_rate_limited(t_ms)
+        {
             worker.send(WorkerCmd::PollPlayback);
         }
 
         // 5. Render 60fps frame and retain any event returned by wait_event_timeout
         ui.tick(dt);
-        build_ui_draw_list_into(&ui, &mut draw_list);
+        spotirust_ui::render::build_ui_draw_list_into_with_lang(
+            &ui,
+            config.language,
+            &mut draw_list,
+        );
         surface.build_batch_with_atlases(&draw_list.commands, glyph_lookup, icon_lookup);
         surface.flush(BG_BASE);
         surface.swap_buffers();
@@ -1514,5 +1803,109 @@ mod tests {
         assert!(body.contains("redirect_uri=http%3A%2F%2F192.168.1.50%3A8989%2Fcallback"));
         assert!(body.contains("code_verifier=verifier-xyz"));
         assert!(body.contains("code=auth-code-123"));
+    }
+
+    #[test]
+    fn test_classify_api_error_and_apply_failure_ux() {
+        assert!(matches!(
+            classify_api_error(&Error::SignInExpired),
+            ApiFailure::Unauthorized(_)
+        ));
+        assert_eq!(
+            classify_api_error(&Error::RateLimited {
+                retry_after_secs: 15
+            }),
+            ApiFailure::RateLimited {
+                retry_after_secs: 15
+            }
+        );
+        assert!(matches!(
+            classify_api_error(&Error::Network("dns failed".into())),
+            ApiFailure::Network(_)
+        ));
+        assert_eq!(
+            classify_api_error(&Error::HttpStatus {
+                status: 404,
+                body: "{\"error\":{\"reason\":\"NO_ACTIVE_DEVICE\"}}".into()
+            }),
+            ApiFailure::NoActiveDevice
+        );
+
+        let tokens = TokenManager::new(Some(TokenSet {
+            client_id: "cid".into(),
+            access_token: "acc".into(),
+            refresh_token: "ref".into(),
+            expires_at_epoch: u64::MAX / 2,
+            scope: String::new(),
+        }));
+        let mut ui = UiState::new();
+        ui.screen = ScreenId::Home;
+
+        // Rate limit pauses polling
+        let (need_pair, need_dev) = apply_api_failure(
+            ApiFailure::RateLimited {
+                retry_after_secs: 12,
+            },
+            &mut ui,
+            &tokens,
+            1_000,
+        );
+        assert!(!need_pair && !need_dev);
+        assert!(ui.is_rate_limited(5_000));
+
+        // Network error marks offline
+        let _ = apply_api_failure(ApiFailure::Network("timeout".into()), &mut ui, &tokens, 2_000);
+        assert!(ui.offline);
+
+        // NoActiveDevice switches to Devices screen and requests device refresh
+        let (need_pair, need_dev) =
+            apply_api_failure(ApiFailure::NoActiveDevice, &mut ui, &tokens, 3_000);
+        assert!(!need_pair && need_dev);
+        assert_eq!(ui.screen, ScreenId::Devices);
+
+        // Unauthorized signs out and switches to Login screen
+        let (need_pair, need_dev) = apply_api_failure(
+            ApiFailure::Unauthorized("expired".into()),
+            &mut ui,
+            &tokens,
+            4_000,
+        );
+        assert!(need_pair && !need_dev);
+        assert_eq!(ui.screen, ScreenId::Login);
+        assert!(tokens.current_token().is_none());
+    }
+
+    #[test]
+    fn test_interpolate_remote_progress_clamps_to_duration() {
+        assert_eq!(interpolate_remote_progress(10_000, 1_000, 3_500, 180_000), 12_500);
+        assert_eq!(interpolate_remote_progress(178_000, 1_000, 9_000, 180_000), 180_000);
+    }
+
+    #[test]
+    fn test_radio_button_triggers_single_fetch_radio_cmd() {
+        let mut ui = UiState::demo_for_screen(ScreenId::NowPlaying);
+        ui.radio.tracks.clear();
+        ui.focus = spotirust_ui::FocusZone::NowPlayingControls(8);
+        let actions = ui.handle_event(PlatformEvent::Key(spotirust_webos::RemoteKey::Enter));
+
+        let mut fetch_radio_count = 0usize;
+        let mut radio_fetch_dispatched = false;
+        for action in actions {
+            match action {
+                UiAction::StartRadio(_) => {
+                    if !radio_fetch_dispatched {
+                        radio_fetch_dispatched = true;
+                        fetch_radio_count += 1;
+                    }
+                }
+                UiAction::Navigate(ScreenId::Radio) => {
+                    if !radio_fetch_dispatched && ui.radio.tracks.is_empty() {
+                        fetch_radio_count += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(fetch_radio_count, 1);
     }
 }

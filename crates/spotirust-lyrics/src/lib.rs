@@ -2,16 +2,19 @@
 //!
 //! Supports:
 //! - Spotify `color-lyrics` JSON parsing (`LINE_SYNCED` sorted by `start_ms` and `UNSYNCED`)
-//! - LRC `[mm:ss.xx]` / `[mm:ss.xxx]` parsing with multi-timestamp lines and sorting
-//! - O(log n) `active_line` binary search (`rustc 1.63.0`-compatible)
+//! - LRC `[mm:ss.xx]` / `[mm:ss.xxx]` / `[mm:ss]` parsing with multi-timestamp lines,
+//!   `[offset:+/-ms]` tag adjustment (clamped to `>= 0 ms`), and sorting
+//! - O(log n) `active_line` / `active_line_at` binary search (`rustc 1.63.0`-compatible)
+//! - Smooth in-line highlight progress `line_progress` (`0.0..=1.0`)
 //! - `LyricsFetcher<T: HttpTransport>` with SHA-256 disk cache (30d positive TTL, 7d negative TTL,
-//!   stale outage fallback via `previously_found`, 512 KB read cap, 200-file pruning),
-//!   exact LRCLIB `/get` -> `/search?artist_name=...&track_name=...` ranked by duration drift
-//!   `<= 30.0s`, `Retry-After` preservation capped at 5s (max 3 retries), and `LOOKUP_TIMEOUT = 20s`.
+//!   stale outage fallback via `previously_found`, 512 KB read cap, 200-file pruning, explicit
+//!   invalidation, and zero-I/O preloading into `LyricsMemoryCache`), exact LRCLIB `/get` ->
+//!   `/search?artist_name=...&track_name=...` ranked by duration drift `<= 30.0s`,
+//!   `Retry-After` preservation capped at 5s (max 3 retries), and `LOOKUP_TIMEOUT = 20s`.
 
 pub mod cache;
 
-use cache::CacheLookup;
+use cache::{CacheLookup, LyricsMemoryCache};
 use spotirust_core::error::{Error, Result};
 use spotirust_core::http::{HttpRequest, HttpResponse, HttpTransport, QueryBuilder};
 use spotirust_core::json::JsonValue;
@@ -49,6 +52,56 @@ pub fn active_line(lyrics: &Lyrics, position_ms: u32) -> Option<usize> {
         None => false,
     });
     started.checked_sub(1)
+}
+
+/// Alias for [`active_line`]: returns the index of the active lyric line at `position_ms`.
+pub fn active_line_at(lyrics: &Lyrics, position_ms: u32) -> Option<usize> {
+    active_line(lyrics, position_ms)
+}
+
+/// Returns `(active_line_index, progress)` where `progress` is in `0.0..=1.0`,
+/// representing how far playback has progressed through the active lyric line for smooth
+/// karaoke/highlight animations.
+///
+/// - Uses the next line's `start_ms` as the end boundary (skipping duplicate timestamps).
+/// - For the last line, uses `track_duration_ms` when provided and greater than `start_ms`;
+///   otherwise returns `0.0` at exact start and `1.0` thereafter.
+/// - Returns `None` if lyrics are unsynced or `position_ms` precedes the first line.
+pub fn line_progress(
+    lyrics: &Lyrics,
+    position_ms: u32,
+    track_duration_ms: Option<u32>,
+) -> Option<(usize, f32)> {
+    let idx = active_line(lyrics, position_ms)?;
+    let start_ms = lyrics.lines.get(idx)?.start_ms?;
+
+    // Find the next strictly greater timestamp to handle duplicate timestamps cleanly.
+    let next_start = lyrics.lines[idx + 1..]
+        .iter()
+        .filter_map(|line| line.start_ms)
+        .find(|&ts| ts > start_ms);
+
+    let end_ms = match next_start {
+        Some(ts) => Some(ts),
+        None => track_duration_ms.filter(|&dur| dur > start_ms),
+    };
+
+    let progress = match end_ms {
+        Some(end) if end > start_ms => {
+            let elapsed = position_ms.saturating_sub(start_ms) as f32;
+            let span = (end - start_ms) as f32;
+            (elapsed / span).clamp(0.0, 1.0)
+        }
+        _ => {
+            if position_ms <= start_ms {
+                0.0
+            } else {
+                1.0
+            }
+        }
+    };
+
+    Some((idx, progress))
 }
 
 /// Parses Spotify's `color-lyrics` JSON payload (`LINE_SYNCED` or `UNSYNCED`).
@@ -105,15 +158,24 @@ pub fn parse_spotify_color_lyrics(track_id: &str, json: &JsonValue) -> Option<Ly
 
 /// Parses LRC-formatted text (`[mm:ss.xx]`, `[mm:ss.xxx]`, `[mm:ss]`) into sorted `LyricLine`s.
 ///
-/// Handles multiple leading timestamps per line (e.g. `[01:00.1][02:00.123]Chorus`)
-/// and skips metadata tags such as `[ar:Artist]`.
+/// - Handles multiple leading timestamps per line (e.g. `[01:00.1][02:00.123]Chorus`).
+/// - Applies `[offset:+/-ms]` metadata tags to all timestamps (`+500` shifts timestamps forward
+///   by 500 ms, `-500` shifts backward by 500 ms, saturating at `0 ms` with zero underflow).
+/// - Skips other metadata tags such as `[ar:Artist]`.
 pub fn parse_lrc_lines(lrc: &str) -> Vec<LyricLine> {
+    let mut offset_ms: i64 = 0;
+    for raw in lrc.lines() {
+        if let Some(parsed_offset) = parse_lrc_offset_tag(raw.trim()) {
+            offset_ms = parsed_offset;
+        }
+    }
+
     let mut lines = Vec::new();
     for raw in lrc.lines() {
         let mut rest = raw.trim_start();
         let mut times = Vec::new();
         while let Some((ms, consumed)) = leading_stamp(rest) {
-            times.push(ms);
+            times.push(apply_lrc_offset(ms, offset_ms));
             rest = &rest[consumed..];
         }
         if times.is_empty() {
@@ -129,6 +191,26 @@ pub fn parse_lrc_lines(lrc: &str) -> Vec<LyricLine> {
     }
     lines.sort_by_key(|line| line.start_ms);
     lines
+}
+
+fn parse_lrc_offset_tag(line: &str) -> Option<i64> {
+    let inner = line.strip_prefix('[')?.strip_suffix(']')?;
+    let (key, val) = inner.split_once(':')?;
+    if !key.trim().eq_ignore_ascii_case("offset") {
+        return None;
+    }
+    val.trim().parse::<i64>().ok()
+}
+
+fn apply_lrc_offset(start_ms: u32, offset_ms: i64) -> u32 {
+    let adjusted = (start_ms as i64).saturating_add(offset_ms);
+    if adjusted <= 0 {
+        0
+    } else if adjusted > u32::MAX as i64 {
+        u32::MAX
+    } else {
+        adjusted as u32
+    }
 }
 
 /// Parses LRC-formatted text into a synced `Lyrics` struct, returning `None` if no timed lines exist.
@@ -255,6 +337,40 @@ impl<T: HttpTransport> LyricsFetcher<T> {
         cache::previously_found(&self.cache_path_for(query))
     }
 
+    /// Invalidates the disk cache entry for `query`, returning `true` if a file was removed.
+    pub fn invalidate_cache(&self, query: &LyricsQuery) -> bool {
+        cache::invalidate_entry(&self.cache_dir, query)
+    }
+
+    /// Clears all disk cache files managed by this fetcher, returning the count removed.
+    pub fn clear_cache(&self) -> usize {
+        cache::clear_cache_dir(&self.cache_dir)
+    }
+
+    /// Preloads lyrics for an upcoming track into the disk cache.
+    pub fn preload(&self, query: &LyricsQuery) -> Result<Option<Lyrics>> {
+        self.fetch(query)
+    }
+
+    /// Preloads lyrics for an upcoming track into both disk cache and `LyricsMemoryCache`.
+    ///
+    /// Skips both disk and network I/O when `query.track_id` is already present in either
+    /// the `active` or `preloaded` slot of `mem_cache`.
+    pub fn preload_into(
+        &self,
+        query: &LyricsQuery,
+        mem_cache: &mut LyricsMemoryCache,
+    ) -> Result<Option<Lyrics>> {
+        if mem_cache.contains_track(&query.track_id) {
+            if let Some(cached) = mem_cache.get(&query.track_id) {
+                return Ok(cached.clone());
+            }
+        }
+        let found = self.fetch(query)?;
+        mem_cache.preload(query.track_id.clone(), found.clone());
+        Ok(found)
+    }
+
     /// Fetches lyrics for `query` using the disk cache when fresh, falling back to
     /// LRCLIB exact `/get` -> `/search` ranking, and using `previously_found` on outages.
     pub fn fetch(&self, query: &LyricsQuery) -> Result<Option<Lyrics>> {
@@ -321,8 +437,7 @@ impl<T: HttpTransport> LyricsFetcher<T> {
                     Some(w) => w,
                     None => return Err(failure.error),
                 };
-                self.wait_within_deadline(wait, deadline)
-                    .map_err(|e| e)?;
+                self.wait_within_deadline(wait, deadline)?;
                 Some(failure.error)
             }
         };
@@ -966,9 +1081,9 @@ mod tests {
         assert_eq!(active_line(&lyrics, 0), None);
         assert_eq!(active_line(&lyrics, 4_999), None);
         assert_eq!(active_line(&lyrics, 5_000), Some(0));
-        assert_eq!(active_line(&lyrics, 12_499), Some(0));
-        assert_eq!(active_line(&lyrics, 12_500), Some(1));
-        assert_eq!(active_line(&lyrics, 999_999), Some(3));
+        assert_eq!(active_line_at(&lyrics, 12_499), Some(0));
+        assert_eq!(active_line_at(&lyrics, 12_500), Some(1));
+        assert_eq!(active_line_at(&lyrics, 999_999), Some(3));
 
         let plain = Lyrics {
             synced: false,
@@ -976,6 +1091,154 @@ mod tests {
             ..Lyrics::default()
         };
         assert_eq!(active_line(&plain, 15_000), None);
+    }
+
+    #[test]
+    fn test_lrc_offset_tag_positive_negative_and_underflow_clamp() {
+        let lrc_pos = "[OFFSET: +500]\n[00:01.00][00:10.00]Chorus\n[00:05.250]Verse\n";
+        let pos = parse_lrc("t_pos", lrc_pos, "lrclib").unwrap();
+        let pos_times: Vec<u32> = pos.lines.iter().filter_map(|l| l.start_ms).collect();
+        assert_eq!(pos_times, vec![1_500, 5_750, 10_500]);
+
+        // Negative offset exceeding early line timestamp must clamp cleanly to 0 ms (no underflow).
+        let lrc_neg = "[offset:-2000]\n[00:01.00]Early clamped\n[00:05.00]Shifted\n";
+        let neg = parse_lrc("t_neg", lrc_neg, "lrclib").unwrap();
+        let neg_times: Vec<u32> = neg.lines.iter().filter_map(|l| l.start_ms).collect();
+        assert_eq!(neg_times, vec![0, 3_000]);
+    }
+
+    #[test]
+    fn test_line_progress_smooth_highlight_and_boundaries() {
+        let lrc = "[00:10.00]Line 1\n[00:20.00]Line 2\n[00:30.00]Line 3\n";
+        let lyrics = parse_lrc("t_prog", lrc, "lrclib").unwrap();
+
+        // Before first line -> None
+        assert_eq!(line_progress(&lyrics, 9_999, Some(40_000)), None);
+
+        // Start of line 1 -> 0.0
+        let (idx, p) = line_progress(&lyrics, 10_000, Some(40_000)).unwrap();
+        assert_eq!(idx, 0);
+        assert!((p - 0.0).abs() < 1e-6);
+
+        // Midpoint of line 1 (15s between 10s and 20s) -> 0.5
+        let (idx, p) = line_progress(&lyrics, 15_000, Some(40_000)).unwrap();
+        assert_eq!(idx, 0);
+        assert!((p - 0.5).abs() < 1e-6);
+
+        // 75% of last line (37.5s between 30s and track duration 40s) -> 0.75
+        let (idx, p) = line_progress(&lyrics, 37_500, Some(40_000)).unwrap();
+        assert_eq!(idx, 2);
+        assert!((p - 0.75).abs() < 1e-6);
+
+        // Past track duration -> clamped to 1.0
+        let (idx, p) = line_progress(&lyrics, 45_000, Some(40_000)).unwrap();
+        assert_eq!(idx, 2);
+        assert!((p - 1.0).abs() < 1e-6);
+
+        // Last line without track duration -> 0.0 at exact start, 1.0 after
+        let (idx, p) = line_progress(&lyrics, 30_000, None).unwrap();
+        assert_eq!(idx, 2);
+        assert!((p - 0.0).abs() < 1e-6);
+        let (idx, p) = line_progress(&lyrics, 31_000, None).unwrap();
+        assert_eq!(idx, 2);
+        assert!((p - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_memory_cache_preload_promotion_and_invalidation() {
+        let mut mem = LyricsMemoryCache::new();
+        let l1 = parse_lrc("t1", "[00:01.00]Track 1", "lrclib").unwrap();
+        let l2 = parse_lrc("t2", "[00:02.00]Track 2", "lrclib").unwrap();
+
+        mem.set_active("t1", Some(l1.clone()));
+        mem.preload("t2", Some(l2.clone()));
+        assert_eq!(mem.active_track_id(), Some("t1"));
+        assert_eq!(mem.preloaded_track_id(), Some("t2"));
+        assert!(mem.contains_track("t1"));
+        assert!(mem.contains_track("t2"));
+        assert!(mem.has_preloaded("t2"));
+        assert!(!mem.has_preloaded("t1"));
+        assert_eq!(
+            mem.preloaded_lyrics().map(|l| l.lines[0].text.as_str()),
+            Some("Track 2")
+        );
+
+        // Track change to preloaded "t2" promotes immediately without miss.
+        let promoted = mem.on_track_changed("t2");
+        assert_eq!(promoted, Some(Some(l2.clone())));
+        assert_eq!(mem.active_track_id(), Some("t2"));
+        assert_eq!(
+            mem.active_lyrics().map(|l| l.lines[0].text.as_str()),
+            Some("Track 2")
+        );
+        assert_eq!(mem.preloaded_track_id(), None);
+
+        // Track change to uncached "t3" invalidates stale "t2" and returns None.
+        assert_eq!(mem.on_track_changed("t3"), None);
+        assert_eq!(mem.active_track_id(), None);
+        assert!(mem.active_lyrics().is_none());
+
+        // Explicit invalidation
+        mem.set_active("t3", Some(l1));
+        mem.invalidate("t3");
+        assert_eq!(mem.active_track_id(), None);
+    }
+
+    #[test]
+    fn test_fetcher_preload_into_skips_disk_and_network_io_when_already_preloaded() {
+        let cache_dir = temp_cache_dir("preload_zero_io");
+        let q = sample_query();
+        // Only ONE network response is provided; any second network call would error.
+        let transport = MockTransport::new(vec![ok_json(
+            r#"{"syncedLyrics":"[00:01.00] Preloaded v1"}"#,
+        )]);
+        let fetcher = LyricsFetcher::new(transport, &cache_dir).with_sleep_enabled(false);
+        let mut mem = LyricsMemoryCache::new();
+
+        // First preload fetches over transport and populates both disk + memory cache.
+        let first = fetcher.preload_into(&q, &mut mem).unwrap().unwrap();
+        assert_eq!(first.lines[0].text, "Preloaded v1");
+        assert!(mem.has_preloaded("trk_1"));
+        assert_eq!(fetcher.transport.recorded_urls().len(), 1);
+
+        // Remove disk cache file completely; repeated preload_into MUST still succeed
+        // purely from `mem_cache` with zero disk and zero network I/O!
+        assert!(fetcher.invalidate_cache(&q));
+        let second = fetcher.preload_into(&q, &mut mem).unwrap().unwrap();
+        assert_eq!(second.lines[0].text, "Preloaded v1");
+        assert_eq!(fetcher.transport.recorded_urls().len(), 1);
+        assert!(!fetcher.cache_path_for(&q).exists());
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn test_fetcher_preload_and_disk_cache_invalidation() {
+        let cache_dir = temp_cache_dir("preload_invalidate");
+        let q = sample_query();
+        let transport = MockTransport::new(vec![
+            ok_json(r#"{"syncedLyrics":"[00:01.00] Preloaded v1"}"#),
+            ok_json(r#"{"syncedLyrics":"[00:01.00] Refetched v2"}"#),
+        ]);
+        let fetcher = LyricsFetcher::new(transport, &cache_dir).with_sleep_enabled(false);
+        let mut mem = LyricsMemoryCache::new();
+
+        let pre = fetcher.preload_into(&q, &mut mem).unwrap().unwrap();
+        assert_eq!(pre.lines[0].text, "Preloaded v1");
+        assert_eq!(mem.preloaded_track_id(), Some("trk_1"));
+
+        // Invalidate disk cache -> next direct fetch hits transport for v2.
+        assert!(fetcher.invalidate_cache(&q));
+        assert!(!fetcher.invalidate_cache(&q));
+        let refetched = fetcher.fetch(&q).unwrap().unwrap();
+        assert_eq!(refetched.lines[0].text, "Refetched v2");
+        assert_eq!(fetcher.transport.recorded_urls().len(), 2);
+
+        // Clear disk cache removes the file.
+        assert_eq!(fetcher.clear_cache(), 1);
+        assert_eq!(fetcher.clear_cache(), 0);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     #[test]

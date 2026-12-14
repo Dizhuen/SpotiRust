@@ -1,5 +1,7 @@
 //! Spotify domain models shared across all SpotiRust crates.
 
+use std::collections::HashSet;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImageRef {
     pub url: String,
@@ -7,11 +9,76 @@ pub struct ImageRef {
     pub height: u32,
 }
 
+/// Picks the smallest image at least `target_width` pixels wide, or the largest available
+/// (Spotifast `pick_image` algorithm). Images with `width == 0` are treated as unknown/large.
+pub fn pick_image_url(images: &[ImageRef], target_width: u32) -> Option<&str> {
+    let mut best: Option<&ImageRef> = None;
+    for img in images {
+        if img.url.is_empty() {
+            continue;
+        }
+        let width = if img.width == 0 { u32::MAX } else { img.width };
+        match best {
+            None => best = Some(img),
+            Some(current) => {
+                let current_width = if current.width == 0 {
+                    u32::MAX
+                } else {
+                    current.width
+                };
+                let current_ok = current_width >= target_width;
+                let candidate_ok = width >= target_width;
+                let better = match (current_ok, candidate_ok) {
+                    (true, true) => width < current_width,
+                    (false, true) => true,
+                    (true, false) => false,
+                    (false, false) => width > current_width,
+                };
+                if better {
+                    best = Some(img);
+                }
+            }
+        }
+    }
+    best.map(|img| img.url.as_str())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ArtistSummary {
     pub id: String,
     pub uri: String,
     pub name: String,
+}
+
+/// Full artist profile returned by `/artists/{id}`, `/me/following`, `/me/top/artists`,
+/// and `/search?type=artist`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ArtistProfile {
+    pub id: String,
+    pub uri: String,
+    pub name: String,
+    pub images: Vec<ImageRef>,
+    pub genres: Vec<String>,
+    pub followers: u64,
+    pub popularity: u8,
+}
+
+impl ArtistProfile {
+    pub fn to_summary(&self) -> ArtistSummary {
+        ArtistSummary {
+            id: self.id.clone(),
+            uri: self.uri.clone(),
+            name: self.name.clone(),
+        }
+    }
+
+    pub fn best_image_url(&self) -> Option<&str> {
+        self.images.first().map(|img| img.url.as_str())
+    }
+
+    pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
+        pick_image_url(&self.images, target_width)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -28,6 +95,18 @@ pub struct AlbumSummary {
 impl AlbumSummary {
     pub fn best_image_url(&self) -> Option<&str> {
         self.images.first().map(|img| img.url.as_str())
+    }
+
+    pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
+        pick_image_url(&self.images, target_width)
+    }
+
+    /// Returns the 4-byte year prefix of `release_date` safely on UTF-8 boundaries.
+    pub fn year(&self) -> Option<&str> {
+        if self.release_date.is_empty() {
+            return None;
+        }
+        Some(self.release_date.get(..4).unwrap_or(&self.release_date))
     }
 }
 
@@ -61,6 +140,11 @@ impl Track {
     pub fn duration_display(&self) -> String {
         format_duration_ms(self.duration_ms)
     }
+
+    /// Returns `true` if this track represents a Spotify local file (`spotify:local:...`).
+    pub fn is_local(&self) -> bool {
+        self.uri.starts_with("spotify:local:")
+    }
 }
 
 pub fn format_duration_ms(duration_ms: u32) -> String {
@@ -87,6 +171,16 @@ pub struct PlaylistSummary {
     pub collaborative: bool,
 }
 
+impl PlaylistSummary {
+    pub fn best_image_url(&self) -> Option<&str> {
+        self.images.first().map(|img| img.url.as_str())
+    }
+
+    pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
+        pick_image_url(&self.images, target_width)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ShowSummary {
     pub id: String,
@@ -96,6 +190,16 @@ pub struct ShowSummary {
     pub description: String,
     pub total_episodes: u32,
     pub images: Vec<ImageRef>,
+}
+
+impl ShowSummary {
+    pub fn best_image_url(&self) -> Option<&str> {
+        self.images.first().map(|img| img.url.as_str())
+    }
+
+    pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
+        pick_image_url(&self.images, target_width)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -110,6 +214,33 @@ pub struct EpisodeSummary {
     pub resume_position_ms: u32,
     pub fully_played: bool,
     pub images: Vec<ImageRef>,
+}
+
+impl EpisodeSummary {
+    /// Spotify's saved playback position when started and not finished, clamped slightly
+    /// before the end (Spotifast `Episode::resume_ms` behavior).
+    pub fn resume_ms(&self) -> Option<u32> {
+        if self.fully_played || self.resume_position_ms == 0 {
+            return None;
+        }
+        if self.duration_ms > 0 {
+            Some(self.resume_position_ms.min(self.duration_ms.saturating_sub(1)))
+        } else {
+            Some(self.resume_position_ms)
+        }
+    }
+
+    pub fn duration_display(&self) -> String {
+        format_duration_ms(self.duration_ms)
+    }
+
+    pub fn best_image_url(&self) -> Option<&str> {
+        self.images.first().map(|img| img.url.as_str())
+    }
+
+    pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
+        pick_image_url(&self.images, target_width)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +287,328 @@ pub struct HomeFeed {
     pub fetched_epoch_secs: u64,
 }
 
+/// Entry from `/me/player/recently-played`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlayHistoryEntry {
+    pub track: Track,
+    pub played_at: Option<String>,
+    pub context: Option<PlaybackContext>,
+}
+
+/// Search category filter matching `open.spotify.com` and `spotifast`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchFilter {
+    All,
+    Tracks,
+    Artists,
+    Albums,
+    Playlists,
+    Shows,
+    Episodes,
+}
+
+impl Default for SearchFilter {
+    fn default() -> Self {
+        SearchFilter::All
+    }
+}
+
+impl SearchFilter {
+    pub const ALL: &'static [SearchFilter] = &[
+        SearchFilter::All,
+        SearchFilter::Tracks,
+        SearchFilter::Artists,
+        SearchFilter::Albums,
+        SearchFilter::Playlists,
+        SearchFilter::Shows,
+        SearchFilter::Episodes,
+    ];
+
+    /// Spotify `/search?type=...` values for this filter.
+    pub fn as_spotify_types(self) -> &'static [&'static str] {
+        match self {
+            SearchFilter::All => &["track", "artist", "album", "playlist", "show", "episode"],
+            SearchFilter::Tracks => &["track"],
+            SearchFilter::Artists => &["artist"],
+            SearchFilter::Albums => &["album"],
+            SearchFilter::Playlists => &["playlist"],
+            SearchFilter::Shows => &["show"],
+            SearchFilter::Episodes => &["episode"],
+        }
+    }
+
+    /// Single Spotify `type` name for paginated per-category queries, or `None` for `All`.
+    pub fn api_kind(self) -> Option<&'static str> {
+        match self {
+            SearchFilter::All => None,
+            SearchFilter::Tracks => Some("track"),
+            SearchFilter::Artists => Some("artist"),
+            SearchFilter::Albums => Some("album"),
+            SearchFilter::Playlists => Some("playlist"),
+            SearchFilter::Shows => Some("show"),
+            SearchFilter::Episodes => Some("episode"),
+        }
+    }
+}
+
+/// Paginated slice for a single search result category.
+/// An item paired with its raw 0-based position in the upstream collection
+/// (captured before filtering `null` or unplayable entries, matching Spotifast's `offset_pos`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionedItem<T> {
+    pub position: usize,
+    pub item: T,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchPage<T> {
+    pub items: Vec<T>,
+    pub total: u32,
+    pub limit: u32,
+    pub offset: u32,
+    pub next: Option<String>,
+}
+
+impl<T> Default for SearchPage<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            total: 0,
+            limit: 0,
+            offset: 0,
+            next: None,
+        }
+    }
+}
+
+impl<T> SearchPage<T> {
+    /// Returns the offset for the next page if more results are available (Spotifast rule).
+    pub fn next_offset(&self) -> Option<u32> {
+        let consumed = self.limit.max(self.items.len() as u32);
+        if self.next.is_some() && consumed > 0 {
+            Some(self.offset.saturating_add(consumed))
+        } else {
+            None
+        }
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.next_offset().is_some()
+    }
+
+    /// Appends another page of results, deduplicating by key (typically URI) and terminating
+    /// pagination if the new page adds no unseen items (Spotifast `append_page` contract).
+    pub fn append_dedup<F>(&mut self, more: SearchPage<T>, key_fn: F)
+    where
+        F: Fn(&T) -> &str,
+    {
+        let consumed = more
+            .offset
+            .saturating_add(more.limit.max(more.items.len() as u32));
+        let mut seen: HashSet<String> = self
+            .items
+            .iter()
+            .map(|item| key_fn(item).to_string())
+            .collect();
+        let before = self.items.len();
+        for item in more.items {
+            let key = key_fn(&item).to_string();
+            if seen.insert(key) {
+                self.items.push(item);
+            }
+        }
+        self.offset = 0;
+        self.limit = consumed;
+        self.total = more.total;
+        self.next = if self.items.len() > before {
+            more.next
+        } else {
+            None
+        };
+    }
+}
+
+/// Complete paginated search results covering all 6 Spotify categories
+/// (`track`, `artist`, `album`, `playlist`, `show`, `episode`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FullSearchResults {
+    pub query: String,
+    pub tracks: SearchPage<Track>,
+    pub artists: SearchPage<ArtistProfile>,
+    pub albums: SearchPage<AlbumSummary>,
+    pub playlists: SearchPage<PlaylistSummary>,
+    pub shows: SearchPage<ShowSummary>,
+    pub episodes: SearchPage<EpisodeSummary>,
+}
+
+impl FullSearchResults {
+    pub fn is_empty(&self) -> bool {
+        self.tracks.items.is_empty()
+            && self.artists.items.is_empty()
+            && self.albums.items.is_empty()
+            && self.playlists.items.is_empty()
+            && self.shows.items.is_empty()
+            && self.episodes.items.is_empty()
+    }
+
+    pub fn next_offset(&self, filter: SearchFilter) -> Option<u32> {
+        match filter {
+            SearchFilter::All => None,
+            SearchFilter::Tracks => self.tracks.next_offset(),
+            SearchFilter::Artists => self.artists.next_offset(),
+            SearchFilter::Albums => self.albums.next_offset(),
+            SearchFilter::Playlists => self.playlists.next_offset(),
+            SearchFilter::Shows => self.shows.next_offset(),
+            SearchFilter::Episodes => self.episodes.next_offset(),
+        }
+    }
+
+    /// Merges a subsequent page for `filter` into `self` with URI deduplication.
+    pub fn append(&mut self, filter: SearchFilter, more: FullSearchResults) {
+        match filter {
+            SearchFilter::Tracks => self.tracks.append_dedup(more.tracks, |t| t.uri.as_str()),
+            SearchFilter::Artists => self.artists.append_dedup(more.artists, |a| a.uri.as_str()),
+            SearchFilter::Albums => self.albums.append_dedup(more.albums, |a| a.uri.as_str()),
+            SearchFilter::Playlists => self
+                .playlists
+                .append_dedup(more.playlists, |p| p.uri.as_str()),
+            SearchFilter::Shows => self.shows.append_dedup(more.shows, |s| s.uri.as_str()),
+            SearchFilter::Episodes => self
+                .episodes
+                .append_dedup(more.episodes, |e| e.uri.as_str()),
+            SearchFilter::All => {
+                self.tracks.append_dedup(more.tracks, |t| t.uri.as_str());
+                self.artists.append_dedup(more.artists, |a| a.uri.as_str());
+                self.albums.append_dedup(more.albums, |a| a.uri.as_str());
+                self.playlists
+                    .append_dedup(more.playlists, |p| p.uri.as_str());
+                self.shows.append_dedup(more.shows, |s| s.uri.as_str());
+                self.episodes
+                    .append_dedup(more.episodes, |e| e.uri.as_str());
+            }
+        }
+    }
+
+    /// Returns a view filtered to a single category (or cloned in full for `SearchFilter::All`).
+    pub fn filtered(&self, filter: SearchFilter) -> FullSearchResults {
+        match filter {
+            SearchFilter::All => self.clone(),
+            SearchFilter::Tracks => FullSearchResults {
+                query: self.query.clone(),
+                tracks: self.tracks.clone(),
+                ..FullSearchResults::default()
+            },
+            SearchFilter::Artists => FullSearchResults {
+                query: self.query.clone(),
+                artists: self.artists.clone(),
+                ..FullSearchResults::default()
+            },
+            SearchFilter::Albums => FullSearchResults {
+                query: self.query.clone(),
+                albums: self.albums.clone(),
+                ..FullSearchResults::default()
+            },
+            SearchFilter::Playlists => FullSearchResults {
+                query: self.query.clone(),
+                playlists: self.playlists.clone(),
+                ..FullSearchResults::default()
+            },
+            SearchFilter::Shows => FullSearchResults {
+                query: self.query.clone(),
+                shows: self.shows.clone(),
+                ..FullSearchResults::default()
+            },
+            SearchFilter::Episodes => FullSearchResults {
+                query: self.query.clone(),
+                episodes: self.episodes.clone(),
+                ..FullSearchResults::default()
+            },
+        }
+    }
+
+    /// Projects into the lightweight `SearchResults` summary used by compact UI views.
+    pub fn to_summary(&self) -> SearchResults {
+        SearchResults {
+            query: self.query.clone(),
+            tracks: self.tracks.items.clone(),
+            artists: self.artists.items.iter().map(ArtistProfile::to_summary).collect(),
+            albums: self.albums.items.clone(),
+            playlists: self.playlists.items.clone(),
+            shows: self.shows.items.clone(),
+            total_tracks: self.tracks.total,
+        }
+    }
+}
+
+/// Default maximum number of recent search queries retained in `SearchHistory`.
+pub const DEFAULT_SEARCH_HISTORY_LIMIT: usize = 20;
+
+/// Deduplicated MRU history of recent search queries (Spotifast `search_history` parity).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHistory {
+    items: Vec<String>,
+    max_items: usize,
+}
+
+impl Default for SearchHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SearchHistory {
+    pub fn new() -> Self {
+        Self::with_limit(DEFAULT_SEARCH_HISTORY_LIMIT)
+    }
+
+    pub fn with_limit(max_items: usize) -> Self {
+        Self {
+            items: Vec::new(),
+            max_items: max_items.max(1),
+        }
+    }
+
+    /// Records a search query at the front, trimming whitespace and deduplicating
+    /// case-insensitively (including Unicode/Cyrillic). Returns `false` if blank.
+    pub fn record(&mut self, query: &str) -> bool {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let needle = trimmed.to_lowercase();
+        self.items.retain(|existing| existing.to_lowercase() != needle);
+        self.items.insert(0, trimmed.to_string());
+        if self.items.len() > self.max_items {
+            self.items.truncate(self.max_items);
+        }
+        true
+    }
+
+    /// Removes a specific query from history (case-insensitive). Returns `true` if removed.
+    pub fn forget(&mut self, query: &str) -> bool {
+        let needle = query.trim().to_lowercase();
+        let before = self.items.len();
+        self.items.retain(|existing| existing.to_lowercase() != needle);
+        self.items.len() < before
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn items(&self) -> &[String] {
+        &self.items
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SearchResults {
     pub query: String,
@@ -165,6 +618,16 @@ pub struct SearchResults {
     pub playlists: Vec<PlaylistSummary>,
     pub shows: Vec<ShowSummary>,
     pub total_tracks: u32,
+}
+
+impl SearchResults {
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+            && self.artists.is_empty()
+            && self.albums.is_empty()
+            && self.playlists.is_empty()
+            && self.shows.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,5 +778,150 @@ mod tests {
         assert_eq!(track.artists_display(), "Daft Punk, Pharrell Williams");
         assert_eq!(track.duration_display(), "4:08");
         assert_eq!(format_duration_ms(3_725_000), "1:02:05");
+    }
+
+    #[test]
+    fn test_pick_image_url_prefers_smallest_sufficient() {
+        let images = vec![
+            ImageRef {
+                url: "large".into(),
+                width: 640,
+                height: 640,
+            },
+            ImageRef {
+                url: "medium".into(),
+                width: 300,
+                height: 300,
+            },
+            ImageRef {
+                url: "small".into(),
+                width: 64,
+                height: 64,
+            },
+        ];
+        assert_eq!(pick_image_url(&images, 64), Some("small"));
+        assert_eq!(pick_image_url(&images, 100), Some("medium"));
+        assert_eq!(pick_image_url(&images, 1000), Some("large"));
+        assert_eq!(pick_image_url(&[], 64), None);
+    }
+
+    #[test]
+    fn test_album_year_utf8_safe_and_episode_resume_ms() {
+        let alb_full = AlbumSummary {
+            release_date: "2024-03-15".into(),
+            ..AlbumSummary::default()
+        };
+        assert_eq!(alb_full.year(), Some("2024"));
+
+        // Non-ASCII multi-byte date whose 4th byte falls inside a UTF-8 char must not panic
+        let alb_utf8 = AlbumSummary {
+            release_date: "\u{c791}\u{b144}".into(),
+            ..AlbumSummary::default()
+        };
+        assert_eq!(alb_utf8.year(), Some("\u{c791}\u{b144}"));
+
+        let alb_empty = AlbumSummary::default();
+        assert_eq!(alb_empty.year(), None);
+
+        let ep_mid = EpisodeSummary {
+            duration_ms: 60_000,
+            resume_position_ms: 15_000,
+            fully_played: false,
+            ..EpisodeSummary::default()
+        };
+        assert_eq!(ep_mid.resume_ms(), Some(15_000));
+
+        let ep_done = EpisodeSummary {
+            duration_ms: 60_000,
+            resume_position_ms: 60_000,
+            fully_played: true,
+            ..EpisodeSummary::default()
+        };
+        assert_eq!(ep_done.resume_ms(), None);
+
+        let ep_clamped = EpisodeSummary {
+            duration_ms: 60_000,
+            resume_position_ms: 65_000,
+            fully_played: false,
+            ..EpisodeSummary::default()
+        };
+        assert_eq!(ep_clamped.resume_ms(), Some(59_999));
+    }
+
+    #[test]
+    fn test_search_page_append_dedup_and_termination() {
+        let make_artist = |uri: &str| ArtistProfile {
+            uri: uri.into(),
+            ..ArtistProfile::default()
+        };
+        let mut results = FullSearchResults {
+            query: "test".into(),
+            artists: SearchPage {
+                items: vec![make_artist("a"), make_artist("b")],
+                total: 10,
+                limit: 2,
+                offset: 0,
+                next: Some("next1".into()),
+            },
+            ..FullSearchResults::default()
+        };
+        let page2 = FullSearchResults {
+            query: "test".into(),
+            artists: SearchPage {
+                // Repeats "b" from page 1 AND repeats "c" twice inside page 2
+                items: vec![make_artist("b"), make_artist("c"), make_artist("c")],
+                total: 10,
+                limit: 3,
+                offset: 2,
+                next: Some("next2".into()),
+            },
+            ..FullSearchResults::default()
+        };
+        results.append(SearchFilter::Artists, page2);
+        assert_eq!(results.artists.items.len(), 3);
+        assert_eq!(results.next_offset(SearchFilter::Artists), Some(5));
+
+        // Page with only already-seen items stops pagination
+        let page3 = FullSearchResults {
+            query: "test".into(),
+            artists: SearchPage {
+                items: vec![make_artist("a"), make_artist("c")],
+                total: 10,
+                limit: 2,
+                offset: 4,
+                next: Some("next3".into()),
+            },
+            ..FullSearchResults::default()
+        };
+        results.append(SearchFilter::Artists, page3);
+        assert_eq!(results.artists.items.len(), 3);
+        assert_eq!(results.next_offset(SearchFilter::Artists), None);
+    }
+
+    #[test]
+    fn test_search_history_mru_unicode_dedup_and_limit() {
+        let mut h = SearchHistory::with_limit(3);
+        assert!(!h.record("   "));
+        assert!(h.record("Кино"));
+        assert!(h.record("Daft Punk"));
+        assert!(h.record("кино")); // case-insensitive Cyrillic dedup -> moves to front
+        assert_eq!(h.items(), &["кино".to_string(), "Daft Punk".to_string()]);
+
+        assert!(h.record("Radiohead"));
+        assert!(h.record("Pink Floyd")); // evicts oldest ("Daft Punk")
+        assert_eq!(
+            h.items(),
+            &[
+                "Pink Floyd".to_string(),
+                "Radiohead".to_string(),
+                "кино".to_string()
+            ]
+        );
+
+        assert!(h.forget("RADIOHEAD"));
+        assert!(!h.forget("missing"));
+        assert_eq!(h.len(), 2);
+        h.clear();
+        assert!(h.is_empty());
     }
 }

@@ -10,6 +10,7 @@ use std::fmt;
 use std::os::raw::{c_char, c_int, c_long, c_ulong};
 use std::path::Path;
 use std::sync::{Condvar, Mutex, Once};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static CURL_GLOBAL_INIT_ONCE: Once = Once::new();
 
@@ -228,8 +229,25 @@ impl HttpResponse {
     }
 
     pub fn retry_after_secs(&self) -> Option<u64> {
-        let raw = self.header_ci("Retry-After")?;
-        raw.trim().parse::<u64>().ok()
+        let raw = self.header_ci("Retry-After")?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Ok(secs) = raw.parse::<u64>() {
+            return Some(secs);
+        }
+        if let Ok(f) = raw.parse::<f64>() {
+            if f.is_finite() && f >= 0.0 {
+                return Some(f.ceil() as u64);
+            }
+            return None;
+        }
+        let target_epoch = parse_http_date_epoch(raw)?;
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Some(target_epoch.saturating_sub(now_epoch))
     }
 
     pub fn text(&self) -> Result<String> {
@@ -240,6 +258,54 @@ impl HttpResponse {
         let s = self.text()?;
         JsonValue::parse(&s)
     }
+}
+
+/// Parses an RFC 7231 IMF-fixdate (`Mon, 14 Dec 2026 20:10:00 GMT`) into UNIX epoch seconds.
+fn parse_http_date_epoch(raw: &str) -> Option<u64> {
+    // Expected: "Day, DD Mon YYYY HH:MM:SS GMT"
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 6 || !parts[5].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: u32 = parts[1].parse().ok()?;
+    let month: u32 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    if year < 1970 || day == 0 || day > 31 {
+        return None;
+    }
+    let mut hms = parts[4].split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse (days since 1970-01-01)
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
 /// Pluggable transport trait so API/Auth/Lyrics clients can be unit-tested offline.
@@ -391,25 +457,34 @@ impl MockHttpClient {
         headers: Vec<(String, String)>,
         body: impl Into<Vec<u8>>,
     ) {
-        self.routes.lock().unwrap().insert(
-            url_substring.into(),
-            HttpResponse {
-                status,
-                headers,
-                body: body.into(),
-            },
-        );
+        self.routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                url_substring.into(),
+                HttpResponse {
+                    status,
+                    headers,
+                    body: body.into(),
+                },
+            );
     }
 
     pub fn recorded_requests(&self) -> Vec<HttpRequest> {
-        self.requests.lock().unwrap().clone()
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
 impl HttpTransport for MockHttpClient {
     fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
-        self.requests.lock().unwrap().push(req.clone());
-        let routes = self.routes.lock().unwrap();
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(req.clone());
+        let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         for (needle, resp) in routes.iter() {
             if req.url.contains(needle.as_str()) {
                 return Ok(resp.clone());
@@ -428,10 +503,9 @@ pub struct HttpClient {
     easy_init: unsafe extern "C" fn() -> *mut c_void,
     easy_reset: Option<unsafe extern "C" fn(*mut c_void)>,
     easy_cleanup: unsafe extern "C" fn(*mut c_void),
-    easy_setopt_ptr: unsafe extern "C" fn(*mut c_void, c_int, *const c_void) -> c_int,
-    easy_setopt_long: unsafe extern "C" fn(*mut c_void, c_int, c_long) -> c_int,
+    easy_setopt: unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int,
     easy_perform: unsafe extern "C" fn(*mut c_void) -> c_int,
-    easy_getinfo_long: unsafe extern "C" fn(*mut c_void, c_int, *mut c_long) -> c_int,
+    easy_getinfo: unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int,
     slist_append: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
     slist_free_all: unsafe extern "C" fn(*mut c_void),
     pool: Mutex<Vec<PooledHandle>>,
@@ -471,11 +545,18 @@ unsafe extern "C" fn curl_write_cb(
 }
 
 fn push_header_line(headers: &mut Vec<(String, String)>, raw: &[u8]) {
-    if headers.len() >= MAX_RESPONSE_HEADERS || raw.len() > MAX_HEADER_LINE_BYTES {
+    if raw.len() > MAX_HEADER_LINE_BYTES {
         return;
     }
     if let Ok(line) = std::str::from_utf8(raw) {
         let trimmed = line.trim_end_matches(|c| c == '\r' || c == '\n');
+        if trimmed.starts_with("HTTP/") {
+            headers.clear();
+            return;
+        }
+        if headers.len() >= MAX_RESPONSE_HEADERS {
+            return;
+        }
         if let Some(colon) = trimmed.find(':') {
             let k = trimmed[..colon].trim();
             let v = trimmed[colon + 1..].trim();
@@ -541,9 +622,8 @@ impl HttpClient {
     pub fn try_load() -> Result<Self> {
         unsafe {
             let mut handle = std::ptr::null_mut();
-            for name in ["libcurl.so.4", "libcurl.so"] {
-                let c_name = CString::new(name).unwrap();
-                handle = dlopen(c_name.as_ptr(), 1); // RTLD_LAZY
+            for name in [b"libcurl.so.4\0" as &[u8], b"libcurl.so\0" as &[u8]] {
+                handle = dlopen(name.as_ptr() as *const c_char, 1); // RTLD_LAZY
                 if !handle.is_null() {
                     break;
                 }
@@ -553,7 +633,8 @@ impl HttpClient {
             }
             macro_rules! load_sym {
                 ($sym:expr, $ty:ty) => {{
-                    let cs = CString::new($sym).unwrap();
+                    let cs = CString::new($sym)
+                        .map_err(|_| Error::InvalidInput(format!("NUL in symbol {}", $sym)))?;
                     let p = dlsym(handle, cs.as_ptr());
                     if p.is_null() {
                         return Err(Error::Network(format!("Missing libcurl symbol {}", $sym)));
@@ -565,8 +646,7 @@ impl HttpClient {
             CURL_GLOBAL_INIT_ONCE.call_once(|| {
                 let _ = global_init(3); // CURL_GLOBAL_ALL
             });
-            let reset_sym = CString::new("curl_easy_reset").unwrap();
-            let reset_ptr = dlsym(handle, reset_sym.as_ptr());
+            let reset_ptr = dlsym(handle, b"curl_easy_reset\0".as_ptr() as *const c_char);
             let easy_reset = if reset_ptr.is_null() {
                 None
             } else {
@@ -580,21 +660,17 @@ impl HttpClient {
                 easy_init: load_sym!("curl_easy_init", unsafe extern "C" fn() -> *mut c_void),
                 easy_reset,
                 easy_cleanup: load_sym!("curl_easy_cleanup", unsafe extern "C" fn(*mut c_void)),
-                easy_setopt_ptr: load_sym!(
+                easy_setopt: load_sym!(
                     "curl_easy_setopt",
-                    unsafe extern "C" fn(*mut c_void, c_int, *const c_void) -> c_int
-                ),
-                easy_setopt_long: load_sym!(
-                    "curl_easy_setopt",
-                    unsafe extern "C" fn(*mut c_void, c_int, c_long) -> c_int
+                    unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int
                 ),
                 easy_perform: load_sym!(
                     "curl_easy_perform",
                     unsafe extern "C" fn(*mut c_void) -> c_int
                 ),
-                easy_getinfo_long: load_sym!(
+                easy_getinfo: load_sym!(
                     "curl_easy_getinfo",
-                    unsafe extern "C" fn(*mut c_void, c_int, *mut c_long) -> c_int
+                    unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int
                 ),
                 slist_append: load_sym!(
                     "curl_slist_append",
@@ -652,7 +728,11 @@ impl HttpClient {
     }
 
     unsafe fn append_header(&self, slist: &mut *mut c_void, cstr: &CString) -> Result<()> {
-        let next = (self.slist_append)(*slist, cstr.as_ptr());
+        self.append_header_raw(slist, cstr.as_ptr())
+    }
+
+    unsafe fn append_header_raw(&self, slist: &mut *mut c_void, ptr: *const c_char) -> Result<()> {
+        let next = (self.slist_append)(*slist, ptr);
         if next.is_null() {
             if !(*slist).is_null() {
                 (self.slist_free_all)(*slist);
@@ -716,65 +796,86 @@ impl HttpClient {
                 .headers
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("User-Agent"));
-            let c_ua = CString::new("SpotiRust/0.1 (LG webOS 3.5; SmartTV)").unwrap();
-            let c_enc = CString::new("").unwrap();
-            let c_put = CString::new("PUT").unwrap();
-            let c_delete = CString::new("DELETE").unwrap();
+            const DEFAULT_UA: &[u8] = b"SpotiRust/0.1 (LG webOS 3.5; SmartTV)\0";
+            const EMPTY_CSTR: &[u8] = b"\0";
+            const PUT_CSTR: &[u8] = b"PUT\0";
+            const DELETE_CSTR: &[u8] = b"DELETE\0";
+            const CL_ZERO_CSTR: &[u8] = b"Content-Length: 0\0";
             let empty_body: [u8; 0] = [];
 
-            (self.easy_setopt_ptr)(curl, 10002, c_url.as_ptr() as *const c_void); // CURLOPT_URL
+            (self.easy_setopt)(curl, 10002, c_url.as_ptr() as *const c_void); // CURLOPT_URL
             if !has_custom_ua {
-                (self.easy_setopt_ptr)(curl, 10018, c_ua.as_ptr() as *const c_void); // CURLOPT_USERAGENT
+                (self.easy_setopt)(curl, 10018, DEFAULT_UA.as_ptr() as *const c_void); // CURLOPT_USERAGENT
             }
-            let follow = if should_follow_redirects(req) { 1 } else { 0 };
-            (self.easy_setopt_long)(curl, 52, follow); // CURLOPT_FOLLOWLOCATION
-            (self.easy_setopt_long)(curl, 68, 10); // CURLOPT_MAXREDIRS
-            (self.easy_setopt_ptr)(curl, 10102, c_enc.as_ptr() as *const c_void); // CURLOPT_ACCEPT_ENCODING
-            (self.easy_setopt_long)(curl, 99, 1); // CURLOPT_NOSIGNAL
-            (self.easy_setopt_long)(curl, 213, 1); // CURLOPT_TCP_KEEPALIVE
-            (self.easy_setopt_long)(curl, 19, DEFAULT_LOW_SPEED_LIMIT_BPS as c_long); // CURLOPT_LOW_SPEED_LIMIT
-            (self.easy_setopt_long)(curl, 20, DEFAULT_LOW_SPEED_TIME_SECS as c_long); // CURLOPT_LOW_SPEED_TIME
+            let follow: c_long = if should_follow_redirects(req) { 1 } else { 0 };
+            (self.easy_setopt)(curl, 52, follow); // CURLOPT_FOLLOWLOCATION
+            (self.easy_setopt)(curl, 68, 10 as c_long); // CURLOPT_MAXREDIRS
+            (self.easy_setopt)(curl, 181, 3 as c_long); // CURLOPT_PROTOCOLS = CURLPROTO_HTTP | CURLPROTO_HTTPS
+            (self.easy_setopt)(curl, 182, 3 as c_long); // CURLOPT_REDIR_PROTOCOLS = CURLPROTO_HTTP | CURLPROTO_HTTPS
+            (self.easy_setopt)(curl, 10102, EMPTY_CSTR.as_ptr() as *const c_void); // CURLOPT_ACCEPT_ENCODING
+            (self.easy_setopt)(curl, 99, 1 as c_long); // CURLOPT_NOSIGNAL
+            (self.easy_setopt)(curl, 213, 1 as c_long); // CURLOPT_TCP_KEEPALIVE
+            (self.easy_setopt)(curl, 19, DEFAULT_LOW_SPEED_LIMIT_BPS as c_long); // CURLOPT_LOW_SPEED_LIMIT
+            (self.easy_setopt)(curl, 20, DEFAULT_LOW_SPEED_TIME_SECS as c_long); // CURLOPT_LOW_SPEED_TIME
             if let Some(ref ca) = self.ca_bundle {
-                (self.easy_setopt_ptr)(curl, 10065, ca.as_ptr() as *const c_void); // CURLOPT_CAINFO
+                (self.easy_setopt)(curl, 10065, ca.as_ptr() as *const c_void); // CURLOPT_CAINFO
             }
-            (self.easy_setopt_long)(curl, 64, 1); // CURLOPT_SSL_VERIFYPEER
-            (self.easy_setopt_long)(curl, 81, 2); // CURLOPT_SSL_VERIFYHOST
-            (self.easy_setopt_long)(curl, 155, req.timeout_ms as c_long); // CURLOPT_TIMEOUT_MS
-            (self.easy_setopt_long)(curl, 156, req.connect_timeout_ms as c_long); // CURLOPT_CONNECTTIMEOUT_MS
+            (self.easy_setopt)(curl, 64, 1 as c_long); // CURLOPT_SSL_VERIFYPEER
+            (self.easy_setopt)(curl, 81, 2 as c_long); // CURLOPT_SSL_VERIFYHOST
+            let timeout_clong = req.timeout_ms.min(c_long::MAX as u64) as c_long;
+            let connect_clong = req.connect_timeout_ms.min(c_long::MAX as u64) as c_long;
+            (self.easy_setopt)(curl, 155, timeout_clong); // CURLOPT_TIMEOUT_MS
+            (self.easy_setopt)(curl, 156, connect_clong); // CURLOPT_CONNECTTIMEOUT_MS
 
             let mut slist: *mut c_void = std::ptr::null_mut();
             let mut has_content_len = false;
             for (k, v) in &req.headers {
+                if k.contains('\r') || k.contains('\n') || v.contains('\r') || v.contains('\n') {
+                    if !slist.is_null() {
+                        (self.slist_free_all)(slist);
+                    }
+                    self.release_handle(curl);
+                    return Err(Error::InvalidInput("CR/LF not allowed in HTTP header".into()));
+                }
                 if k.eq_ignore_ascii_case("Content-Length") {
                     has_content_len = true;
                 }
-                if let Ok(line) = CString::new(format!("{}: {}", k, v)) {
-                    if let Err(e) = self.append_header(&mut slist, &line) {
+                let line = match CString::new(format!("{}: {}", k, v)) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        if !slist.is_null() {
+                            (self.slist_free_all)(slist);
+                        }
                         self.release_handle(curl);
-                        return Err(e);
+                        return Err(Error::InvalidInput(
+                            "NUL byte not allowed in HTTP header".into(),
+                        ));
                     }
+                };
+                if let Err(e) = self.append_header(&mut slist, &line) {
+                    self.release_handle(curl);
+                    return Err(e);
                 }
             }
 
             match req.method {
                 HttpMethod::Get => {}
                 HttpMethod::Post => {
-                    (self.easy_setopt_long)(curl, 47, 1); // CURLOPT_POST
+                    (self.easy_setopt)(curl, 47, 1 as c_long); // CURLOPT_POST
                     match &req.body {
-                        Some(body) => {
-                            (self.easy_setopt_ptr)(curl, 10015, body.as_ptr() as *const c_void);
-                            (self.easy_setopt_long)(curl, 60, body.len() as c_long);
+                        Some(body) if !body.is_empty() => {
+                            (self.easy_setopt)(curl, 10015, body.as_ptr() as *const c_void);
+                            (self.easy_setopt)(curl, 60, body.len() as c_long);
                         }
-                        None => {
-                            (self.easy_setopt_ptr)(
+                        _ => {
+                            (self.easy_setopt)(
                                 curl,
                                 10015,
                                 empty_body.as_ptr() as *const c_void,
                             );
-                            (self.easy_setopt_long)(curl, 60, 0);
+                            (self.easy_setopt)(curl, 60, 0 as c_long);
                             if !has_content_len {
-                                let cl = CString::new("Content-Length: 0").unwrap();
-                                if let Err(e) = self.append_header(&mut slist, &cl) {
+                                if let Err(e) = self.append_header_raw(&mut slist, CL_ZERO_CSTR.as_ptr() as *const c_char) {
                                     self.release_handle(curl);
                                     return Err(e);
                                 }
@@ -783,22 +884,21 @@ impl HttpClient {
                     }
                 }
                 HttpMethod::Put => {
-                    (self.easy_setopt_ptr)(curl, 10036, c_put.as_ptr() as *const c_void); // CURLOPT_CUSTOMREQUEST
+                    (self.easy_setopt)(curl, 10036, PUT_CSTR.as_ptr() as *const c_void); // CURLOPT_CUSTOMREQUEST
                     match &req.body {
-                        Some(body) => {
-                            (self.easy_setopt_ptr)(curl, 10015, body.as_ptr() as *const c_void);
-                            (self.easy_setopt_long)(curl, 60, body.len() as c_long);
+                        Some(body) if !body.is_empty() => {
+                            (self.easy_setopt)(curl, 10015, body.as_ptr() as *const c_void);
+                            (self.easy_setopt)(curl, 60, body.len() as c_long);
                         }
-                        None => {
-                            (self.easy_setopt_ptr)(
+                        _ => {
+                            (self.easy_setopt)(
                                 curl,
                                 10015,
                                 empty_body.as_ptr() as *const c_void,
                             );
-                            (self.easy_setopt_long)(curl, 60, 0);
+                            (self.easy_setopt)(curl, 60, 0 as c_long);
                             if !has_content_len {
-                                let cl = CString::new("Content-Length: 0").unwrap();
-                                if let Err(e) = self.append_header(&mut slist, &cl) {
+                                if let Err(e) = self.append_header_raw(&mut slist, CL_ZERO_CSTR.as_ptr() as *const c_char) {
                                     self.release_handle(curl);
                                     return Err(e);
                                 }
@@ -807,28 +907,28 @@ impl HttpClient {
                     }
                 }
                 HttpMethod::Delete => {
-                    (self.easy_setopt_ptr)(curl, 10036, c_delete.as_ptr() as *const c_void); // CURLOPT_CUSTOMREQUEST
+                    (self.easy_setopt)(curl, 10036, DELETE_CSTR.as_ptr() as *const c_void); // CURLOPT_CUSTOMREQUEST
                     if let Some(body) = &req.body {
-                        (self.easy_setopt_ptr)(curl, 10015, body.as_ptr() as *const c_void);
-                        (self.easy_setopt_long)(curl, 60, body.len() as c_long);
+                        (self.easy_setopt)(curl, 10015, body.as_ptr() as *const c_void);
+                        (self.easy_setopt)(curl, 60, body.len() as c_long);
                     }
                 }
             }
 
             if !slist.is_null() {
-                (self.easy_setopt_ptr)(curl, 10023, slist); // CURLOPT_HTTPHEADER
+                (self.easy_setopt)(curl, 10023, slist as *const c_void); // CURLOPT_HTTPHEADER
             }
 
             let mut write_state = WriteState::new(req.max_response_bytes);
             let mut response_headers: Vec<(String, String)> = Vec::new();
-            (self.easy_setopt_ptr)(curl, 20011, curl_write_cb as *const c_void); // CURLOPT_WRITEFUNCTION
-            (self.easy_setopt_ptr)(
+            (self.easy_setopt)(curl, 20011, curl_write_cb as *const c_void); // CURLOPT_WRITEFUNCTION
+            (self.easy_setopt)(
                 curl,
                 10001,
                 (&mut write_state as *mut WriteState) as *const c_void,
             ); // CURLOPT_WRITEDATA
-            (self.easy_setopt_ptr)(curl, 20079, curl_header_cb as *const c_void); // CURLOPT_HEADERFUNCTION
-            (self.easy_setopt_ptr)(
+            (self.easy_setopt)(curl, 20079, curl_header_cb as *const c_void); // CURLOPT_HEADERFUNCTION
+            (self.easy_setopt)(
                 curl,
                 10029,
                 (&mut response_headers as *mut Vec<(String, String)>) as *const c_void,
@@ -836,7 +936,7 @@ impl HttpClient {
 
             let code = (self.easy_perform)(curl);
             let mut status: c_long = 0;
-            let _ = (self.easy_getinfo_long)(curl, 0x200002, &mut status); // CURLINFO_RESPONSE_CODE
+            let _ = (self.easy_getinfo)(curl, 0x200002, &mut status as *mut c_long); // CURLINFO_RESPONSE_CODE
             if !slist.is_null() {
                 (self.slist_free_all)(slist);
             }
@@ -915,6 +1015,34 @@ mod tests {
         assert_eq!(resp.header_ci("RETRY-AFTER"), Some(" 12 "));
         assert_eq!(resp.retry_after_secs(), Some(12));
         assert_eq!(resp.text().unwrap(), r#"{"error":"rate_limited"}"#);
+
+        // Fractional Retry-After rounds up cleanly
+        let resp_float = HttpResponse {
+            status: 429,
+            headers: vec![("Retry-After".into(), "1.2".into())],
+            body: Vec::new(),
+        };
+        assert_eq!(resp_float.retry_after_secs(), Some(2));
+
+        // RFC 7231 HTTP-date parsing
+        assert_eq!(
+            parse_http_date_epoch("Thu, 01 Jan 1970 00:00:00 GMT"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_http_date_epoch("Mon, 14 Dec 2026 20:10:00 GMT"),
+            Some(1_797_279_000)
+        );
+        assert_eq!(parse_http_date_epoch("invalid date"), None);
+
+        // Redirect status line resets previous hop headers
+        let mut hdrs = Vec::new();
+        push_header_line(&mut hdrs, b"HTTP/1.1 302 Found\r\n");
+        push_header_line(&mut hdrs, b"Location: https://cdn.example/img.jpg\r\n");
+        push_header_line(&mut hdrs, b"HTTP/1.1 200 OK\r\n");
+        push_header_line(&mut hdrs, b"Content-Type: image/jpeg\r\n");
+        assert_eq!(hdrs.len(), 1);
+        assert_eq!(hdrs[0].0, "Content-Type");
     }
 
     #[test]

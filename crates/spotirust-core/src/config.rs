@@ -21,6 +21,7 @@ pub struct AppConfig {
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
     pub token_expires_epoch: u64,
+    pub oauth_scope: Option<String>,
     pub audio_quality: String,
     pub normalize_volume: bool,
     pub autoplay: bool,
@@ -37,6 +38,7 @@ impl Default for AppConfig {
             access_token: None,
             refresh_token: None,
             token_expires_epoch: 0,
+            oauth_scope: None,
             audio_quality: "high".to_string(),
             normalize_volume: true,
             autoplay: true,
@@ -57,6 +59,7 @@ impl fmt::Debug for AppConfig {
             .field("access_token", &access_redacted)
             .field("refresh_token", &refresh_redacted)
             .field("token_expires_epoch", &self.token_expires_epoch)
+            .field("oauth_scope", &self.oauth_scope)
             .field("audio_quality", &self.audio_quality)
             .field("normalize_volume", &self.normalize_volume)
             .field("autoplay", &self.autoplay)
@@ -120,6 +123,13 @@ impl AppConfig {
                 JsonValue::Number(self.token_expires_epoch as f64),
             ),
             (
+                "oauth_scope",
+                match &self.oauth_scope {
+                    Some(s) => JsonValue::String(s.clone()),
+                    None => JsonValue::Null,
+                },
+            ),
+            (
                 "audio_quality",
                 JsonValue::String(self.audio_quality.clone()),
             ),
@@ -152,6 +162,11 @@ impl AppConfig {
         }
         if let Some(v) = val.get("token_expires_epoch").and_then(JsonValue::as_u64) {
             cfg.token_expires_epoch = v;
+        }
+        if let Some(s) = val.get("oauth_scope").and_then(JsonValue::as_str) {
+            if !s.is_empty() {
+                cfg.oauth_scope = Some(s.to_string());
+            }
         }
         if let Some(s) = val.get("audio_quality").and_then(JsonValue::as_str) {
             if !s.is_empty() {
@@ -262,6 +277,7 @@ mod tests {
         cfg.access_token = Some("SECRET_ACCESS_TOKEN_XYZ".into());
         cfg.refresh_token = Some("SECRET_REFRESH_TOKEN_ABC".into());
         cfg.token_expires_epoch = 1_900_000_000;
+        cfg.oauth_scope = Some("user-read-private streaming".into());
         cfg.audio_quality = "very_high".into();
         cfg.normalize_volume = false;
         cfg.autoplay = false;

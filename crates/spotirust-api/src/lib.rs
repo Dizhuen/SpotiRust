@@ -5,6 +5,10 @@
 //! - Client-wide shared 429 `Retry-After` cooldown (capped at 30s, max 3 retries) + `QUOTA_EXCEEDED`
 //! - 1 automatic retry on `500..=504` for idempotent `GET` requests
 //! - Resilient JSON parsing with null-playlist filtering & 2026 `item`/`track` compatibility
+//! - Full 6-category Search (`track,artist,album,playlist,show,episode`) with pagination, filtering,
+//!   UTF-8/Cyrillic percent-encoding, debouncer & generation cancellation tokens
+//! - Complete Library coverage: Liked Songs, Playlists, Saved Albums, Followed Artists (cursor-paged
+//!   + top tracks + albums), Saved Shows & Episodes, Recently Played, Top Tracks/Artists, Recommendations
 //! - Home feed combining recently played, top tracks/artists, new releases, Made for you,
 //!   and Your top mixes (English + Russian) with 10-minute cache & cross-account generation guard
 //! - Track Radio with automatic fallback to artist top tracks + related artists on 404/403
@@ -18,9 +22,10 @@ use spotirust_core::error::{Error, Result};
 use spotirust_core::http::{url_encode, HttpMethod, HttpRequest, HttpTransport, QueryBuilder};
 use spotirust_core::json::JsonValue;
 use spotirust_core::models::{
-    AlbumSummary, ArtistSummary, ConnectDevice, ContentKind, HomeFeed, HomeShelf, PlaybackState,
-    PlaylistSummary, RadioStation, RepeatMode, SearchResults, ShortcutCard, ShowSummary, Track,
-    UserProfile,
+    AlbumSummary, ArtistProfile, ArtistSummary, ConnectDevice, ContentKind, EpisodeSummary,
+    FullSearchResults, HomeFeed, HomeShelf, PlayHistoryEntry, PlaybackState, PlaylistSummary,
+    PositionedItem, RadioStation, RepeatMode, SearchFilter, SearchResults, ShortcutCard,
+    ShowSummary, Track, UserProfile,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,18 +39,77 @@ pub const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 pub const HOME_CACHE_TTL_SECS: u64 = 600;
 pub const MAX_SEARCH_OFFSET: u32 = 1000;
 pub const DEFAULT_DEV_SEARCH_LIMIT: u32 = 10;
+pub const DEFAULT_SEARCH_DEBOUNCE_MS: u64 = 300;
+pub const MAX_LIBRARY_BATCH_IDS: usize = 50;
+pub const MAX_ALBUM_BATCH_IDS: usize = 20;
 pub const SERVER_ERROR_RETRY_DELAY: Duration = Duration::from_millis(800);
 /// Spotify DJ context URI that cannot be played as a standard playlist (Spotifast pattern).
 pub const UNSUPPORTED_DJ_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
 
-/// Generic paginated response slice returned by Spotify collection endpoints.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Generic paginated response slice returned by Spotify offset-based collection endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PagedItems<T> {
     pub items: Vec<T>,
     pub total: u32,
     pub limit: u32,
     pub offset: u32,
     pub next: Option<String>,
+}
+
+impl<T> Default for PagedItems<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            total: 0,
+            limit: 0,
+            offset: 0,
+            next: None,
+        }
+    }
+}
+
+impl<T> PagedItems<T> {
+    /// Returns the next offset if another page exists (Spotifast `Page::next_offset` logic).
+    pub fn next_offset(&self) -> Option<u32> {
+        let consumed = self.limit.max(self.items.len() as u32);
+        if self.next.is_some() && consumed > 0 {
+            Some(self.offset.saturating_add(consumed))
+        } else {
+            None
+        }
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.next_offset().is_some()
+    }
+}
+
+/// Cursor-paginated response slice returned by `/me/following` and `/me/player/recently-played`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorPagedItems<T> {
+    pub items: Vec<T>,
+    pub total: Option<u32>,
+    pub next: Option<String>,
+    pub after: Option<String>,
+    pub before: Option<String>,
+}
+
+impl<T> Default for CursorPagedItems<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            total: None,
+            next: None,
+            after: None,
+            before: None,
+        }
+    }
+}
+
+impl<T> CursorPagedItems<T> {
+    pub fn has_more(&self) -> bool {
+        self.next.is_some()
+    }
 }
 
 /// Current playback queue returned by `/me/player/queue`.
@@ -89,6 +153,89 @@ impl SearchGeneration {
     }
 }
 
+/// Deterministic input debouncer paired with [`SearchGeneration`] so rapid keystrokes coalesce
+/// into a single search request and stale responses are discarded.
+#[derive(Debug)]
+pub struct SearchDebouncer {
+    debounce_ms: u64,
+    pending_query: Option<String>,
+    last_input_ms: Option<u64>,
+    generation: SearchGeneration,
+}
+
+impl Default for SearchDebouncer {
+    fn default() -> Self {
+        Self::new(DEFAULT_SEARCH_DEBOUNCE_MS)
+    }
+}
+
+impl SearchDebouncer {
+    pub fn new(debounce_ms: u64) -> Self {
+        Self {
+            debounce_ms,
+            pending_query: None,
+            last_input_ms: None,
+            generation: SearchGeneration::new(),
+        }
+    }
+
+    pub fn generation(&self) -> &SearchGeneration {
+        &self.generation
+    }
+
+    /// Records a new keystroke; cancels any previous in-flight search immediately.
+    pub fn on_input(&mut self, query: &str, now_ms: u64) {
+        self.generation.cancel();
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            self.pending_query = None;
+            self.last_input_ms = None;
+        } else {
+            self.pending_query = Some(trimmed.to_string());
+            self.last_input_ms = Some(now_ms);
+        }
+    }
+
+    /// Returns `Some((query, ticket))` once the debounce window has elapsed since the last keystroke.
+    pub fn poll_ready(&mut self, now_ms: u64) -> Option<(String, u64)> {
+        let ts = self.last_input_ms?;
+        if now_ms.saturating_sub(ts) < self.debounce_ms {
+            return None;
+        }
+        let query = self.pending_query.take()?;
+        self.last_input_ms = None;
+        let ticket = self.generation.next();
+        Some((query, ticket))
+    }
+
+    /// Commits a search immediately (e.g. pressing Enter or clicking a recent search).
+    pub fn commit_immediately(&mut self, query: &str) -> Option<(String, u64)> {
+        self.pending_query = None;
+        self.last_input_ms = None;
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            self.generation.cancel();
+            return None;
+        }
+        let ticket = self.generation.next();
+        Some((trimmed.to_string(), ticket))
+    }
+
+    pub fn is_current(&self, ticket: u64) -> bool {
+        self.generation.is_current(ticket)
+    }
+
+    pub fn cancel(&mut self) {
+        self.pending_query = None;
+        self.last_input_ms = None;
+        self.generation.cancel();
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending_query.is_some()
+    }
+}
+
 struct CachedHome {
     generation: u64,
     feed: HomeFeed,
@@ -101,6 +248,7 @@ pub struct SpotifyApi<T: HttpTransport> {
     base_url: String,
     home_cache: Mutex<Option<CachedHome>>,
     cooldown_until: Mutex<Option<Instant>>,
+    queue_write_lock: Mutex<()>,
     retry_sleep_enabled: bool,
     last_retry_after_secs: AtomicU64,
 }
@@ -113,6 +261,7 @@ impl<T: HttpTransport> SpotifyApi<T> {
             base_url: SPOTIFY_API_BASE.to_string(),
             home_cache: Mutex::new(None),
             cooldown_until: Mutex::new(None),
+            queue_write_lock: Mutex::new(()),
             retry_sleep_enabled: true,
             last_retry_after_secs: AtomicU64::new(0),
         }
@@ -481,7 +630,8 @@ impl<T: HttpTransport> SpotifyApi<T> {
             match self.fetch_playlists(50, offset) {
                 Ok(page) => {
                     any_success = true;
-                    let has_more = page.next.is_some() || (page.items.len() == 50 && page.total > offset + 50);
+                    let has_more =
+                        page.next.is_some() || (page.items.len() == 50 && page.total > offset + 50);
                     for pl in page.items {
                         if pl.uri == UNSUPPORTED_DJ_URI || !seen_pl_ids.insert(pl.id.clone()) {
                             continue;
@@ -592,8 +742,59 @@ impl<T: HttpTransport> SpotifyApi<T> {
     }
 
     // ========================================================================
-    // Library
+    // Library — Liked Songs, Playlists, Albums, Artists, Shows, Episodes, Recents
     // ========================================================================
+
+    fn check_saved_ids(
+        &self,
+        endpoint: &str,
+        extra_query: Option<&str>,
+        ids: &[&str],
+        chunk_size: usize,
+    ) -> Result<Vec<bool>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let step = chunk_size.max(1);
+        let mut results = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(step) {
+            let encoded_ids: Vec<String> = chunk.iter().map(|id| url_encode(id)).collect();
+            let path = match extra_query {
+                Some(extra) => format!("{}?{}&ids={}", endpoint, extra, encoded_ids.join(",")),
+                None => format!("{}?ids={}", endpoint, encoded_ids.join(",")),
+            };
+            let json = self.request_json(HttpMethod::Get, &path, None)?;
+            let mut batch = parser::parse_bool_array(&json);
+            batch.resize(chunk.len(), false);
+            results.extend(batch);
+        }
+        Ok(results)
+    }
+
+    fn mutate_saved_ids(
+        &self,
+        method: HttpMethod,
+        endpoint: &str,
+        extra_query: Option<&str>,
+        ids: &[&str],
+        chunk_size: usize,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let step = chunk_size.max(1);
+        for chunk in ids.chunks(step) {
+            let encoded_ids: Vec<String> = chunk.iter().map(|id| url_encode(id)).collect();
+            let path = match extra_query {
+                Some(extra) => format!("{}?{}&ids={}", endpoint, extra, encoded_ids.join(",")),
+                None => format!("{}?ids={}", endpoint, encoded_ids.join(",")),
+            };
+            self.request_json(method, &path, None)?;
+        }
+        Ok(())
+    }
+
+    // ---- Liked Songs (`/me/tracks`) ----------------------------------------
 
     pub fn fetch_liked_songs(&self, limit: u32, offset: u32) -> Result<PagedItems<Track>> {
         let lim = limit.max(1).min(50);
@@ -606,12 +807,120 @@ impl<T: HttpTransport> SpotifyApi<T> {
         }))
     }
 
+    pub fn check_saved_tracks(&self, track_ids: &[&str]) -> Result<Vec<bool>> {
+        self.check_saved_ids("/me/tracks/contains", None, track_ids, MAX_LIBRARY_BATCH_IDS)
+    }
+
+    pub fn save_tracks(&self, track_ids: &[&str]) -> Result<()> {
+        self.mutate_saved_ids(HttpMethod::Put, "/me/tracks", None, track_ids, MAX_LIBRARY_BATCH_IDS)
+    }
+
+    pub fn remove_saved_tracks(&self, track_ids: &[&str]) -> Result<()> {
+        self.mutate_saved_ids(HttpMethod::Delete, "/me/tracks", None, track_ids, MAX_LIBRARY_BATCH_IDS)
+    }
+
+    pub fn set_track_liked(&self, track_id: &str, liked: bool) -> Result<()> {
+        let path = format!("/me/tracks?ids={}", url_encode(track_id));
+        let method = if liked {
+            HttpMethod::Put
+        } else {
+            HttpMethod::Delete
+        };
+        self.request_json(method, &path, None)?;
+        Ok(())
+    }
+
+    // ---- Playlists (`/me/playlists`, `/playlists/{id}`) --------------------
+
     pub fn fetch_playlists(&self, limit: u32, offset: u32) -> Result<PagedItems<PlaylistSummary>> {
         let lim = limit.max(1).min(50);
         let path = format!("/me/playlists?limit={}&offset={}", lim, offset);
         let json = self.request_json(HttpMethod::Get, &path, None)?;
         Ok(parse_paged(&json, parser::parse_playlist_summary))
     }
+
+    pub fn fetch_playlist(&self, playlist_id: &str) -> Result<PlaylistSummary> {
+        let path = format!("/playlists/{}", url_encode(playlist_id));
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        parser::parse_playlist_summary(&json)
+            .ok_or_else(|| Error::Decode("Playlist response missing id/name".into()))
+    }
+
+    fn fetch_playlist_tracks_json(
+        &self,
+        playlist_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<JsonValue> {
+        let lim = limit.max(1).min(100);
+        let encoded_id = url_encode(playlist_id);
+        let items_path = format!(
+            "/playlists/{}/items?limit={}&offset={}&additional_types=track,episode",
+            encoded_id, lim, offset
+        );
+        match self.request_json(HttpMethod::Get, &items_path, None) {
+            Ok(json) => Ok(json),
+            Err(Error::HttpStatus { status: 404, .. }) => {
+                let legacy_path = format!(
+                    "/playlists/{}/tracks?limit={}&offset={}&additional_types=track,episode",
+                    encoded_id, lim, offset
+                );
+                self.request_json(HttpMethod::Get, &legacy_path, None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn fetch_playlist_tracks(
+        &self,
+        playlist_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedItems<Track>> {
+        let json = self.fetch_playlist_tracks_json(playlist_id, limit, offset)?;
+        Ok(parse_paged(&json, parser::parse_playlist_track_item))
+    }
+
+    /// Fetches playlist tracks while preserving each row's true 0-based `position` in the
+    /// playlist (`offset + raw_index`) BEFORE filtering `null` or unparseable rows.
+    pub fn fetch_playlist_tracks_positioned(
+        &self,
+        playlist_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedItems<PositionedItem<Track>>> {
+        let json = self.fetch_playlist_tracks_json(playlist_id, limit, offset)?;
+        let resp_offset = json
+            .get("offset")
+            .and_then(JsonValue::as_u64)
+            .map(|n| n.min(u32::MAX as u64) as u32)
+            .unwrap_or(offset);
+        let items = parser::parse_playlist_tracks_positioned(&json, resp_offset as usize);
+        let total = json
+            .get("total")
+            .and_then(JsonValue::as_u64)
+            .map(|n| n.min(u32::MAX as u64) as u32)
+            .unwrap_or(items.len() as u32);
+        let resp_limit = json
+            .get("limit")
+            .and_then(JsonValue::as_u64)
+            .map(|n| n.min(u32::MAX as u64) as u32)
+            .unwrap_or(items.len() as u32);
+        let next = json
+            .get("next")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        Ok(PagedItems {
+            items,
+            total,
+            next,
+            offset: resp_offset,
+            limit: resp_limit,
+        })
+    }
+
+    // ---- Saved Albums (`/me/albums`, `/albums/{id}`) -----------------------
 
     pub fn fetch_saved_albums(&self, limit: u32, offset: u32) -> Result<PagedItems<AlbumSummary>> {
         let lim = limit.max(1).min(50);
@@ -622,40 +931,11 @@ impl<T: HttpTransport> SpotifyApi<T> {
         }))
     }
 
-    pub fn fetch_followed_artists(&self, limit: u32) -> Result<Vec<ArtistSummary>> {
-        let lim = limit.max(1).min(50);
-        let path = format!("/me/following?type=artist&limit={}", lim);
+    pub fn fetch_album(&self, album_id: &str) -> Result<AlbumSummary> {
+        let path = format!("/albums/{}", url_encode(album_id));
         let json = self.request_json(HttpMethod::Get, &path, None)?;
-        match json.get("artists") {
-            Some(obj) => Ok(parse_items_array(obj, parser::parse_artist_summary)),
-            None => Ok(Vec::new()),
-        }
-    }
-
-    pub fn fetch_saved_shows(&self, limit: u32, offset: u32) -> Result<PagedItems<ShowSummary>> {
-        let lim = limit.max(1).min(50);
-        let path = format!("/me/shows?limit={}&offset={}", lim, offset);
-        let json = self.request_json(HttpMethod::Get, &path, None)?;
-        Ok(parse_paged(&json, |entry| {
-            entry.get("show").and_then(parser::parse_show_summary)
-        }))
-    }
-
-    pub fn fetch_playlist_tracks(
-        &self,
-        playlist_id: &str,
-        limit: u32,
-        offset: u32,
-    ) -> Result<PagedItems<Track>> {
-        let lim = limit.max(1).min(100);
-        let path = format!(
-            "/playlists/{}/tracks?limit={}&offset={}",
-            url_encode(playlist_id),
-            lim,
-            offset
-        );
-        let json = self.request_json(HttpMethod::Get, &path, None)?;
-        Ok(parse_paged(&json, parser::parse_playlist_track_item))
+        parser::parse_album_summary(&json)
+            .ok_or_else(|| Error::Decode("Album response missing id/name".into()))
     }
 
     pub fn fetch_album_tracks(
@@ -675,23 +955,254 @@ impl<T: HttpTransport> SpotifyApi<T> {
         Ok(parse_paged(&json, parser::parse_track))
     }
 
-    pub fn set_track_liked(&self, track_id: &str, liked: bool) -> Result<()> {
-        let path = format!("/me/tracks?ids={}", url_encode(track_id));
-        let method = if liked {
-            HttpMethod::Put
-        } else {
-            HttpMethod::Delete
-        };
-        self.request_json(method, &path, None)?;
-        Ok(())
+    pub fn check_saved_albums(&self, album_ids: &[&str]) -> Result<Vec<bool>> {
+        self.check_saved_ids("/me/albums/contains", None, album_ids, MAX_ALBUM_BATCH_IDS)
+    }
+
+    pub fn save_albums(&self, album_ids: &[&str]) -> Result<()> {
+        self.mutate_saved_ids(HttpMethod::Put, "/me/albums", None, album_ids, MAX_ALBUM_BATCH_IDS)
+    }
+
+    pub fn remove_saved_albums(&self, album_ids: &[&str]) -> Result<()> {
+        self.mutate_saved_ids(HttpMethod::Delete, "/me/albums", None, album_ids, MAX_ALBUM_BATCH_IDS)
+    }
+
+    // ---- Followed Artists & Artist Catalog (`/me/following`, `/artists/{id}`) ----
+
+    pub fn fetch_followed_artists(&self, limit: u32) -> Result<Vec<ArtistSummary>> {
+        let lim = limit.max(1).min(50);
+        let path = format!("/me/following?type=artist&limit={}", lim);
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        match json.get("artists") {
+            Some(obj) => Ok(parse_items_array(obj, parser::parse_artist_summary)),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Cursor-paginated followed artists (`GET /me/following?type=artist&limit=...&after=...`).
+    pub fn fetch_followed_artists_page(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<CursorPagedItems<ArtistProfile>> {
+        let lim = limit.max(1).min(50);
+        let path = QueryBuilder::new()
+            .param("type", "artist")
+            .param("limit", lim.to_string())
+            .param_opt("after", after)
+            .build_url("/me/following");
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        match json.get("artists") {
+            Some(obj) => Ok(parse_cursor_paged(obj, parser::parse_artist_profile)),
+            None => Ok(CursorPagedItems::default()),
+        }
+    }
+
+    pub fn fetch_artist(&self, artist_id: &str) -> Result<ArtistProfile> {
+        let path = format!("/artists/{}", url_encode(artist_id));
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        parser::parse_artist_profile(&json)
+            .ok_or_else(|| Error::Decode("Artist response missing id/name".into()))
+    }
+
+    pub fn fetch_artist_top_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let path = format!(
+            "/artists/{}/top-tracks?market=from_token",
+            url_encode(artist_id)
+        );
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        Ok(parse_tracks_array(json.get("tracks")))
+    }
+
+    pub fn fetch_artist_albums(
+        &self,
+        artist_id: &str,
+        include_groups: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedItems<AlbumSummary>> {
+        let lim = limit.max(1).min(50);
+        let path = QueryBuilder::new()
+            .param_opt("include_groups", include_groups)
+            .param("limit", lim.to_string())
+            .param("offset", offset.to_string())
+            .build_url(&format!("/artists/{}/albums", url_encode(artist_id)));
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        Ok(parse_paged(&json, parser::parse_album_summary))
+    }
+
+    pub fn check_following_artists(&self, artist_ids: &[&str]) -> Result<Vec<bool>> {
+        self.check_saved_ids("/me/following/contains", Some("type=artist"), artist_ids, MAX_LIBRARY_BATCH_IDS)
+    }
+
+    pub fn follow_artists(&self, artist_ids: &[&str]) -> Result<()> {
+        self.mutate_saved_ids(HttpMethod::Put, "/me/following", Some("type=artist"), artist_ids, MAX_LIBRARY_BATCH_IDS)
+    }
+
+    pub fn unfollow_artists(&self, artist_ids: &[&str]) -> Result<()> {
+        self.mutate_saved_ids(
+            HttpMethod::Delete,
+            "/me/following",
+            Some("type=artist"),
+            artist_ids,
+            MAX_LIBRARY_BATCH_IDS,
+        )
+    }
+
+    // ---- Saved Shows & Episodes (`/me/shows`, `/me/episodes`, `/shows/{id}`) ----
+
+    pub fn fetch_saved_shows(&self, limit: u32, offset: u32) -> Result<PagedItems<ShowSummary>> {
+        let lim = limit.max(1).min(50);
+        let path = format!("/me/shows?limit={}&offset={}", lim, offset);
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        Ok(parse_paged(&json, |entry| {
+            entry.get("show").and_then(parser::parse_show_summary)
+        }))
+    }
+
+    pub fn fetch_show(&self, show_id: &str) -> Result<ShowSummary> {
+        let path = format!("/shows/{}", url_encode(show_id));
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        parser::parse_show_summary(&json)
+            .ok_or_else(|| Error::Decode("Show response missing id/name".into()))
+    }
+
+    pub fn fetch_show_episodes(
+        &self,
+        show_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedItems<EpisodeSummary>> {
+        let lim = limit.max(1).min(50);
+        let path = format!(
+            "/shows/{}/episodes?limit={}&offset={}",
+            url_encode(show_id),
+            lim,
+            offset
+        );
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        Ok(parse_paged(&json, parser::parse_episode_summary))
+    }
+
+    pub fn fetch_saved_episodes(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedItems<EpisodeSummary>> {
+        let lim = limit.max(1).min(50);
+        let path = format!("/me/episodes?limit={}&offset={}", lim, offset);
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        Ok(parse_paged(&json, |entry| {
+            entry.get("episode").and_then(parser::parse_episode_summary)
+        }))
+    }
+
+    pub fn check_saved_shows(&self, show_ids: &[&str]) -> Result<Vec<bool>> {
+        self.check_saved_ids("/me/shows/contains", None, show_ids, MAX_LIBRARY_BATCH_IDS)
+    }
+
+    pub fn save_shows(&self, show_ids: &[&str]) -> Result<()> {
+        self.mutate_saved_ids(HttpMethod::Put, "/me/shows", None, show_ids, MAX_LIBRARY_BATCH_IDS)
+    }
+
+    pub fn remove_saved_shows(&self, show_ids: &[&str]) -> Result<()> {
+        self.mutate_saved_ids(HttpMethod::Delete, "/me/shows", None, show_ids, MAX_LIBRARY_BATCH_IDS)
+    }
+
+    pub fn check_saved_episodes(&self, episode_ids: &[&str]) -> Result<Vec<bool>> {
+        self.check_saved_ids("/me/episodes/contains", None, episode_ids, MAX_LIBRARY_BATCH_IDS)
+    }
+
+    pub fn save_episodes(&self, episode_ids: &[&str]) -> Result<()> {
+        self.mutate_saved_ids(HttpMethod::Put, "/me/episodes", None, episode_ids, MAX_LIBRARY_BATCH_IDS)
+    }
+
+    pub fn remove_saved_episodes(&self, episode_ids: &[&str]) -> Result<()> {
+        self.mutate_saved_ids(HttpMethod::Delete, "/me/episodes", None, episode_ids, MAX_LIBRARY_BATCH_IDS)
+    }
+
+    // ---- Recently Played, Top Items & Recommendations ----------------------
+
+    /// Fetches cursor-paginated recently played tracks (`/me/player/recently-played`).
+    pub fn fetch_recently_played(
+        &self,
+        limit: u32,
+        after: Option<&str>,
+        before: Option<&str>,
+    ) -> Result<CursorPagedItems<PlayHistoryEntry>> {
+        let lim = limit.max(1).min(50);
+        let path = QueryBuilder::new()
+            .param("limit", lim.to_string())
+            .param_opt("after", after)
+            .param_opt("before", before)
+            .build_url("/me/player/recently-played");
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        Ok(parse_cursor_paged(&json, parser::parse_play_history_entry))
+    }
+
+    pub fn fetch_top_tracks(
+        &self,
+        time_range: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedItems<Track>> {
+        let lim = limit.max(1).min(50);
+        let path = QueryBuilder::new()
+            .param("time_range", time_range)
+            .param("limit", lim.to_string())
+            .param("offset", offset.to_string())
+            .build_url("/me/top/tracks");
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        Ok(parse_paged(&json, parser::parse_track))
+    }
+
+    pub fn fetch_top_artists(
+        &self,
+        time_range: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedItems<ArtistProfile>> {
+        let lim = limit.max(1).min(50);
+        let path = QueryBuilder::new()
+            .param("time_range", time_range)
+            .param("limit", lim.to_string())
+            .param("offset", offset.to_string())
+            .build_url("/me/top/artists");
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        Ok(parse_paged(&json, parser::parse_artist_profile))
+    }
+
+    pub fn fetch_recommendations(
+        &self,
+        seed_tracks: &[&str],
+        seed_artists: &[&str],
+        limit: u32,
+    ) -> Result<Vec<Track>> {
+        if seed_tracks.is_empty() && seed_artists.is_empty() {
+            return Err(Error::InvalidInput(
+                "At least one seed track or seed artist is required".into(),
+            ));
+        }
+        let lim = limit.max(1).min(100);
+        let mut qb = QueryBuilder::new().param("limit", lim.to_string());
+        if !seed_tracks.is_empty() {
+            qb = qb.param("seed_tracks", seed_tracks.join(","));
+        }
+        if !seed_artists.is_empty() {
+            qb = qb.param("seed_artists", seed_artists.join(","));
+        }
+        let path = qb.build_url("/recommendations");
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        Ok(parse_tracks_array(json.get("tracks")))
     }
 
     // ========================================================================
-    // Search (with Dev Mode limit default & SearchGeneration cancellation)
+    // Search (All 6 Types, Pagination, Filter, UTF-8/Cyrillic, Generation Guard)
     // ========================================================================
 
-    /// Executes a Spotify search. Passing `limit == 0` uses the Spotify Dev Mode default (`10`),
-    /// while explicit caller limits are clamped to `1..=50`.
+    /// Executes a Spotify search returning compact [`SearchResults`].
+    /// Passing `limit == 0` uses the Spotify Dev Mode default (`10`), while explicit
+    /// caller limits are clamped to `1..=50`. Empty `types` queries all 6 Spotify categories.
     pub fn search(
         &self,
         query: &str,
@@ -710,7 +1221,7 @@ impl<T: HttpTransport> SpotifyApi<T> {
         };
         let clamped_offset = offset.min(MAX_SEARCH_OFFSET);
         let type_str = if types.is_empty() {
-            "track,artist,album,playlist,show".to_string()
+            "track,artist,album,playlist,show,episode".to_string()
         } else {
             types.join(",")
         };
@@ -743,6 +1254,71 @@ impl<T: HttpTransport> SpotifyApi<T> {
             return Ok(None);
         }
         Ok(Some(res))
+    }
+
+    /// Executes a full 6-category paginated search (`track,artist,album,playlist,show,episode`)
+    /// filtered by [`SearchFilter`].
+    pub fn search_full(
+        &self,
+        query: &str,
+        filter: SearchFilter,
+        limit: u32,
+        offset: u32,
+    ) -> Result<FullSearchResults> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(FullSearchResults::default());
+        }
+        let lim = if limit == 0 {
+            DEFAULT_DEV_SEARCH_LIMIT
+        } else {
+            limit.min(50)
+        };
+        let clamped_offset = offset.min(MAX_SEARCH_OFFSET);
+        let type_str = filter.as_spotify_types().join(",");
+        let path = QueryBuilder::new()
+            .param("q", trimmed)
+            .param("type", type_str)
+            .param("limit", lim.to_string())
+            .param("offset", clamped_offset.to_string())
+            .build_url("/search");
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        Ok(parser::parse_full_search_results(trimmed, &json))
+    }
+
+    /// Executes [`Self::search_full`] guarded by a [`SearchGeneration`] ticket.
+    pub fn search_full_with_generation(
+        &self,
+        gen: &SearchGeneration,
+        ticket: u64,
+        query: &str,
+        filter: SearchFilter,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Option<FullSearchResults>> {
+        if !gen.is_current(ticket) {
+            return Ok(None);
+        }
+        let res = self.search_full(query, filter, limit, offset)?;
+        if !gen.is_current(ticket) {
+            return Ok(None);
+        }
+        Ok(Some(res))
+    }
+
+    /// Fetches the next page for a single-category [`SearchFilter`] if `current` has more results.
+    pub fn search_next_page(
+        &self,
+        current: &FullSearchResults,
+        filter: SearchFilter,
+        limit: u32,
+    ) -> Result<Option<FullSearchResults>> {
+        let next_offset = match current.next_offset(filter) {
+            Some(off) if off <= MAX_SEARCH_OFFSET => off,
+            _ => return Ok(None),
+        };
+        let page = self.search_full(&current.query, filter, limit, next_offset)?;
+        Ok(Some(page))
     }
 
     // ========================================================================
@@ -952,6 +1528,28 @@ impl<T: HttpTransport> SpotifyApi<T> {
         Ok(())
     }
 
+    /// Turns shuffle on, then starts `context_uri`. If the active context forbids shuffle
+    /// (HTTP 403 `Restriction violated`, Spotifast #1307/#1346), starts playback first and
+    /// enables shuffle afterwards.
+    pub fn shuffle_play(
+        &self,
+        device_id: Option<&str>,
+        context_uri: &str,
+        offset_pos: Option<u32>,
+    ) -> Result<()> {
+        match self.set_shuffle(device_id, true) {
+            Err(Error::HttpStatus { status: 403, body })
+                if body.to_ascii_lowercase().contains("restriction violated") =>
+            {
+                self.play_uris(device_id, None, Some(context_uri), offset_pos)?;
+                let _ = self.set_shuffle(device_id, true);
+                Ok(())
+            }
+            Ok(()) => self.play_uris(device_id, None, Some(context_uri), offset_pos),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn pause(&self, device_id: Option<&str>) -> Result<()> {
         let path = QueryBuilder::new()
             .param_opt("device_id", device_id)
@@ -1013,13 +1611,55 @@ impl<T: HttpTransport> SpotifyApi<T> {
         Ok(())
     }
 
-    pub fn add_to_queue(&self, device_id: Option<&str>, uri: &str) -> Result<()> {
+    fn add_to_queue_locked(&self, device_id: Option<&str>, uri: &str) -> Result<()> {
         let path = QueryBuilder::new()
             .param("uri", uri)
             .param_opt("device_id", device_id)
             .build_url("/me/player/queue");
         self.request_json(HttpMethod::Post, &path, None)?;
         Ok(())
+    }
+
+    /// Serializes queue writes through `queue_write_lock` (mirroring Spotifast `queue_writes`)
+    /// so concurrent callers cannot interleave queued items out of order.
+    pub fn add_to_queue(&self, device_id: Option<&str>, uri: &str) -> Result<()> {
+        let _guard = self
+            .queue_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.add_to_queue_locked(device_id, uri)
+    }
+
+    /// Sequentially appends multiple URIs to the Spotify queue under `queue_write_lock`,
+    /// preserving strict order and intentional duplicates, honoring 429 `Retry-After`
+    /// cooldowns without skipping or reordering any URI, and stopping on the first fatal error.
+    pub fn add_many_to_queue(
+        &self,
+        device_id: Option<&str>,
+        uris: &[String],
+    ) -> (usize, Result<()>) {
+        let _guard = self
+            .queue_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (added, uri) in uris.iter().enumerate() {
+            let mut extra_rate_limit_retries: u32 = 0;
+            loop {
+                match self.add_to_queue_locked(device_id, uri) {
+                    Ok(()) => break,
+                    Err(Error::RateLimited { retry_after_secs })
+                        if extra_rate_limit_retries < MAX_RATE_LIMIT_RETRIES =>
+                    {
+                        extra_rate_limit_retries += 1;
+                        let wait = retry_after_secs.min(MAX_RETRY_AFTER_SECS);
+                        self.extend_cooldown(Duration::from_secs(wait));
+                        self.wait_for_cooldown();
+                    }
+                    Err(err) => return (added, Err(err)),
+                }
+            }
+        }
+        (uris.len(), Ok(()))
     }
 
     pub fn get_queue(&self) -> Result<QueueState> {
@@ -1110,6 +1750,48 @@ where
         limit,
         offset,
         next,
+    }
+}
+
+fn parse_cursor_paged<T, F>(val: &JsonValue, mut f: F) -> CursorPagedItems<T>
+where
+    F: FnMut(&JsonValue) -> Option<T>,
+{
+    let total = val
+        .get("total")
+        .and_then(JsonValue::as_u64)
+        .map(|n| n.min(u32::MAX as u64) as u32);
+    let next = val
+        .get("next")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let after = val
+        .path(&["cursors", "after"])
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let before = val
+        .path(&["cursors", "before"])
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let mut items = Vec::new();
+    if let Some(arr) = val.get("items").and_then(JsonValue::as_array) {
+        for entry in arr {
+            if let Some(parsed) = f(entry) {
+                items.push(parsed);
+            }
+        }
+    }
+
+    CursorPagedItems {
+        items,
+        total,
+        next,
+        after,
+        before,
     }
 }
 
@@ -1251,6 +1933,10 @@ mod tests {
 
         fn recorded(&self) -> Vec<HttpRequest> {
             self.requests.lock().unwrap().clone()
+        }
+
+        fn urls(&self) -> Vec<String> {
+            self.recorded().into_iter().map(|r| r.url).collect()
         }
     }
 
@@ -1396,6 +2082,86 @@ mod tests {
             .unwrap();
         assert!(superseded.is_none());
         assert_eq!(api.transport().recorded_requests().len(), 1);
+    }
+
+    #[test]
+    fn test_search_full_all_six_types_cyrillic_utf8_pagination_and_debouncer() {
+        let transport = SequenceTransport::new(vec![
+            resp(
+                200,
+                vec![],
+                r#"{
+                    "tracks": {"total": 2, "limit": 10, "offset": 0, "next": "https://api.spotify.com/v1/search?offset=10", "items": [{"id":"t1","uri":"spotify:track:t1","name":"Группа крови","duration_ms":284000}]},
+                    "artists": {"total": 1, "limit": 10, "offset": 0, "items": [{"id":"ar1","uri":"spotify:artist:ar1","name":"Кино","genres":["russian rock"],"followers":{"total":2500000},"popularity":78,"images":[{"url":"https://img/kino.jpg","width":640,"height":640}]}]},
+                    "albums": {"total": 1, "limit": 10, "offset": 0, "items": [{"id":"al1","uri":"spotify:album:al1","name":"Группа крови","release_date":"1988"}]},
+                    "playlists": {"total": 2, "limit": 10, "offset": 0, "items": [null, {"id":"pl1","uri":"spotify:playlist:pl1","name":"Русский рок","owner":{"id":"spotify"},"items":{"total":55}}]},
+                    "shows": {"total": 1, "limit": 10, "offset": 0, "items": [{"id":"sh1","uri":"spotify:show:sh1","name":"История рока","publisher":"Подкаст","total_episodes":12}]},
+                    "episodes": {"total": 2, "limit": 10, "offset": 0, "items": [null, {"id":"ep1","uri":"spotify:episode:ep1","name":"Виктор Цой","duration_ms":1800000,"release_date":"2023-06-21","resume_point":{"resume_position_ms":120000,"fully_played":false},"show":{"name":"История рока","images":[{"url":"https://img/show.jpg","width":300,"height":300}]}}]}
+                }"#,
+            ),
+            resp(
+                200,
+                vec![],
+                r#"{
+                    "tracks": {"total": 2, "limit": 10, "offset": 10, "next": null, "items": [{"id":"t2","uri":"spotify:track:t2","name":"Звезда по имени Солнце","duration_ms":225000}]}
+                }"#,
+            ),
+        ]);
+
+        let api = SpotifyApi::new(transport, valid_token_manager("TOK"));
+        let mut debouncer = SearchDebouncer::new(300);
+        debouncer.on_input("Кин", 100);
+        assert!(debouncer.poll_ready(350).is_none());
+        debouncer.on_input("Кино группа крови", 350);
+        assert!(debouncer.poll_ready(600).is_none());
+        let (ready_q, ticket) = debouncer.poll_ready(650).unwrap();
+        assert_eq!(ready_q, "Кино группа крови");
+
+        let mut full = api
+            .search_full_with_generation(
+                debouncer.generation(),
+                ticket,
+                &ready_q,
+                SearchFilter::All,
+                10,
+                0,
+            )
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(full.tracks.items.len(), 1);
+        assert_eq!(full.artists.items.len(), 1);
+        assert_eq!(full.artists.items[0].followers, 2_500_000);
+        assert_eq!(full.artists.items[0].genres, vec!["russian rock".to_string()]);
+        assert_eq!(full.albums.items.len(), 1);
+        assert_eq!(full.playlists.items.len(), 1);
+        assert_eq!(full.playlists.items[0].owner_name, "Spotify");
+        assert_eq!(full.playlists.items[0].total_tracks, 55);
+        assert_eq!(full.shows.items.len(), 1);
+        assert_eq!(full.episodes.items.len(), 1);
+        assert_eq!(full.episodes.items[0].show_name, "История рока");
+        assert_eq!(full.episodes.items[0].resume_ms(), Some(120_000));
+        assert_eq!(
+            full.episodes.items[0].best_image_url(),
+            Some("https://img/show.jpg")
+        );
+
+        // Verify UTF-8 Cyrillic percent-encoding and all 6 types in URL
+        let req0 = &api.transport().recorded()[0];
+        assert!(req0.url.contains("q=%D0%9A%D0%B8%D0%BD%D0%BE%20"));
+        assert!(req0
+            .url
+            .contains("type=track%2Cartist%2Calbum%2Cplaylist%2Cshow%2Cepisode"));
+
+        // Paginate tracks next page
+        let page2 = api
+            .search_next_page(&full, SearchFilter::Tracks, 10)
+            .unwrap()
+            .unwrap();
+        full.append(SearchFilter::Tracks, page2);
+        assert_eq!(full.tracks.items.len(), 2);
+        assert_eq!(full.tracks.items[1].id, "t2");
+        assert_eq!(full.next_offset(SearchFilter::Tracks), None);
     }
 
     #[test]
@@ -1598,7 +2364,10 @@ mod tests {
             br#"{"error":{"status":429,"message":"Too many requests","reason":"QUOTA_EXCEEDED"}}"#.to_vec(),
         );
         let api_q = SpotifyApi::new(mock_quota, valid_token_manager("TOK"));
-        assert_eq!(api_q.fetch_track_radio(&seed).unwrap_err(), Error::QuotaExhausted);
+        assert_eq!(
+            api_q.fetch_track_radio(&seed).unwrap_err(),
+            Error::QuotaExhausted
+        );
     }
 
     #[test]
@@ -1675,7 +2444,7 @@ mod tests {
             "/me/following?type=artist",
             200,
             vec![],
-            br#"{"artists":{"items":[{"id":"ar1","uri":"spotify:artist:ar1","name":"Daft Punk"}]}}"#.to_vec(),
+            br#"{"artists":{"items":[{"id":"ar1","uri":"spotify:artist:ar1","name":"Daft Punk","followers":{"total":9000000},"genres":["french house"]}],"cursors":{"after":"ar1"},"total":2,"next":"https://api.spotify.com/v1/me/following?after=ar1"}}"#.to_vec(),
         );
         mock.stub(
             "/me/shows?limit=",
@@ -1684,7 +2453,7 @@ mod tests {
             br#"{"items":[{"show":{"id":"sh1","uri":"spotify:show:sh1","name":"Tech Pod","publisher":"Studio","total_episodes":50}}],"total":1,"limit":20,"offset":0}"#.to_vec(),
         );
         mock.stub(
-            "/playlists/pl9/tracks",
+            "/playlists/pl9/items",
             200,
             vec![],
             br#"{"items":[
@@ -1711,6 +2480,12 @@ mod tests {
         let artists = api.fetch_followed_artists(20).unwrap();
         assert_eq!(artists[0].name, "Daft Punk");
 
+        let artists_page = api.fetch_followed_artists_page(None, 20).unwrap();
+        assert_eq!(artists_page.items.len(), 1);
+        assert_eq!(artists_page.after.as_deref(), Some("ar1"));
+        assert_eq!(artists_page.items[0].followers, 9_000_000);
+        assert!(artists_page.has_more());
+
         let shows = api.fetch_saved_shows(20, 0).unwrap();
         assert_eq!(shows.items[0].total_episodes, 50);
 
@@ -1721,5 +2496,371 @@ mod tests {
 
         let al_tracks = api.fetch_album_tracks("al1", 50, 0).unwrap();
         assert_eq!(al_tracks.items[0].track_number, 1);
+    }
+
+    #[test]
+    fn test_full_library_mutations_checks_catalog_and_recents() {
+        let mock = MockHttpClient::new();
+        mock.stub("/me/tracks/contains", 200, vec![], b"[true,false]".to_vec());
+        mock.stub("/me/tracks?ids=", 200, vec![], Vec::new());
+        mock.stub("/me/albums/contains", 200, vec![], b"[false,true]".to_vec());
+        mock.stub("/me/albums?ids=", 200, vec![], Vec::new());
+        mock.stub("/me/following/contains", 200, vec![], b"[true]".to_vec());
+        mock.stub("/me/following?type=artist&ids=", 204, vec![], Vec::new());
+        mock.stub("/me/shows/contains", 200, vec![], b"[true]".to_vec());
+        mock.stub("/me/shows?ids=", 200, vec![], Vec::new());
+        mock.stub("/me/episodes/contains", 200, vec![], b"[false]".to_vec());
+        mock.stub("/me/episodes?ids=", 200, vec![], Vec::new());
+        mock.stub(
+            "/me/episodes?limit=",
+            200,
+            vec![],
+            br#"{"items":[{"episode":{"id":"ep9","uri":"spotify:episode:ep9","name":"Saved Ep","duration_ms":600000,"resume_point":{"resume_position_ms":45000,"fully_played":false}}}],"total":1,"limit":20,"offset":0}"#.to_vec(),
+        );
+        mock.stub(
+            "/shows/sh1/episodes",
+            200,
+            vec![],
+            br#"{"items":[{"id":"ep1","uri":"spotify:episode:ep1","name":"Ep 1","duration_ms":300000}],"total":1,"limit":20,"offset":0}"#.to_vec(),
+        );
+        mock.stub(
+            "/artists/ar1/top-tracks",
+            200,
+            vec![],
+            br#"{"tracks":[{"id":"tt1","uri":"spotify:track:tt1","name":"Top 1"}]}"#.to_vec(),
+        );
+        mock.stub(
+            "/artists/ar1/albums",
+            200,
+            vec![],
+            br#"{"items":[{"id":"aa1","uri":"spotify:album:aa1","name":"Album A","release_date":"2020"}],"total":1,"limit":20,"offset":0}"#.to_vec(),
+        );
+        mock.stub(
+            "/artists/ar_profile",
+            200,
+            vec![],
+            br#"{"id":"ar_profile","uri":"spotify:artist:ar_profile","name":"Daft Punk","followers":{"total":100}}"#.to_vec(),
+        );
+        mock.stub(
+            "/me/player/recently-played",
+            200,
+            vec![],
+            br#"{"items":[{"track":{"id":"r1","uri":"spotify:track:r1","name":"Recent 1"},"played_at":"2026-12-14T10:00:00Z","context":{"uri":"spotify:playlist:p1","type":"playlist"}}],"cursors":{"after":"1700000001","before":"1700000000"}}"#.to_vec(),
+        );
+        mock.stub(
+            "/me/top/tracks",
+            200,
+            vec![],
+            br#"{"items":[{"id":"top1","uri":"spotify:track:top1","name":"Top Track"}],"total":1,"limit":10,"offset":0}"#.to_vec(),
+        );
+        mock.stub(
+            "/me/top/artists",
+            200,
+            vec![],
+            br#"{"items":[{"id":"top_ar1","uri":"spotify:artist:top_ar1","name":"Top Artist","popularity":88}],"total":1,"limit":10,"offset":0}"#.to_vec(),
+        );
+        mock.stub(
+            "/recommendations",
+            200,
+            vec![],
+            br#"{"tracks":[{"id":"rec1","uri":"spotify:track:rec1","name":"Recommended"}]}"#.to_vec(),
+        );
+
+        let api = SpotifyApi::new(mock, valid_token_manager("TOK"));
+
+        assert_eq!(api.check_saved_tracks(&["t1", "t2"]).unwrap(), vec![true, false]);
+        api.save_tracks(&["t1", "t2"]).unwrap();
+        api.remove_saved_tracks(&["t1"]).unwrap();
+
+        assert_eq!(api.check_saved_albums(&["al1", "al2"]).unwrap(), vec![false, true]);
+        api.save_albums(&["al1"]).unwrap();
+        api.remove_saved_albums(&["al1"]).unwrap();
+
+        assert_eq!(api.check_following_artists(&["ar1"]).unwrap(), vec![true]);
+        api.follow_artists(&["ar1"]).unwrap();
+        api.unfollow_artists(&["ar1"]).unwrap();
+
+        assert_eq!(api.check_saved_shows(&["sh1"]).unwrap(), vec![true]);
+        api.save_shows(&["sh1"]).unwrap();
+        api.remove_saved_shows(&["sh1"]).unwrap();
+
+        assert_eq!(api.check_saved_episodes(&["ep9"]).unwrap(), vec![false]);
+        api.save_episodes(&["ep9"]).unwrap();
+        api.remove_saved_episodes(&["ep9"]).unwrap();
+
+        let saved_eps = api.fetch_saved_episodes(20, 0).unwrap();
+        assert_eq!(saved_eps.items[0].id, "ep9");
+        assert_eq!(saved_eps.items[0].resume_ms(), Some(45_000));
+
+        let show_eps = api.fetch_show_episodes("sh1", 20, 0).unwrap();
+        assert_eq!(show_eps.items[0].id, "ep1");
+
+        let artist = api.fetch_artist("ar_profile").unwrap();
+        assert_eq!(artist.name, "Daft Punk");
+        let top_tracks = api.fetch_artist_top_tracks("ar1").unwrap();
+        assert_eq!(top_tracks[0].id, "tt1");
+        let artist_albums = api
+            .fetch_artist_albums("ar1", Some("album,single"), 20, 0)
+            .unwrap();
+        assert_eq!(artist_albums.items[0].id, "aa1");
+
+        let recents = api.fetch_recently_played(20, None, None).unwrap();
+        assert_eq!(recents.items.len(), 1);
+        assert_eq!(recents.items[0].track.id, "r1");
+        assert_eq!(
+            recents.items[0].played_at.as_deref(),
+            Some("2026-12-14T10:00:00Z")
+        );
+        assert_eq!(recents.after.as_deref(), Some("1700000001"));
+
+        let my_top_t = api.fetch_top_tracks("short_term", 10, 0).unwrap();
+        assert_eq!(my_top_t.items[0].id, "top1");
+        let my_top_a = api.fetch_top_artists("medium_term", 10, 0).unwrap();
+        assert_eq!(my_top_a.items[0].popularity, 88);
+        let recs = api.fetch_recommendations(&["t1"], &["ar1"], 10).unwrap();
+        assert_eq!(recs[0].id, "rec1");
+    }
+
+    #[test]
+    fn test_shuffle_play_restriction_fallback_and_add_many_to_queue() {
+        let transport = SequenceTransport::new(vec![
+            // shuffle -> 403 Restriction violated
+            resp(
+                403,
+                vec![],
+                r#"{"error":{"status":403,"message":"Player command failed: Restriction violated"}}"#,
+            ),
+            // play -> 204
+            resp(204, vec![], ""),
+            // shuffle -> 204
+            resp(204, vec![], ""),
+            // add_many_to_queue: first succeeds, second fails 403
+            resp(204, vec![], ""),
+            resp(403, vec![], r#"{"error":{"status":403,"message":"Forbidden"}}"#),
+        ]);
+
+        let api = SpotifyApi::new(transport, valid_token_manager("TOK")).with_retry_sleep(false);
+        api.shuffle_play(Some("dev1"), "spotify:playlist:p1", None)
+            .unwrap();
+
+        let uris = vec![
+            "spotify:track:a".to_string(),
+            "spotify:track:b".to_string(),
+            "spotify:track:a".to_string(),
+        ];
+        let (added, res) = api.add_many_to_queue(Some("dev1"), &uris);
+        assert_eq!(added, 1);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_playlist_2026_items_404_fallback_positions_and_is_local() {
+        let transport = SequenceTransport::new(vec![
+            // First call: /playlists/pl_legacy/items -> 404
+            resp(404, vec![], r#"{"error":{"status":404,"message":"Not found"}}"#),
+            // Fallback call: /playlists/pl_legacy/tracks -> 200 with null, local, and playable rows
+            resp(
+                200,
+                vec![],
+                r#"{"items":[{"track":null},{"is_local":true,"track":{"id":"","uri":"spotify:local:Artist:Album:Local+Song:120","name":"Local Song","is_local":true}},{"item":{"id":"t_real","uri":"spotify:track:t_real","name":"Real Track","duration_ms":200000}}],"total":13,"limit":3,"offset":10,"next":null}"#,
+            ),
+        ]);
+        let api = SpotifyApi::new(transport, valid_token_manager("TOK")).with_retry_sleep(false);
+        let page = api
+            .fetch_playlist_tracks_positioned("pl_legacy", 3, 10)
+            .unwrap();
+        // Raw indices were 10 (null -> filtered), 11 (local -> kept with is_playable=false), 12 (playable)
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].position, 11);
+        assert!(page.items[0].item.is_local());
+        assert!(!page.items[0].item.is_playable);
+        assert_eq!(page.items[1].position, 12);
+        assert_eq!(page.items[1].item.id, "t_real");
+        assert!(page.items[1].item.is_playable);
+
+        let urls = api.transport().urls();
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].contains("/playlists/pl_legacy/items?"));
+        assert!(urls[1].contains("/playlists/pl_legacy/tracks?"));
+    }
+
+    #[test]
+    fn test_add_many_to_queue_retries_429_without_losing_order() {
+        let transport = SequenceTransport::new(vec![
+            resp(204, vec![], ""),
+            // Second track hits 429 with Retry-After: 2, then succeeds
+            resp(429, vec![("Retry-After", "2")], r#"{"error":{"status":429}}"#),
+            resp(204, vec![], ""),
+            resp(204, vec![], ""),
+        ]);
+        let api = SpotifyApi::new(transport, valid_token_manager("TOK")).with_retry_sleep(false);
+        let uris = vec![
+            "spotify:track:q1".to_string(),
+            "spotify:track:q2".to_string(),
+            "spotify:track:q3".to_string(),
+        ];
+        let (added, res) = api.add_many_to_queue(Some("dev1"), &uris);
+        assert_eq!(added, 3);
+        assert!(res.is_ok());
+        assert_eq!(api.last_retry_after_secs(), 2);
+        let urls = api.transport().urls();
+        assert_eq!(urls.len(), 4);
+        assert!(urls[0].contains("spotify%3Atrack%3Aq1"));
+        assert!(urls[1].contains("spotify%3Atrack%3Aq2"));
+        assert!(urls[2].contains("spotify%3Atrack%3Aq2"));
+        assert!(urls[3].contains("spotify%3Atrack%3Aq3"));
+    }
+
+    #[test]
+    fn test_batch_chunking_tracks_50_albums_20_and_cursor_has_more() {
+        // CursorPagedItems::has_more must depend ONLY on `next.is_some()`, never `after`
+        let cursor_done = CursorPagedItems::<Track> {
+            items: vec![],
+            total: Some(10),
+            next: None,
+            after: Some("1700000000".into()),
+            before: None,
+        };
+        assert!(!cursor_done.has_more());
+        let cursor_more = CursorPagedItems::<Track> {
+            next: Some("https://api.spotify.com/v1/me/following?after=abc".into()),
+            ..CursorPagedItems::default()
+        };
+        assert!(cursor_more.has_more());
+
+        // 55 track IDs -> 2 chunked requests (50 + 5)
+        let track_ids_owned: Vec<String> = (0..55).map(|i| format!("t{}", i)).collect();
+        let track_ids: Vec<&str> = track_ids_owned.iter().map(String::as_str).collect();
+        let bools_50 = format!("[{}]", vec!["true"; 50].join(","));
+        let bools_5 = format!("[{}]", vec!["false"; 5].join(","));
+        let transport_tracks = SequenceTransport::new(vec![
+            resp(200, vec![], &bools_50),
+            resp(200, vec![], &bools_5),
+            resp(200, vec![], ""),
+            resp(200, vec![], ""),
+        ]);
+        let api_t = SpotifyApi::new(transport_tracks, valid_token_manager("TOK"));
+        let saved = api_t.check_saved_tracks(&track_ids).unwrap();
+        assert_eq!(saved.len(), 55);
+        assert!(saved[..50].iter().all(|&b| b));
+        assert!(saved[50..].iter().all(|&b| !b));
+        api_t.save_tracks(&track_ids).unwrap();
+        let t_urls = api_t.transport().urls();
+        assert_eq!(t_urls.len(), 4);
+        assert!(t_urls[0].contains("t49") && !t_urls[0].contains("t50"));
+        assert!(t_urls[1].contains("t50") && t_urls[1].contains("t54"));
+
+        // 25 album IDs -> 2 chunked requests (20 + 5) using MAX_ALBUM_BATCH_IDS = 20
+        let album_ids_owned: Vec<String> = (0..25).map(|i| format!("a{}", i)).collect();
+        let album_ids: Vec<&str> = album_ids_owned.iter().map(String::as_str).collect();
+        let bools_20 = format!("[{}]", vec!["true"; 20].join(","));
+        let transport_albums = SequenceTransport::new(vec![
+            resp(200, vec![], &bools_20),
+            resp(200, vec![], &bools_5),
+            resp(200, vec![], ""),
+            resp(200, vec![], ""),
+        ]);
+        let api_a = SpotifyApi::new(transport_albums, valid_token_manager("TOK"));
+        let saved_a = api_a.check_saved_albums(&album_ids).unwrap();
+        assert_eq!(saved_a.len(), 25);
+        assert!(saved_a[..20].iter().all(|&b| b));
+        assert!(saved_a[20..].iter().all(|&b| !b));
+        api_a.save_albums(&album_ids).unwrap();
+        let a_urls = api_a.transport().urls();
+        assert_eq!(a_urls.len(), 4);
+        assert!(a_urls[0].contains("a19") && !a_urls[0].contains("a20"));
+        assert!(a_urls[1].contains("a20") && a_urls[1].contains("a24"));
+    }
+
+    #[test]
+    fn test_episode_metadata_and_artwork_in_playback_state_and_queue() {
+        let mock = MockHttpClient::new();
+        mock.stub(
+            "/me/player?additional_types=track,episode",
+            200,
+            vec![],
+            br#"{
+                "is_playing": true,
+                "progress_ms": 12000,
+                "currently_playing_type": "episode",
+                "item": {
+                    "type": "episode",
+                    "id": "ep_now",
+                    "uri": "spotify:episode:ep_now",
+                    "name": "Rust on TV",
+                    "duration_ms": 1800000,
+                    "images": [{"url": "https://img/ep_cover.jpg", "width": 640, "height": 640}],
+                    "show": {
+                        "id": "sh1",
+                        "uri": "spotify:show:sh1",
+                        "name": "Systems Podcast",
+                        "publisher": "LowLevel Studio",
+                        "images": [{"url": "https://img/show_cover.jpg", "width": 300, "height": 300}]
+                    }
+                }
+            }"#
+            .to_vec(),
+        );
+        mock.stub(
+            "/me/player/queue",
+            200,
+            vec![],
+            br#"{
+                "currently_playing": {
+                    "type": "episode",
+                    "id": "ep_now",
+                    "uri": "spotify:episode:ep_now",
+                    "name": "Rust on TV",
+                    "duration_ms": 1800000,
+                    "show": {
+                        "id": "sh1",
+                        "uri": "spotify:show:sh1",
+                        "name": "Systems Podcast",
+                        "publisher": "",
+                        "images": [{"url": "https://img/show_fallback.jpg", "width": 300, "height": 300}]
+                    }
+                },
+                "queue": [
+                    {
+                        "type": "episode",
+                        "id": "ep_next",
+                        "uri": "spotify:episode:ep_next",
+                        "name": "Episode 2",
+                        "duration_ms": 900000,
+                        "audio_preview_url": "https://p.scdn.co/ep2",
+                        "show": {
+                            "id": "sh2",
+                            "uri": "spotify:show:sh2",
+                            "name": "Tech Deep Dive",
+                            "publisher": "Tech Media",
+                            "images": [{"url": "https://img/sh2.jpg", "width": 300, "height": 300}]
+                        }
+                    }
+                ]
+            }"#
+            .to_vec(),
+        );
+
+        let api = SpotifyApi::new(mock, valid_token_manager("TOK"));
+        let state = api.get_playback_state().unwrap().unwrap();
+        let cur = state.track.unwrap();
+        assert_eq!(cur.id, "ep_now");
+        assert_eq!(cur.album.name, "Systems Podcast");
+        assert_eq!(cur.artists_display(), "LowLevel Studio");
+        assert_eq!(cur.album.images[0].url, "https://img/ep_cover.jpg");
+
+        let q = api.get_queue().unwrap();
+        let q_cur = q.currently_playing.unwrap();
+        // Empty publisher falls back to show.name; empty episode images falls back to show.images
+        assert_eq!(q_cur.album.name, "Systems Podcast");
+        assert_eq!(q_cur.artists_display(), "Systems Podcast");
+        assert_eq!(q_cur.album.images[0].url, "https://img/show_fallback.jpg");
+
+        assert_eq!(q.queue.len(), 1);
+        assert_eq!(q.queue[0].id, "ep_next");
+        assert_eq!(q.queue[0].album.name, "Tech Deep Dive");
+        assert_eq!(q.queue[0].artists_display(), "Tech Media");
+        assert_eq!(q.queue[0].album.images[0].url, "https://img/sh2.jpg");
+        assert_eq!(q.queue[0].preview_url.as_deref(), Some("https://p.scdn.co/ep2"));
     }
 }

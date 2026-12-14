@@ -33,7 +33,6 @@ impl QrCode {
         draw_codewords(&final_codewords, size, &mut base, &is_function);
 
         // Evaluate all 8 mask patterns and pick the lowest penalty score
-        let mut best_mask = 0u8;
         let mut best_penalty = u32::MAX;
         let mut best_grid = Vec::new();
 
@@ -44,11 +43,9 @@ impl QrCode {
             let penalty = compute_penalty(&candidate, size);
             if penalty < best_penalty {
                 best_penalty = penalty;
-                best_mask = mask;
                 best_grid = candidate;
             }
         }
-        let _ = best_mask;
 
         Ok(QrCode {
             size,

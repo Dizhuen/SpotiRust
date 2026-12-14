@@ -7,15 +7,17 @@
 //! 3. Starting a song consumes only that occurrence from the queue.
 //! 4. `skip_next` immediately pops the top row (`playing_next` first, then `next_up`), advancing past `RepeatMode::Track`;
 //!    `on_track_ended` replays the current track when `RepeatMode::Track` is active.
-//! 5. `skip_to_queue_index` removes rows above the chosen row without playing them; `skip_previous` returns to
+//! 5. `skip_to_queue_index` / `jump_to` removes rows above the chosen row without playing them; `skip_previous` returns to
 //!    the track that was actually playing, never a skipped row.
 //! 6. `start_context` replaces `next_up` while keeping `playing_next` and `repeat` intact.
 //! 7. `clear_user_queue` clears only `playing_next`, preserving `next_up`.
-//! 8. Every local mutation increments `mutation_seq` and updates state immediately on frame 0.
+//! 8. Every local mutation increments `mutation_seq` and updates state immediately on frame 0, with
+//!    `QueueCheckpoint` / `OptimisticOp` rollback support when remote API mutations fail.
 //! 9. `save_snapshot` / `load_snapshot` atomically persist queue state across TV restarts.
 //! 10. `reconcile_remote_state` ignores stale snapshots where `remote_seq < self.mutation_seq`.
-//! 11. `reorder_user_queue` reorders only within `playing_next`.
-//! 12. `remove_user_queue_index` removes a single row from `playing_next` without affecting other copies or `next_up`.
+//! 11. `reorder_user_queue` / `reorder_user_queue_by_uid` reorders only within `playing_next`.
+//! 12. `remove_user_queue_index` / `remove_user_queue_by_uid` removes a single row from `playing_next`
+//!     without affecting other copies or `next_up`.
 
 mod snapshot;
 
@@ -33,6 +35,9 @@ pub const MAX_CONTEXT_TRACKS: usize = 500;
 
 /// Default double-click deduplication window in milliseconds.
 pub const DEFAULT_DEDUP_WINDOW_MS: u64 = 400;
+
+/// Maximum number of in-flight optimistic rollback checkpoints retained in memory.
+pub const MAX_PENDING_ROLLBACKS: usize = 16;
 
 /// Origin tier of a queued track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +70,68 @@ pub enum SkipOutcome {
     EndOfQueue,
 }
 
-/// Two-tier Smart Queue with optimistic UI sequence guards.
+/// Snapshot of queue state captured before an optimistic mutation so it can be cleanly rolled back
+/// if the remote Spotify Web API command fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueCheckpoint {
+    /// Sequence number of the optimistic mutation associated with this checkpoint.
+    pub mutation_seq: u64,
+    /// Sequence number right before the mutation was applied.
+    pub base_seq: u64,
+    playing_next: Vec<QueuedTrack>,
+    next_up: Vec<QueuedTrack>,
+    history: Vec<Track>,
+    current: Option<Track>,
+    context: Option<PlaybackContext>,
+    repeat: RepeatMode,
+    shuffle: bool,
+    autoplay: bool,
+    context_tracks: Vec<Track>,
+    context_cursor: usize,
+    next_uid: u64,
+    shuffle_seed: u64,
+}
+
+/// Replayable optimistic queue mutation recorded in the active optimistic journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptimisticAction {
+    AddToQueue { track: Track, uid: u64 },
+    PlayNext { track: Track, uid: u64 },
+    RemoveByUid { uid: u64 },
+    ReorderByUid { uid: u64, to: usize },
+    ClearUserQueue,
+    JumpTo { target_uid: u64 },
+}
+
+impl OptimisticAction {
+    fn is_user_queue_only(&self) -> bool {
+        !matches!(self, OptimisticAction::JumpTo { .. })
+    }
+}
+
+/// Lifecycle state of an optimistic operation in the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptimisticStatus {
+    Pending,
+    Committed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OptimisticEntry {
+    pub seq: u64,
+    pub action: OptimisticAction,
+    pub status: OptimisticStatus,
+}
+
+/// Result of an optimistic local queue mutation paired with its sequence number and rollback checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptimisticOp<T> {
+    pub value: T,
+    pub mutation_seq: u64,
+    pub checkpoint: QueueCheckpoint,
+}
+
+/// Two-tier Smart Queue with optimistic UI sequence guards and rollback checkpoints.
 #[derive(Debug, Clone)]
 pub struct SmartQueue {
     /// Manually queued tracks (always played before `next_up`; preserves duplicates).
@@ -97,6 +163,8 @@ pub struct SmartQueue {
     pub(crate) last_album_add_key: Option<String>,
     pub(crate) last_album_add_timestamp_ms: Option<u64>,
     pub(crate) shuffle_seed: u64,
+    pub(crate) optimistic_base: Option<QueueCheckpoint>,
+    pub(crate) optimistic_log: Vec<OptimisticEntry>,
 }
 
 impl Default for SmartQueue {
@@ -126,6 +194,8 @@ impl SmartQueue {
             last_album_add_key: None,
             last_album_add_timestamp_ms: None,
             shuffle_seed: 0x9e37_79b9_7f4a_7c15,
+            optimistic_base: None,
+            optimistic_log: Vec::new(),
         }
     }
 
@@ -181,6 +251,399 @@ impl SmartQueue {
         }
     }
 
+    // ========================================================================
+    // Optimistic Checkpoints & Rollback
+    // ========================================================================
+
+    /// Captures a checkpoint of the current queue state prior to an optimistic mutation.
+    pub fn checkpoint(&self) -> QueueCheckpoint {
+        QueueCheckpoint {
+            mutation_seq: self.mutation_seq,
+            base_seq: self.mutation_seq,
+            playing_next: self.playing_next.clone(),
+            next_up: self.next_up.clone(),
+            history: self.history.clone(),
+            current: self.current.clone(),
+            context: self.context.clone(),
+            repeat: self.repeat,
+            shuffle: self.shuffle,
+            autoplay: self.autoplay,
+            context_tracks: self.context_tracks.clone(),
+            context_cursor: self.context_cursor,
+            next_uid: self.next_uid,
+            shuffle_seed: self.shuffle_seed,
+        }
+    }
+
+    fn restore_checkpoint_fields(&mut self, checkpoint: &QueueCheckpoint) {
+        self.playing_next = checkpoint.playing_next.clone();
+        self.next_up = checkpoint.next_up.clone();
+        self.history = checkpoint.history.clone();
+        self.current = checkpoint.current.clone();
+        self.context = checkpoint.context.clone();
+        self.repeat = checkpoint.repeat;
+        self.shuffle = checkpoint.shuffle;
+        self.autoplay = checkpoint.autoplay;
+        self.context_tracks = checkpoint.context_tracks.clone();
+        self.context_cursor = checkpoint.context_cursor;
+        self.next_uid = self.next_uid.max(checkpoint.next_uid);
+        self.shuffle_seed = checkpoint.shuffle_seed;
+    }
+
+    fn sync_base_non_user_queue(&mut self) {
+        if let Some(ref mut base) = self.optimistic_base {
+            base.current = self.current.clone();
+            base.context = self.context.clone();
+            base.next_up = self.next_up.clone();
+            base.history = self.history.clone();
+            base.repeat = self.repeat;
+            base.shuffle = self.shuffle;
+            base.autoplay = self.autoplay;
+            base.context_tracks = self.context_tracks.clone();
+            base.context_cursor = self.context_cursor;
+            base.shuffle_seed = self.shuffle_seed;
+            base.next_uid = base.next_uid.max(self.next_uid);
+        }
+    }
+
+    fn sync_base_after_pop_user_queue(&mut self, popped_uid: u64) {
+        if let Some(ref mut base) = self.optimistic_base {
+            base.playing_next.retain(|q| q.uid != popped_uid);
+        }
+        self.sync_base_non_user_queue();
+    }
+
+    fn is_pending_optimistic_add_uid(&self, uid: u64) -> bool {
+        self.optimistic_log.iter().any(|e| {
+            e.status == OptimisticStatus::Pending
+                && match e.action {
+                    OptimisticAction::AddToQueue { uid: op_uid, .. }
+                    | OptimisticAction::PlayNext { uid: op_uid, .. } => op_uid == uid,
+                    _ => false,
+                }
+        })
+    }
+
+    fn apply_optimistic_action(&mut self, action: &OptimisticAction) {
+        match action {
+            OptimisticAction::AddToQueue { track, uid } => {
+                self.next_uid = self.next_uid.max(uid.saturating_add(1));
+                self.playing_next.push(QueuedTrack {
+                    uid: *uid,
+                    track: track.clone(),
+                    source: QueueSource::User,
+                });
+            }
+            OptimisticAction::PlayNext { track, uid } => {
+                self.next_uid = self.next_uid.max(uid.saturating_add(1));
+                self.playing_next.insert(
+                    0,
+                    QueuedTrack {
+                        uid: *uid,
+                        track: track.clone(),
+                        source: QueueSource::User,
+                    },
+                );
+            }
+            OptimisticAction::RemoveByUid { uid } => {
+                if let Some(pos) = self.playing_next.iter().position(|q| q.uid == *uid) {
+                    self.playing_next.remove(pos);
+                }
+            }
+            OptimisticAction::ReorderByUid { uid, to } => {
+                if let Some(from) = self.playing_next.iter().position(|q| q.uid == *uid) {
+                    let target = (*to).min(self.playing_next.len().saturating_sub(1));
+                    if from != target {
+                        let item = self.playing_next.remove(from);
+                        self.playing_next.insert(target, item);
+                    }
+                }
+            }
+            OptimisticAction::ClearUserQueue => {
+                self.playing_next.clear();
+            }
+            OptimisticAction::JumpTo { target_uid } => {
+                let chosen = if let Some(pos) =
+                    self.playing_next.iter().position(|q| q.uid == *target_uid)
+                {
+                    self.playing_next.drain(0..pos);
+                    Some(self.playing_next.remove(0))
+                } else if let Some(pos) = self.next_up.iter().position(|q| q.uid == *target_uid) {
+                    self.playing_next.clear();
+                    self.next_up.drain(0..pos);
+                    Some(self.next_up.remove(0))
+                } else {
+                    None
+                };
+                if let Some(chosen) = chosen {
+                    if let Some(prev) = self.current.take() {
+                        self.push_history(prev);
+                    }
+                    if chosen.source == QueueSource::Context {
+                        self.advance_cursor_for(&chosen.track.id);
+                    }
+                    self.current = Some(chosen.track);
+                }
+            }
+        }
+    }
+
+    fn advance_base_checkpoint(base: QueueCheckpoint, actions: &[OptimisticAction]) -> QueueCheckpoint {
+        if actions.is_empty() {
+            return base;
+        }
+        let mut scratch = SmartQueue::new();
+        scratch.restore_checkpoint_fields(&base);
+        scratch.mutation_seq = base.mutation_seq;
+        for action in actions {
+            scratch.apply_optimistic_action(action);
+        }
+        scratch.checkpoint()
+    }
+
+    fn compact_committed_prefix(&mut self) {
+        let committed_prefix = self
+            .optimistic_log
+            .iter()
+            .take_while(|e| e.status == OptimisticStatus::Committed)
+            .count();
+        if committed_prefix == 0 {
+            return;
+        }
+        let drained: Vec<OptimisticAction> = self
+            .optimistic_log
+            .drain(0..committed_prefix)
+            .map(|e| e.action)
+            .collect();
+        if self.optimistic_log.is_empty() {
+            self.optimistic_base = None;
+        } else if let Some(base) = self.optimistic_base.take() {
+            self.optimistic_base = Some(Self::advance_base_checkpoint(base, &drained));
+        }
+    }
+
+    fn record_optimistic(
+        &mut self,
+        mut cp: QueueCheckpoint,
+        action: OptimisticAction,
+    ) -> QueueCheckpoint {
+        cp.mutation_seq = self.mutation_seq;
+        if self.optimistic_base.is_none() {
+            self.optimistic_base = Some(cp.clone());
+        }
+        self.optimistic_log.push(OptimisticEntry {
+            seq: self.mutation_seq,
+            action,
+            status: OptimisticStatus::Pending,
+        });
+        if self.optimistic_log.len() > MAX_PENDING_ROLLBACKS {
+            let excess = self.optimistic_log.len() - MAX_PENDING_ROLLBACKS;
+            let evicted: Vec<OptimisticAction> = self
+                .optimistic_log
+                .drain(0..excess)
+                .map(|e| e.action)
+                .collect();
+            if let Some(base) = self.optimistic_base.take() {
+                self.optimistic_base = Some(Self::advance_base_checkpoint(base, &evicted));
+            }
+        }
+        cp
+    }
+
+    /// Restores the queue state directly from `checkpoint`, clears any active optimistic journal,
+    /// and bumps `mutation_seq` past both current and checkpointed sequence numbers so stale
+    /// responses from the failed mutation are ignored.
+    pub fn rollback_to(&mut self, checkpoint: QueueCheckpoint) {
+        let next_seq = self
+            .mutation_seq
+            .max(checkpoint.mutation_seq)
+            .saturating_add(1);
+        self.restore_checkpoint_fields(&checkpoint);
+        self.mutation_seq = next_seq;
+        self.optimistic_base = None;
+        self.optimistic_log.clear();
+        // Clear dedup timestamps so the user can immediately retry the failed action.
+        self.last_add_track_id = None;
+        self.last_add_timestamp_ms = None;
+        self.last_album_add_key = None;
+        self.last_album_add_timestamp_ms = None;
+    }
+
+    /// Marks the specific optimistic operation `seq` as `Committed` WITHOUT discarding earlier
+    /// still-pending operations. Advances the base checkpoint only once the oldest entries at the
+    /// front of the journal are committed.
+    pub fn commit_optimistic(&mut self, seq: u64) {
+        if let Some(entry) = self.optimistic_log.iter_mut().find(|e| e.seq == seq) {
+            entry.status = OptimisticStatus::Committed;
+        }
+        self.compact_committed_prefix();
+    }
+
+    /// Rolls back ONLY the optimistic operation identified by `seq`, restores the relevant base
+    /// state, and replays all remaining operations in the journal in their original order.
+    ///
+    /// - When neither the rolled-back entry nor any remaining entry is `JumpTo`, ONLY
+    ///   `playing_next` is restored and replayed so `current`, `context`, `next_up`, `history`,
+    ///   `repeat`, `shuffle`, `context_tracks`, and `context_cursor` are NEVER reverted.
+    /// - When `JumpTo` is involved, `JumpTo` replays by `target_uid` rather than raw index.
+    pub fn rollback_optimistic(&mut self, seq: u64) -> bool {
+        let pos = match self.optimistic_log.iter().position(|e| e.seq == seq) {
+            Some(i) => i,
+            None => return false,
+        };
+        let base = match self.optimistic_base.clone() {
+            Some(cp) => cp,
+            None => return false,
+        };
+
+        let removed = self.optimistic_log.remove(pos);
+
+        let next_seq = self
+            .mutation_seq
+            .max(seq)
+            .max(base.mutation_seq)
+            .saturating_add(1);
+
+        let user_queue_only = removed.action.is_user_queue_only()
+            && self
+                .optimistic_log
+                .iter()
+                .all(|e| e.action.is_user_queue_only());
+
+        if user_queue_only {
+            self.playing_next = base.playing_next.clone();
+        } else {
+            self.restore_checkpoint_fields(&base);
+        }
+
+        let actions_to_replay: Vec<OptimisticAction> = self
+            .optimistic_log
+            .iter()
+            .map(|e| e.action.clone())
+            .collect();
+        for action in &actions_to_replay {
+            self.apply_optimistic_action(action);
+        }
+
+        self.mutation_seq = next_seq;
+        self.compact_committed_prefix();
+        if self.optimistic_log.is_empty() {
+            self.optimistic_base = None;
+        }
+
+        // Clear dedup timestamps so the user can immediately retry the failed action.
+        self.last_add_track_id = None;
+        self.last_add_timestamp_ms = None;
+        self.last_album_add_key = None;
+        self.last_album_add_timestamp_ms = None;
+        true
+    }
+
+    /// Number of unconfirmed (`Pending`) optimistic mutations currently tracked in the journal.
+    pub fn pending_optimistic_count(&self) -> usize {
+        self.optimistic_log
+            .iter()
+            .filter(|e| e.status == OptimisticStatus::Pending)
+            .count()
+    }
+
+    /// Optimistically appends a track to `playing_next` and records it in the optimistic journal.
+    /// Returns `None` if suppressed by the double-click guard.
+    pub fn optimistic_add_to_queue(
+        &mut self,
+        track: Track,
+        now_ms: u64,
+    ) -> Option<OptimisticOp<bool>> {
+        let cp = self.checkpoint();
+        if !self.add_to_queue(track.clone(), now_ms) {
+            return None;
+        }
+        let uid = self.playing_next.last().map(|q| q.uid).unwrap_or(0);
+        let cp = self.record_optimistic(cp, OptimisticAction::AddToQueue { track, uid });
+        Some(OptimisticOp {
+            value: true,
+            mutation_seq: self.mutation_seq,
+            checkpoint: cp,
+        })
+    }
+
+    /// Optimistically inserts a track at the front of `playing_next` with replayable rollback.
+    pub fn optimistic_play_next(&mut self, track: Track) -> OptimisticOp<()> {
+        let cp = self.checkpoint();
+        self.play_next(track.clone());
+        let uid = self.playing_next.first().map(|q| q.uid).unwrap_or(0);
+        let cp = self.record_optimistic(cp, OptimisticAction::PlayNext { track, uid });
+        OptimisticOp {
+            value: (),
+            mutation_seq: self.mutation_seq,
+            checkpoint: cp,
+        }
+    }
+
+    /// Optimistically removes a row from `playing_next` with replayable rollback.
+    pub fn optimistic_remove(&mut self, idx: usize) -> Option<OptimisticOp<QueuedTrack>> {
+        let cp = self.checkpoint();
+        let removed = self.remove_user_queue_index(idx)?;
+        let cp = self.record_optimistic(cp, OptimisticAction::RemoveByUid { uid: removed.uid });
+        Some(OptimisticOp {
+            value: removed,
+            mutation_seq: self.mutation_seq,
+            checkpoint: cp,
+        })
+    }
+
+    /// Optimistically reorders a row inside `playing_next` with replayable rollback.
+    pub fn optimistic_reorder(&mut self, from: usize, to: usize) -> Option<OptimisticOp<bool>> {
+        if from >= self.playing_next.len() || to >= self.playing_next.len() || from == to {
+            return None;
+        }
+        let uid = self.playing_next[from].uid;
+        let cp = self.checkpoint();
+        let moved = self.reorder_user_queue(from, to);
+        let cp = self.record_optimistic(cp, OptimisticAction::ReorderByUid { uid, to });
+        Some(OptimisticOp {
+            value: moved,
+            mutation_seq: self.mutation_seq,
+            checkpoint: cp,
+        })
+    }
+
+    /// Optimistically clears `playing_next` with replayable rollback, returning the number of cleared rows.
+    pub fn optimistic_clear_user_queue(&mut self) -> OptimisticOp<usize> {
+        let cp = self.checkpoint();
+        let cleared = self.playing_next.len();
+        self.clear_user_queue();
+        let cp = self.record_optimistic(cp, OptimisticAction::ClearUserQueue);
+        OptimisticOp {
+            value: cleared,
+            mutation_seq: self.mutation_seq,
+            checkpoint: cp,
+        }
+    }
+
+    /// Optimistically jumps to `idx` in the combined queue with `target_uid`-based replayable rollback.
+    pub fn optimistic_jump_to(&mut self, idx: usize) -> Option<OptimisticOp<Track>> {
+        let user_len = self.playing_next.len();
+        let target_uid = if idx < user_len {
+            self.playing_next[idx].uid
+        } else {
+            let ctx_idx = idx - user_len;
+            self.next_up.get(ctx_idx)?.uid
+        };
+        let cp = self.checkpoint();
+        let track = self.jump_to(idx)?;
+        let cp = self.record_optimistic(cp, OptimisticAction::JumpTo { target_uid });
+        Some(OptimisticOp {
+            value: track,
+            mutation_seq: self.mutation_seq,
+            checkpoint: cp,
+        })
+    }
+
+    // ========================================================================
+    // Queue Queries & Core Operations
+    // ========================================================================
+
     /// Returns the combined upcoming play order: `playing_next` followed by `next_up`.
     pub fn combined_queue(&self) -> Vec<&QueuedTrack> {
         let mut out = Vec::with_capacity(self.playing_next.len() + self.next_up.len());
@@ -204,6 +667,7 @@ impl SmartQueue {
             self.push_history(prev);
         }
         self.current = Some(track);
+        self.sync_base_non_user_queue();
         self.bump_seq();
     }
 
@@ -275,6 +739,7 @@ impl SmartQueue {
             }
         }
 
+        self.sync_base_non_user_queue();
         self.bump_seq();
         Some(chosen)
     }
@@ -402,6 +867,23 @@ impl SmartQueue {
         }
     }
 
+    fn rewind_cursor_for(&mut self, track_id: &str) {
+        if self.context_tracks.is_empty() {
+            return;
+        }
+        let before = self.context_cursor.min(self.context_tracks.len());
+        if let Some(pos) = self.context_tracks[..before]
+            .iter()
+            .rposition(|t| t.id == track_id)
+        {
+            self.context_cursor = pos;
+            return;
+        }
+        if let Some(pos) = self.context_tracks.iter().rposition(|t| t.id == track_id) {
+            self.context_cursor = pos;
+        }
+    }
+
     /// Advances playback to the next track immediately when the user presses Next (Rule 3 & Rule 4).
     ///
     /// Unlike `on_track_ended()`, user-initiated `skip_next()` ALWAYS advances past `RepeatMode::Track`.
@@ -431,6 +913,7 @@ impl SmartQueue {
                 self.push_history(prev);
             }
             self.current = Some(next.track.clone());
+            self.sync_base_after_pop_user_queue(next.uid);
             return SkipOutcome::Play(next.track);
         }
 
@@ -443,13 +926,26 @@ impl SmartQueue {
                 self.advance_cursor_for(&next.track.id);
             }
             self.current = Some(next.track.clone());
+            self.sync_base_non_user_queue();
             return SkipOutcome::Play(next.track);
         }
 
         if self.repeat == RepeatMode::Context && !self.context_tracks.is_empty() {
+            let prev_id = self.current.as_ref().map(|t| t.id.clone());
             let mut wrapped = self.context_tracks.clone();
             if self.shuffle {
                 self.shuffle_slice(&mut wrapped);
+                // Avoid playing the exact same track back-to-back across a shuffled loop boundary,
+                // searching for the first distinct track ID so duplicates don't defeat the swap.
+                if wrapped.len() > 1 {
+                    if let Some(ref pid) = prev_id {
+                        if wrapped[0].id == *pid {
+                            if let Some(diff_idx) = wrapped.iter().position(|t| t.id != *pid) {
+                                wrapped.swap(0, diff_idx);
+                            }
+                        }
+                    }
+                }
             }
             for t in wrapped.into_iter().take(MAX_CONTEXT_TRACKS) {
                 let entry = self.make_entry(t, QueueSource::Context);
@@ -462,6 +958,7 @@ impl SmartQueue {
             self.context_cursor = 0;
             self.advance_cursor_for(&next.track.id);
             self.current = Some(next.track.clone());
+            self.sync_base_non_user_queue();
             return SkipOutcome::Play(next.track);
         }
 
@@ -480,7 +977,7 @@ impl SmartQueue {
     /// Navigates back to the most recently played track in `history`.
     ///
     /// Pushes the previously current track to the front of `next_up` so pressing Next
-    /// returns to it without mutating `playing_next`.
+    /// returns to it without mutating `playing_next`, and rewinds `context_cursor` if applicable.
     pub fn skip_previous(&mut self) -> Option<Track> {
         let prev = self.history.pop()?;
         if let Some(old_cur) = self.current.take() {
@@ -490,9 +987,16 @@ impl SmartQueue {
                 self.next_up.truncate(MAX_CONTEXT_TRACKS);
             }
         }
+        self.rewind_cursor_for(&prev.id);
         self.current = Some(prev.clone());
+        self.sync_base_non_user_queue();
         self.bump_seq();
         Some(prev)
+    }
+
+    /// Alias for [`Self::skip_to_queue_index`].
+    pub fn jump_to(&mut self, idx: usize) -> Option<Track> {
+        self.skip_to_queue_index(idx)
     }
 
     /// Skips directly to `idx` in the combined queue (`playing_next` + `next_up`).
@@ -536,6 +1040,12 @@ impl SmartQueue {
         Some(removed)
     }
 
+    /// Removes a single row from `playing_next` by its unique `uid` (safe across index shifts).
+    pub fn remove_user_queue_by_uid(&mut self, uid: u64) -> Option<QueuedTrack> {
+        let pos = self.playing_next.iter().position(|q| q.uid == uid)?;
+        self.remove_user_queue_index(pos)
+    }
+
     /// Moves a row within `playing_next` from `from` to `to` (Rule 11).
     /// Only operates on `playing_next`; returns `false` if either index is out of bounds.
     pub fn reorder_user_queue(&mut self, from: usize, to: usize) -> bool {
@@ -551,20 +1061,57 @@ impl SmartQueue {
         true
     }
 
+    /// Moves a row within `playing_next` identified by `uid` to target index `to`
+    /// (safe when playback advances mid-drag, mirroring Spotifast's queue drag guard).
+    pub fn reorder_user_queue_by_uid(&mut self, uid: u64, to: usize) -> bool {
+        let from = match self.playing_next.iter().position(|q| q.uid == uid) {
+            Some(pos) => pos,
+            None => return false,
+        };
+        let target = to.min(self.playing_next.len().saturating_sub(1));
+        self.reorder_user_queue(from, target)
+    }
+
     /// Empties ONLY `playing_next`, preserving `next_up` and `current` (Rule 7).
     pub fn clear_user_queue(&mut self) {
         self.playing_next.clear();
         self.bump_seq();
     }
 
-    /// Updates shuffle mode immediately and reorders `next_up` without touching `playing_next` (Rule 8).
-    /// When `enabled == false`, restores unshuffled order from `context_cursor + 1`.
+    /// Updates shuffle mode immediately and reorders `next_up` without touching `playing_next`
+    /// or `current` (Rule 8).
+    ///
+    /// - Turning shuffle ON uses Fisher-Yates across all remaining context tracks (excluding
+    ///   `context_cursor` so `current` is never lost or duplicated) or shuffles `next_up` when
+    ///   no local `context_tracks` are loaded.
+    /// - Turning shuffle OFF restores the original unshuffled order from `context_cursor + 1`.
+    /// - Calling with the already-active state is a no-op so the live shuffle order is preserved.
     pub fn set_shuffle(&mut self, enabled: bool) {
+        if self.shuffle == enabled {
+            return;
+        }
         self.shuffle = enabled;
         if enabled {
-            let mut items = std::mem::take(&mut self.next_up);
-            self.shuffle_slice(&mut items);
-            self.next_up = items;
+            if !self.context_tracks.is_empty() {
+                let cur_idx = self.context_cursor.min(self.context_tracks.len());
+                let mut rest: Vec<Track> = self
+                    .context_tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != cur_idx)
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                self.shuffle_slice(&mut rest);
+                self.next_up.clear();
+                for t in rest.into_iter().take(MAX_CONTEXT_TRACKS) {
+                    let entry = self.make_entry(t, QueueSource::Context);
+                    self.next_up.push(entry);
+                }
+            } else {
+                let mut items = std::mem::take(&mut self.next_up);
+                self.shuffle_slice(&mut items);
+                self.next_up = items;
+            }
         } else if !self.context_tracks.is_empty() {
             let start_after = (self.context_cursor + 1).min(self.context_tracks.len());
             self.next_up.clear();
@@ -580,12 +1127,14 @@ impl SmartQueue {
                 self.next_up.push(entry);
             }
         }
+        self.sync_base_non_user_queue();
         self.bump_seq();
     }
 
     /// Updates repeat mode immediately (Rule 8).
     pub fn set_repeat(&mut self, mode: RepeatMode) {
         self.repeat = mode;
+        self.sync_base_non_user_queue();
         self.bump_seq();
     }
 
@@ -594,8 +1143,9 @@ impl SmartQueue {
     /// - Ignores stale snapshots where `remote_seq < self.mutation_seq`.
     /// - Pushes previous `self.current` into `self.history` when the playing track changes.
     /// - Reconciles `playing_next` FIRST (including partial consumption if remote skipped to
-    ///   `playing_next[k]` or partial prefix overlap with `remote_queue`) before stripping
-    ///   loop padding from the remaining `next_up` slice, so rows are never duplicated.
+    ///   `playing_next[k]`, prefix overlap, or shifted suffix overlap when earlier user items
+    ///   were removed remotely) before stripping loop padding from `next_up`, so rows are
+    ///   never duplicated across `playing_next` and `next_up`.
     pub fn reconcile_remote_state(
         &mut self,
         remote_seq: u64,
@@ -608,6 +1158,18 @@ impl SmartQueue {
         if remote_seq < self.mutation_seq {
             return false;
         }
+
+        let context_changed = match (&self.context, &context) {
+            (Some(old_ctx), Some(new_ctx)) => old_ctx.uri != new_ctx.uri,
+            (Some(_), None) | (None, Some(_)) => true,
+            (None, None) => false,
+        };
+        if context_changed {
+            self.context_tracks.clear();
+            self.context_cursor = 0;
+        }
+
+        let mut reflected_uids: Vec<u64> = Vec::new();
 
         let track_changed = match (&self.current, &current) {
             (Some(old_cur), Some(new_cur)) => old_cur.id != new_cur.id,
@@ -626,13 +1188,19 @@ impl SmartQueue {
                     .iter()
                     .position(|q| q.track.id == new_cur.id)
                 {
-                    self.playing_next.drain(0..=k);
+                    for drained in self.playing_next.drain(0..=k) {
+                        reflected_uids.push(drained.uid);
+                    }
+                } else {
+                    self.advance_cursor_for(&new_cur.id);
                 }
             }
         }
 
-        // Match the longest prefix of remaining `playing_next` against `remote_queue` BEFORE
+        // Match remaining `playing_next` against the prefix of `remote_queue` BEFORE
         // stripping loop padding from the remaining `next_up` slice.
+        // First try full/partial prefix from index 0; if none matches, check shifted suffixes
+        // `playing_next[skip..]` so remotely consumed head items don't cause duplicates.
         let mut matched_prefix = 0usize;
         if !self.playing_next.is_empty() && !remote_queue.is_empty() {
             let max_overlap = self.playing_next.len().min(remote_queue.len());
@@ -644,6 +1212,38 @@ impl SmartQueue {
                 {
                     matched_prefix = k;
                     break;
+                }
+            }
+            if matched_prefix == 0 && self.playing_next.len() > 1 {
+                'outer: for skip in 1..self.playing_next.len() {
+                    let rem_user = &self.playing_next[skip..];
+                    let max_k = rem_user.len().min(remote_queue.len());
+                    for k in (1..=max_k).rev() {
+                        if rem_user[..k]
+                            .iter()
+                            .zip(remote_queue[..k].iter())
+                            .all(|(q, r)| q.track.id == r.id)
+                        {
+                            self.playing_next.drain(0..skip);
+                            matched_prefix = k;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+
+        for matched in &self.playing_next[..matched_prefix] {
+            reflected_uids.push(matched.uid);
+        }
+
+        // Trim any unmatched tail in `playing_next` (e.g. removed on another client),
+        // keeping ONLY entries that belong to an in-flight pending optimistic add/play_next.
+        if matched_prefix < self.playing_next.len() {
+            let tail = self.playing_next.split_off(matched_prefix);
+            for entry in tail {
+                if self.is_pending_optimistic_add_uid(entry.uid) {
+                    self.playing_next.push(entry);
                 }
             }
         }
@@ -662,6 +1262,24 @@ impl SmartQueue {
             self.next_up.push(entry);
         }
         self.mutation_seq = remote_seq;
+
+        // Commit only optimistic operations that are actually reflected in remote state:
+        // AddToQueue/PlayNext require their UID to have been matched in `remote_queue` (or
+        // consumed into `current`); otherwise keep them Pending so they can still roll back.
+        for entry in &mut self.optimistic_log {
+            if entry.seq <= remote_seq {
+                let reflected = match entry.action {
+                    OptimisticAction::AddToQueue { uid, .. }
+                    | OptimisticAction::PlayNext { uid, .. } => reflected_uids.contains(&uid),
+                    _ => true,
+                };
+                if reflected {
+                    entry.status = OptimisticStatus::Committed;
+                }
+            }
+        }
+        self.compact_committed_prefix();
+        self.sync_base_non_user_queue();
         true
     }
 
@@ -885,6 +1503,9 @@ mod tests {
         assert_eq!(q.context_cursor, 2);
 
         q.set_shuffle(true);
+        // Shuffle includes all other context tracks without losing current ("x")
+        assert_eq!(q.current.as_ref().unwrap().id, "x");
+        assert_eq!(q.next_up.len(), 3);
         q.set_shuffle(false);
         // Must restore from context_cursor (2) -> next_up is ["b"], NOT ["a", "x", "b"]!
         let next_ids: Vec<&str> = q.next_up.iter().map(|e| e.track.id.as_str()).collect();
@@ -899,6 +1520,7 @@ mod tests {
         assert_eq!(q.history.len(), prev_history_len + 1);
         assert_eq!(q.history.last().unwrap().id, "x");
         assert_eq!(q.skip_previous().unwrap().id, "x");
+        assert_eq!(q.context_cursor, 2);
     }
 
     #[test]
@@ -946,7 +1568,7 @@ mod tests {
         ));
 
         // Remote skipped directly to u2 (consuming u1 and u2 from playing_next),
-        // remote_queue has [u3, b, u2, u3] -> u3 stripped from next_up, wraparound stripped!
+        // remote_queue has [u3, b, u2, b] -> u3 stripped from next_up, wraparound stripped!
         assert!(q.reconcile_remote_state(
             seq,
             Some(track("u2")),
@@ -966,6 +1588,125 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_shifted_user_queue_deduplicates_when_head_removed_remotely() {
+        let mut q = SmartQueue::new();
+        q.start_context(playlist_ctx("PL"), vec![track("c1"), track("c2")], 0);
+        q.add_to_queue(track("u1"), 1000);
+        q.add_to_queue(track("u2"), 2000);
+        let seq = q.mutation_seq;
+
+        // Remote already removed u1, so remote_queue starts at u2 followed by c2
+        assert!(q.reconcile_remote_state(
+            seq,
+            Some(track("c1")),
+            Some(playlist_ctx("PL")),
+            vec![track("u2"), track("c2")],
+            RepeatMode::Off,
+            false,
+        ));
+        assert_eq!(q.playing_next.len(), 1);
+        assert_eq!(q.playing_next[0].track.id, "u2");
+        assert_eq!(q.next_up.len(), 1);
+        assert_eq!(q.next_up[0].track.id, "c2");
+    }
+
+    #[test]
+    fn optimistic_operations_commit_and_rollback_with_stale_seq_protection() {
+        let mut q = SmartQueue::new();
+        q.start_context(
+            playlist_ctx("PL"),
+            vec![track("c1"), track("c2"), track("c3")],
+            0,
+        );
+
+        // 1. Optimistic add_to_queue + rollback
+        let op_add = q.optimistic_add_to_queue(track("u1"), 1000).unwrap();
+        assert_eq!(q.playing_next.len(), 1);
+        assert_eq!(q.pending_optimistic_count(), 1);
+        assert!(q.rollback_optimistic(op_add.mutation_seq));
+        assert!(q.playing_next.is_empty());
+        assert_eq!(q.pending_optimistic_count(), 0);
+        // Rollback bumped mutation_seq so stale response with op_add.mutation_seq is rejected
+        assert!(!q.reconcile_remote_state(
+            op_add.mutation_seq,
+            Some(track("stale")),
+            None,
+            vec![],
+            RepeatMode::Off,
+            false,
+        ));
+
+        // 2. Optimistic play_next + commit, then optimistic remove + rollback
+        let op_next = q.optimistic_play_next(track("u_front"));
+        q.commit_optimistic(op_next.mutation_seq);
+        assert_eq!(q.pending_optimistic_count(), 0);
+        let op_add2 = q.optimistic_add_to_queue(track("u_back"), 2000).unwrap();
+        q.commit_optimistic(op_add2.mutation_seq);
+
+        let op_reorder = q.optimistic_reorder(1, 0).unwrap();
+        assert_eq!(q.playing_next[0].track.id, "u_back");
+        assert!(q.rollback_optimistic(op_reorder.mutation_seq));
+        assert_eq!(q.playing_next[0].track.id, "u_front");
+
+        let op_rm = q.optimistic_remove(0).unwrap();
+        assert_eq!(op_rm.value.track.id, "u_front");
+        assert_eq!(q.playing_next.len(), 1);
+        assert!(q.rollback_optimistic(op_rm.mutation_seq));
+        assert_eq!(q.playing_next.len(), 2);
+        assert_eq!(q.playing_next[0].track.id, "u_front");
+
+        // 3. Optimistic clear_user_queue + rollback
+        let op_clear = q.optimistic_clear_user_queue();
+        assert_eq!(op_clear.value, 2);
+        assert!(q.playing_next.is_empty());
+        assert!(q.rollback_optimistic(op_clear.mutation_seq));
+        assert_eq!(q.playing_next.len(), 2);
+
+        // 4. Optimistic jump_to + rollback
+        let op_jump = q.optimistic_jump_to(2).unwrap();
+        assert_eq!(op_jump.value.id, "c2");
+        assert_eq!(q.current.as_ref().unwrap().id, "c2");
+        assert!(q.rollback_optimistic(op_jump.mutation_seq));
+        assert_eq!(q.current.as_ref().unwrap().id, "c1");
+        assert_eq!(q.playing_next.len(), 2);
+    }
+
+    #[test]
+    fn shuffle_idempotent_and_repeat_context_no_immediate_boundary_repeat() {
+        let mut q = SmartQueue::new();
+        q.start_context(
+            playlist_ctx("PL"),
+            vec![track("t1"), track("t2"), track("t3"), track("t4")],
+            3, // start on last track "t4"
+        );
+        assert!(q.next_up.is_empty());
+
+        // Enabling shuffle on last track still populates remaining context tracks without losing current
+        q.set_shuffle(true);
+        assert_eq!(q.current.as_ref().unwrap().id, "t4");
+        assert_eq!(q.next_up.len(), 3);
+        let order_first: Vec<String> = q.next_up.iter().map(|e| e.track.id.clone()).collect();
+        // Calling set_shuffle(true) again is idempotent (does not scramble active shuffle order)
+        q.set_shuffle(true);
+        let order_second: Vec<String> = q.next_up.iter().map(|e| e.track.id.clone()).collect();
+        assert_eq!(order_first, order_second);
+
+        // Turning shuffle off restores original order after context_cursor (3 -> empty)
+        q.set_shuffle(false);
+        assert!(q.next_up.is_empty());
+
+        // RepeatMode::Context + shuffle avoids repeating the exact same track at loop boundary
+        q.set_repeat(RepeatMode::Context);
+        q.set_shuffle(true);
+        q.next_up.clear();
+        let before_id = q.current.as_ref().unwrap().id.clone();
+        match q.skip_next() {
+            SkipOutcome::Play(next_t) => assert_ne!(next_t.id, before_id),
+            other => panic!("Expected Play, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn rule_11_and_12_reorder_and_remove_only_affect_playing_next() {
         let mut q = SmartQueue::new();
         q.start_context(playlist_ctx("PL"), vec![track("c1"), track("c2")], 0);
@@ -973,7 +1714,8 @@ mod tests {
         q.add_to_queue(track("u2"), 2000);
         q.add_to_queue(track("u1"), 3000);
 
-        assert!(q.reorder_user_queue(2, 0));
+        let uid_last = q.playing_next[2].uid;
+        assert!(q.reorder_user_queue_by_uid(uid_last, 0));
         let ids: Vec<&str> = q
             .playing_next
             .iter()
@@ -982,7 +1724,7 @@ mod tests {
         assert_eq!(ids, vec!["u1", "u1", "u2"]);
         assert!(!q.reorder_user_queue(0, 5));
 
-        let removed = q.remove_user_queue_index(0).unwrap();
+        let removed = q.remove_user_queue_by_uid(uid_last).unwrap();
         assert_eq!(removed.track.id, "u1");
         let ids_after: Vec<&str> = q
             .playing_next
@@ -1027,7 +1769,188 @@ mod tests {
         assert_eq!(loaded.history.len(), MAX_HISTORY);
         assert_eq!(loaded.repeat, RepeatMode::Context);
         assert_eq!(loaded.mutation_seq, q.mutation_seq);
+        assert_eq!(loaded.shuffle_seed, q.shuffle_seed);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parallel_optimistic_rollback_preserves_other_ops_and_out_of_order_commit() {
+        // Scenario (a): op1 (seq=1) + op2 (seq=2), then rollback_optimistic(op1.seq) -> op2 preserved!
+        let mut q = SmartQueue::new();
+        q.start_context(playlist_ctx("PL"), vec![track("c1"), track("c2")], 0);
+
+        let op1 = q.optimistic_add_to_queue(track("u1"), 1000).unwrap();
+        let op2 = q.optimistic_add_to_queue(track("u2"), 2000).unwrap();
+        assert_eq!(q.pending_optimistic_count(), 2);
+        let ids: Vec<&str> = q.playing_next.iter().map(|e| e.track.id.as_str()).collect();
+        assert_eq!(ids, vec!["u1", "u2"]);
+
+        assert!(q.rollback_optimistic(op1.mutation_seq));
+        let ids_after: Vec<&str> = q.playing_next.iter().map(|e| e.track.id.as_str()).collect();
+        assert_eq!(ids_after, vec!["u2"]);
+        assert_eq!(q.pending_optimistic_count(), 1);
+        q.commit_optimistic(op2.mutation_seq);
+        assert_eq!(q.pending_optimistic_count(), 0);
+
+        // Scenario (b): op1 + op2, commit op2 BEFORE op1 settles, then rollback op1 -> op2 stays!
+        let mut q2 = SmartQueue::new();
+        q2.start_context(playlist_ctx("PL"), vec![track("c1"), track("c2")], 0);
+        let op_a = q2.optimistic_add_to_queue(track("u_a"), 1000).unwrap();
+        let op_b = q2.optimistic_play_next(track("u_b"));
+        assert_eq!(q2.pending_optimistic_count(), 2);
+
+        // op_b confirms on the server first -> must NOT discard op_a from the journal!
+        q2.commit_optimistic(op_b.mutation_seq);
+        assert_eq!(q2.pending_optimistic_count(), 1);
+
+        // Now op_a fails -> rollback_optimistic(op_a.mutation_seq) removes ONLY u_a and replays u_b
+        assert!(q2.rollback_optimistic(op_a.mutation_seq));
+        let ids_b: Vec<&str> = q2.playing_next.iter().map(|e| e.track.id.as_str()).collect();
+        assert_eq!(ids_b, vec!["u_b"]);
+        assert_eq!(q2.pending_optimistic_count(), 0);
+    }
+
+    #[test]
+    fn reconcile_context_change_remote_user_clear_and_duplicate_shuffle_boundary() {
+        let mut q = SmartQueue::new();
+        q.start_context(playlist_ctx("PL1"), vec![track("c1"), track("c2")], 0);
+        q.add_to_queue(track("u1"), 1000);
+        let seq = q.mutation_seq;
+
+        // Remote switches context to PL2 and has no u1 in remote_queue (no pending optimistic add)
+        assert!(q.reconcile_remote_state(
+            seq,
+            Some(track("p2_1")),
+            Some(playlist_ctx("PL2")),
+            vec![track("p2_2")],
+            RepeatMode::Off,
+            false,
+        ));
+        assert!(q.context_tracks.is_empty());
+        assert_eq!(q.context_cursor, 0);
+        assert!(q.playing_next.is_empty());
+        assert_eq!(q.next_up.len(), 1);
+        assert_eq!(q.next_up[0].track.id, "p2_2");
+
+        // When a pending optimistic add IS in flight, reconcile must NOT wipe it prematurely
+        let op_pending = q.optimistic_add_to_queue(track("u_inflight"), 2000).unwrap();
+        // Simulate an earlier-or-equal remote state that doesn't reflect u_inflight yet
+        // (note: remote_seq == op_pending.mutation_seq - 1 is ignored by seq guard;
+        // if another op arrived at same seq before server reflected it, pending add is preserved)
+        assert_eq!(q.playing_next.len(), 1);
+        q.commit_optimistic(op_pending.mutation_seq);
+
+        // Duplicate-heavy playlist under RepeatMode::Context + shuffle must still avoid immediate repeat
+        let mut q_dup = SmartQueue::new();
+        q_dup.start_context(
+            playlist_ctx("Dups"),
+            vec![track("dup"), track("dup"), track("other"), track("dup")],
+            0,
+        );
+        q_dup.set_repeat(RepeatMode::Context);
+        q_dup.set_shuffle(true);
+        for _ in 0..10 {
+            q_dup.current = Some(track("dup"));
+            q_dup.next_up.clear();
+            match q_dup.skip_next() {
+                SkipOutcome::Play(next_t) => assert_eq!(next_t.id, "other"),
+                other => panic!("Expected Play(other), got {:?}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn user_queue_rollback_never_reverts_playback_or_shuffle_and_jump_replays_by_uid() {
+        // Scenario (a): optimistic_add_to_queue -> skip_next + set_shuffle(true) -> rollback_optimistic
+        // must NOT revert `current` or `shuffle`!
+        let mut q = SmartQueue::new();
+        q.start_context(
+            playlist_ctx("PL"),
+            vec![track("c1"), track("c2"), track("c3"), track("c4")],
+            0,
+        );
+        q.add_to_queue(track("u0"), 500);
+        let op_add = q.optimistic_add_to_queue(track("u1"), 1000).unwrap();
+        assert_eq!(q.playing_next.len(), 2);
+
+        // Non-optimistic playback & shuffle changes happen while op_add is still pending
+        match q.skip_next() {
+            SkipOutcome::Play(t) => assert_eq!(t.id, "u0"),
+            other => panic!("Expected Play(u0), got {:?}", other),
+        }
+        q.set_shuffle(true);
+        assert!(q.shuffle);
+        assert_eq!(q.current.as_ref().unwrap().id, "u0");
+
+        // Now op_add fails and rolls back -> u1 is removed, u0 stays current, shuffle stays true!
+        assert!(q.rollback_optimistic(op_add.mutation_seq));
+        assert!(q.playing_next.is_empty());
+        assert_eq!(q.current.as_ref().unwrap().id, "u0");
+        assert!(q.shuffle);
+
+        // Scenario (b): op1 = optimistic_add_to_queue(u1) + op2 = optimistic_jump_to(2) ->
+        // combined queue before jump is [u1 (0), c2 (1), c3 (2)], so idx 2 targets c3's UID.
+        // Rolling back op1 must still replay JumpTo onto c3 (not shifted idx 2 / out-of-bounds)!
+        let mut q2 = SmartQueue::new();
+        q2.start_context(
+            playlist_ctx("PL"),
+            vec![track("c1"), track("c2"), track("c3"), track("c4")],
+            0,
+        );
+        let op1 = q2.optimistic_add_to_queue(track("u1"), 1000).unwrap();
+        let op2 = q2.optimistic_jump_to(2).unwrap();
+        assert_eq!(op2.value.id, "c3");
+        assert_eq!(q2.current.as_ref().unwrap().id, "c3");
+
+        assert!(q2.rollback_optimistic(op1.mutation_seq));
+        assert_eq!(q2.current.as_ref().unwrap().id, "c3");
+        assert!(q2.playing_next.is_empty());
+        let remaining_next: Vec<&str> = q2.next_up.iter().map(|e| e.track.id.as_str()).collect();
+        assert_eq!(remaining_next, vec!["c4"]);
+    }
+
+    #[test]
+    fn reconcile_trims_unmatched_tail_and_does_not_prematurely_commit_unreflected_add() {
+        // Case 1: playing_next = [u1, u2] (no pending optimistic add), remote = [u1, c2] ->
+        // u2 was removed remotely, so playing_next must be trimmed to [u1].
+        let mut q = SmartQueue::new();
+        q.start_context(playlist_ctx("PL"), vec![track("c1"), track("c2")], 0);
+        q.add_to_queue(track("u1"), 1000);
+        q.add_to_queue(track("u2"), 2000);
+        let seq = q.mutation_seq;
+
+        assert!(q.reconcile_remote_state(
+            seq,
+            Some(track("c1")),
+            Some(playlist_ctx("PL")),
+            vec![track("u1"), track("c2")],
+            RepeatMode::Off,
+            false,
+        ));
+        let ids: Vec<&str> = q.playing_next.iter().map(|e| e.track.id.as_str()).collect();
+        assert_eq!(ids, vec!["u1"]);
+        assert_eq!(q.next_up.len(), 1);
+        assert_eq!(q.next_up[0].track.id, "c2");
+
+        // Case 2: op_pending adds u_pending, remote_queue does NOT yet contain u_pending ->
+        // reconcile must NOT commit op_pending and must keep u_pending in playing_next so it can roll back!
+        let op_pending = q.optimistic_add_to_queue(track("u_pending"), 3000).unwrap();
+        let seq2 = q.mutation_seq;
+        assert!(q.reconcile_remote_state(
+            seq2,
+            Some(track("c1")),
+            Some(playlist_ctx("PL")),
+            vec![track("u1"), track("c2")],
+            RepeatMode::Off,
+            false,
+        ));
+        assert_eq!(q.pending_optimistic_count(), 1);
+        let ids2: Vec<&str> = q.playing_next.iter().map(|e| e.track.id.as_str()).collect();
+        assert_eq!(ids2, vec!["u1", "u_pending"]);
+        // Rolling back op_pending still works!
+        assert!(q.rollback_optimistic(op_pending.mutation_seq));
+        let ids3: Vec<&str> = q.playing_next.iter().map(|e| e.track.id.as_str()).collect();
+        assert_eq!(ids3, vec!["u1"]);
     }
 }

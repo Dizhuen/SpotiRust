@@ -1,5 +1,13 @@
-//! SHA-256 disk cache for lyrics with separate positive (30-day) and negative (7-day) TTLs,
-//! stale outage fallback (`previously_found`), 512 KB read cap, and 200-file pruning.
+//! SHA-256 disk cache and bounded in-memory hot cache for lyrics.
+//!
+//! Disk cache features:
+//! - Separate positive (30-day) and negative (7-day) TTLs
+//! - Stale outage fallback (`previously_found`)
+//! - 512 KB read cap and 200-file LRU/mtime pruning
+//! - Explicit per-entry invalidation (`invalidate_entry`) and full purge (`clear_cache_dir`)
+//!
+//! In-memory cache (`LyricsMemoryCache`) keeps at most two tracks (active + preloaded next track)
+//! for instant gapless lyrics transitions and deterministic invalidation on track changes.
 
 use crate::LyricsQuery;
 use spotirust_core::crypto::sha256_hex;
@@ -33,6 +41,137 @@ pub enum CacheLookup {
     Miss,
 }
 
+/// Bounded 2-slot in-memory lyrics cache (active track + preloaded next track).
+///
+/// Designed for LG webOS RAM budgets and gapless track transitions:
+/// - `preload(next_track_id, lyrics)` stages the upcoming track's lyrics ahead of time.
+/// - `on_track_changed(new_track_id)` atomically promotes a preloaded hit into the active slot
+///   or invalidates the stale active track so outdated lyrics are never displayed.
+#[derive(Debug, Clone, Default)]
+pub struct LyricsMemoryCache {
+    active: Option<(String, Option<Lyrics>)>,
+    preloaded: Option<(String, Option<Lyrics>)>,
+}
+
+impl LyricsMemoryCache {
+    pub fn new() -> Self {
+        Self {
+            active: None,
+            preloaded: None,
+        }
+    }
+
+    /// Sets the active track's lyrics (or `None` to record a negative lookup).
+    pub fn set_active(&mut self, track_id: impl Into<String>, lyrics: Option<Lyrics>) {
+        let id = track_id.into();
+        if self.preloaded.as_ref().map(|(k, _)| k.as_str()) == Some(id.as_str()) {
+            self.preloaded = None;
+        }
+        self.active = Some((id, lyrics));
+    }
+
+    /// Preloads lyrics (or a negative result) for an upcoming track without disturbing the active track.
+    pub fn preload(&mut self, track_id: impl Into<String>, lyrics: Option<Lyrics>) {
+        let id = track_id.into();
+        if self.active.as_ref().map(|(k, _)| k.as_str()) == Some(id.as_str()) {
+            self.active = Some((id, lyrics));
+            return;
+        }
+        self.preloaded = Some((id, lyrics));
+    }
+
+    /// Returns the track ID currently held in the active slot, if any.
+    pub fn active_track_id(&self) -> Option<&str> {
+        self.active.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    /// Returns the currently active lyrics, if present and positive.
+    pub fn active_lyrics(&self) -> Option<&Lyrics> {
+        self.active.as_ref().and_then(|(_, l)| l.as_ref())
+    }
+
+    /// Returns the track ID currently staged in the preloaded slot, if any.
+    pub fn preloaded_track_id(&self) -> Option<&str> {
+        self.preloaded.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    /// Returns the preloaded lyrics, if present and positive.
+    pub fn preloaded_lyrics(&self) -> Option<&Lyrics> {
+        self.preloaded.as_ref().and_then(|(_, l)| l.as_ref())
+    }
+
+    /// Returns `true` if `track_id` is staged in the preloaded slot.
+    pub fn has_preloaded(&self, track_id: &str) -> bool {
+        self.preloaded_track_id() == Some(track_id)
+    }
+
+    /// Returns `true` if `track_id` is cached in either the `active` or `preloaded` slot.
+    pub fn contains_track(&self, track_id: &str) -> bool {
+        self.active_track_id() == Some(track_id) || self.preloaded_track_id() == Some(track_id)
+    }
+
+    /// Alias for [`contains_track`]: returns `true` if `track_id` is in `active` or `preloaded`.
+    pub fn has_cached(&self, track_id: &str) -> bool {
+        self.contains_track(track_id)
+    }
+
+    /// Looks up `track_id` across both `active` and `preloaded` slots without disk/network I/O.
+    ///
+    /// Returns `Some(&Some(lyrics))` on positive hit, `Some(&None)` on cached negative hit,
+    /// or `None` if `track_id` is not present in memory.
+    pub fn get(&self, track_id: &str) -> Option<&Option<Lyrics>> {
+        if let Some((ref id, ref lyrics)) = self.active {
+            if id == track_id {
+                return Some(lyrics);
+            }
+        }
+        if let Some((ref id, ref lyrics)) = self.preloaded {
+            if id == track_id {
+                return Some(lyrics);
+            }
+        }
+        None
+    }
+
+    /// Handles a track change to `new_track_id`.
+    ///
+    /// - If `new_track_id` is already active, returns `Some(active_lyrics.clone())`.
+    /// - If `new_track_id` was preloaded, promotes it into `active` and returns `Some(promoted.clone())`.
+    /// - Otherwise invalidates the stale `active` slot and returns `None` so the caller fetches fresh lyrics.
+    pub fn on_track_changed(&mut self, new_track_id: &str) -> Option<Option<Lyrics>> {
+        if let Some((ref id, ref lyrics)) = self.active {
+            if id == new_track_id {
+                return Some(lyrics.clone());
+            }
+        }
+        if let Some((id, lyrics)) = self.preloaded.take() {
+            if id == new_track_id {
+                let result = lyrics.clone();
+                self.active = Some((id, lyrics));
+                return Some(result);
+            }
+        }
+        self.active = None;
+        None
+    }
+
+    /// Explicitly invalidates `track_id` from active and/or preloaded slots.
+    pub fn invalidate(&mut self, track_id: &str) {
+        if self.active_track_id() == Some(track_id) {
+            self.active = None;
+        }
+        if self.preloaded_track_id() == Some(track_id) {
+            self.preloaded = None;
+        }
+    }
+
+    /// Clears both active and preloaded slots.
+    pub fn clear(&mut self) {
+        self.active = None;
+        self.preloaded = None;
+    }
+}
+
 pub fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -51,6 +190,33 @@ pub fn cache_key(query: &LyricsQuery) -> String {
 
 pub fn cache_path(cache_dir: &Path, query: &LyricsQuery) -> PathBuf {
     cache_dir.join(format!("{}.json", cache_key(query)))
+}
+
+/// Removes a single disk cache entry for `query`, returning `true` if a file was deleted.
+pub fn invalidate_entry(cache_dir: &Path, query: &LyricsQuery) -> bool {
+    let path = cache_path(cache_dir, query);
+    fs::remove_file(path).is_ok()
+}
+
+/// Removes all `.json` and `.tmp` cache files in `cache_dir`, returning the number of deleted files.
+pub fn clear_cache_dir(cache_dir: &Path) -> usize {
+    let entries = match fs::read_dir(cache_dir) {
+        Ok(e) => e,
+        Err(_) => return 0,
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let is_cache_file = p
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("tmp"))
+            .unwrap_or(false);
+        if is_cache_file && fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 struct CacheEntry {

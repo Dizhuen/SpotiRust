@@ -2,6 +2,9 @@
 
 use spotirust_core::error::{Error, Result};
 
+/// Default PCM sample rate in Hz (Spotify native 44.1 kHz stereo s16le).
+pub const DEFAULT_BACKEND_SAMPLE_RATE_HZ: u32 = 44_100;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioQuality {
     Low96,
@@ -52,9 +55,33 @@ pub trait AudioBackend: Send {
     fn is_stalled(&self) -> bool;
     fn stop(&mut self) -> Result<()>;
 
-    /// Feeds decoded PCM/ES bytes to the backend, returning bytes accepted.
+    /// Feeds raw decoded PCM/ES bytes directly to the backend, returning bytes accepted.
+    /// Backends that apply software volume scaling may scale samples on this standalone path.
     fn feed_pcm(&mut self, _pcm: &[u8]) -> Result<usize> {
         Ok(0)
+    }
+
+    /// Feeds PCM bytes that have ALREADY been processed by `AudioEngine`'s DSP pipeline
+    /// (ReplayGain/normalisation, soft-knee limiter, smooth volume ramp, fade envelope).
+    /// Implementations MUST NOT apply volume scaling a second time on this path.
+    fn feed_processed_pcm(&mut self, pcm: &[u8]) -> Result<usize> {
+        self.feed_pcm(pcm)
+    }
+
+    /// Returns `true` when the backend applies software volume scaling inside `feed_pcm`
+    /// (so `AudioEngine` avoids double-scaling when driving the DSP pipeline).
+    fn applies_software_volume(&self) -> bool {
+        false
+    }
+
+    /// Updates the PCM sample rate (e.g. 44100 or 48000 Hz) for accurate timing and hardware setup.
+    fn set_sample_rate(&mut self, _sample_rate: u32) -> Result<()> {
+        Ok(())
+    }
+
+    /// Returns the active PCM sample rate in Hz.
+    fn sample_rate(&self) -> u32 {
+        DEFAULT_BACKEND_SAMPLE_RATE_HZ
     }
 
     /// Immediately discards queued PCM / stream buffers (called on seek to prevent stale audio bleed).
@@ -63,6 +90,26 @@ pub trait AudioBackend: Send {
     /// Returns `true` while the backend is opening the audio output device so stall detection waits.
     fn is_opening_device(&self) -> bool {
         false
+    }
+
+    /// Returns `true` when the hardware pipeline reported end-of-stream (e.g. Starfish EOS).
+    fn is_ended(&self) -> bool {
+        false
+    }
+
+    /// Called when the application loses foreground/audio focus (e.g. LG webOS backgrounding).
+    fn on_focus_lost(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Called when the application regains foreground/audio focus.
+    fn on_focus_gained(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Attempts to recover the underlying audio pipeline after an error, EOS, or resource release.
+    fn recover_pipeline(&mut self) -> Result<()> {
+        Ok(())
     }
 
     /// Human-readable backend identifier for diagnostics.
@@ -99,11 +146,35 @@ impl AudioBackend for Box<dyn AudioBackend> {
     fn feed_pcm(&mut self, pcm: &[u8]) -> Result<usize> {
         (**self).feed_pcm(pcm)
     }
+    fn feed_processed_pcm(&mut self, pcm: &[u8]) -> Result<usize> {
+        (**self).feed_processed_pcm(pcm)
+    }
+    fn applies_software_volume(&self) -> bool {
+        (**self).applies_software_volume()
+    }
+    fn set_sample_rate(&mut self, sample_rate: u32) -> Result<()> {
+        (**self).set_sample_rate(sample_rate)
+    }
+    fn sample_rate(&self) -> u32 {
+        (**self).sample_rate()
+    }
     fn flush_buffers(&mut self) {
         (**self).flush_buffers()
     }
     fn is_opening_device(&self) -> bool {
         (**self).is_opening_device()
+    }
+    fn is_ended(&self) -> bool {
+        (**self).is_ended()
+    }
+    fn on_focus_lost(&mut self) -> Result<()> {
+        (**self).on_focus_lost()
+    }
+    fn on_focus_gained(&mut self) -> Result<()> {
+        (**self).on_focus_gained()
+    }
+    fn recover_pipeline(&mut self) -> Result<()> {
+        (**self).recover_pipeline()
     }
     fn name(&self) -> &'static str {
         (**self).name()
@@ -115,16 +186,25 @@ impl AudioBackend for Box<dyn AudioBackend> {
 pub struct HeadlessAudioBackend {
     pub current_url: Option<String>,
     pub quality: AudioQuality,
+    pub sample_rate: u32,
     pub playing: bool,
     pub position: u32,
     pub volume: f32,
     pub stalled: bool,
     pub opening_device: bool,
-    pub fail_next_load: bool,
+    pub ended: bool,
+    pub focus_lost: bool,
     pub buffered_pcm: Vec<Vec<u8>>,
     pub fed_bytes: usize,
     pub flush_count: u64,
     pub load_count: u64,
+    pub recover_count: u64,
+    #[cfg(test)]
+    pub fail_next_load: bool,
+    #[cfg(test)]
+    pub fail_next_feed: bool,
+    #[cfg(test)]
+    pub max_feed_chunk_bytes: Option<usize>,
 }
 
 impl Default for HeadlessAudioBackend {
@@ -138,21 +218,30 @@ impl HeadlessAudioBackend {
         Self {
             current_url: None,
             quality: AudioQuality::High320,
+            sample_rate: DEFAULT_BACKEND_SAMPLE_RATE_HZ,
             playing: false,
             position: 0,
             volume: 1.0,
             stalled: false,
             opening_device: false,
-            fail_next_load: false,
+            ended: false,
+            focus_lost: false,
             buffered_pcm: Vec::new(),
             fed_bytes: 0,
             flush_count: 0,
             load_count: 0,
+            recover_count: 0,
+            #[cfg(test)]
+            fail_next_load: false,
+            #[cfg(test)]
+            fail_next_feed: false,
+            #[cfg(test)]
+            max_feed_chunk_bytes: None,
         }
     }
 
     pub fn advance_ms(&mut self, delta_ms: u32) {
-        if self.playing && !self.stalled && !self.opening_device {
+        if self.playing && !self.stalled && !self.opening_device && !self.focus_lost {
             self.position = self.position.saturating_add(delta_ms);
         }
     }
@@ -163,6 +252,10 @@ impl HeadlessAudioBackend {
 
     pub fn set_opening_device(&mut self, opening: bool) {
         self.opening_device = opening;
+    }
+
+    pub fn set_ended(&mut self, ended: bool) {
+        self.ended = ended;
     }
 
     pub fn push_pcm_chunk(&mut self, chunk: Vec<u8>) {
@@ -176,6 +269,7 @@ impl HeadlessAudioBackend {
 
 impl AudioBackend for HeadlessAudioBackend {
     fn load_stream(&mut self, url: &str, quality: AudioQuality) -> Result<()> {
+        #[cfg(test)]
         if self.fail_next_load {
             self.fail_next_load = false;
             return Err(Error::Audio("Simulated load_stream failure".into()));
@@ -188,6 +282,7 @@ impl AudioBackend for HeadlessAudioBackend {
         self.quality = quality;
         self.position = 0;
         self.stalled = false;
+        self.ended = false;
         self.load_count += 1;
         Ok(())
     }
@@ -209,6 +304,7 @@ impl AudioBackend for HeadlessAudioBackend {
         self.flush_buffers();
         self.position = position_ms;
         self.stalled = false;
+        self.ended = false;
         Ok(())
     }
 
@@ -234,14 +330,42 @@ impl AudioBackend for HeadlessAudioBackend {
         self.playing = false;
         self.position = 0;
         self.stalled = false;
+        self.ended = false;
         self.buffered_pcm.clear();
         Ok(())
     }
 
     fn feed_pcm(&mut self, pcm: &[u8]) -> Result<usize> {
-        self.fed_bytes += pcm.len();
-        self.buffered_pcm.push(pcm.to_vec());
-        Ok(pcm.len())
+        #[cfg(test)]
+        if self.fail_next_feed {
+            self.fail_next_feed = false;
+            return Err(Error::Audio("Simulated feed_pcm failure".into()));
+        }
+        #[cfg(test)]
+        let accept = match self.max_feed_chunk_bytes {
+            Some(limit) => pcm.len().min(limit),
+            None => pcm.len(),
+        };
+        #[cfg(not(test))]
+        let accept = pcm.len();
+
+        if accept > 0 {
+            self.fed_bytes += accept;
+            self.buffered_pcm.push(pcm[..accept].to_vec());
+        }
+        Ok(accept)
+    }
+
+    fn set_sample_rate(&mut self, sample_rate: u32) -> Result<()> {
+        if sample_rate < 8_000 {
+            return Err(Error::InvalidInput("Sample rate must be >= 8000 Hz".into()));
+        }
+        self.sample_rate = sample_rate;
+        Ok(())
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
     }
 
     fn flush_buffers(&mut self) {
@@ -251,6 +375,28 @@ impl AudioBackend for HeadlessAudioBackend {
 
     fn is_opening_device(&self) -> bool {
         self.opening_device
+    }
+
+    fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    fn on_focus_lost(&mut self) -> Result<()> {
+        self.focus_lost = true;
+        self.playing = false;
+        Ok(())
+    }
+
+    fn on_focus_gained(&mut self) -> Result<()> {
+        self.focus_lost = false;
+        Ok(())
+    }
+
+    fn recover_pipeline(&mut self) -> Result<()> {
+        self.stalled = false;
+        self.ended = false;
+        self.recover_count += 1;
+        Ok(())
     }
 
     fn name(&self) -> &'static str {

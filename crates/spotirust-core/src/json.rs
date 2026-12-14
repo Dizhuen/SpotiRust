@@ -386,8 +386,8 @@ impl<'a> Parser<'a> {
                     }
                     _ => {
                         return Err(Error::Decode(format!(
-                            "JSON invalid escape '\\{}' at {}",
-                            esc as char, self.pos
+                            "JSON invalid escape 0x{:02x} at {}",
+                            esc, self.pos
                         )));
                     }
                 }
@@ -412,10 +412,24 @@ impl<'a> Parser<'a> {
         if self.pos + 4 > self.bytes.len() {
             return Err(Error::Decode("JSON short \\uXXXX escape".into()));
         }
-        let hex = &self.src[self.pos..self.pos + 4];
+        let slice = &self.bytes[self.pos..self.pos + 4];
+        let mut val = 0u16;
+        for &b in slice {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => {
+                    return Err(Error::Decode(format!(
+                        "JSON bad \\uXXXX hex byte 0x{:02x} at {}",
+                        b, self.pos
+                    )));
+                }
+            };
+            val = (val << 4) | digit;
+        }
         self.pos += 4;
-        u16::from_str_radix(hex, 16)
-            .map_err(|_| Error::Decode(format!("JSON bad hex '{}'", hex)))
+        Ok(val)
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue> {
@@ -552,5 +566,8 @@ mod tests {
         assert!(JsonValue::parse("[1,2,]").is_err());
         assert!(JsonValue::parse("true false").is_err());
         assert!(JsonValue::parse("{\"a\": -}").is_err());
+        // Multi-byte UTF-8 inside \uXXXX must return Err without panicking on char boundary
+        assert!(JsonValue::parse("\"\\uПривет\"").is_err());
+        assert!(JsonValue::parse("\"\\u00Привет\"").is_err());
     }
 }

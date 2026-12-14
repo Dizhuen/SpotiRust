@@ -644,20 +644,17 @@ impl SdlContext {
         unsafe {
             if fullscreen || is_webos_runtime() {
                 for (k, v) in [
-                    ("EGL_PLATFORM", "wayland"),
-                    ("XDG_RUNTIME_DIR", "/tmp/xdg"),
-                    ("XKB_CONFIG_ROOT", "/usr/share/X11/xkb"),
-                    ("WAYLAND_DISPLAY", "wayland-0"),
+                    (b"EGL_PLATFORM\0".as_ptr(), b"wayland\0".as_ptr()),
+                    (b"XDG_RUNTIME_DIR\0".as_ptr(), b"/tmp/xdg\0".as_ptr()),
+                    (b"XKB_CONFIG_ROOT\0".as_ptr(), b"/usr/share/X11/xkb\0".as_ptr()),
+                    (b"WAYLAND_DISPLAY\0".as_ptr(), b"wayland-0\0".as_ptr()),
                 ] {
-                    let ck = CString::new(k).unwrap();
-                    let cv = CString::new(v).unwrap();
-                    setenv(ck.as_ptr(), cv.as_ptr(), 0);
+                    setenv(k as *const c_char, v as *const c_char, 0);
                 }
             }
             let mut handle = std::ptr::null_mut();
-            for lib in ["libSDL2-2.0.so.0", "libSDL2.so"] {
-                let c_lib = CString::new(lib).unwrap();
-                handle = dlopen(c_lib.as_ptr(), 1);
+            for lib in [b"libSDL2-2.0.so.0\0".as_ptr(), b"libSDL2.so\0".as_ptr()] {
+                handle = dlopen(lib as *const c_char, 1);
                 if !handle.is_null() {
                     break;
                 }
@@ -666,9 +663,8 @@ impl SdlContext {
                 return Err(Error::Io("libSDL2-2.0.so.0 not found".into()));
             }
             macro_rules! sym {
-                ($name:expr, $ty:ty) => {{
-                    let cs = CString::new($name).unwrap();
-                    let p = dlsym(handle, cs.as_ptr());
+                ($name:literal, $ty:ty) => {{
+                    let p = dlsym(handle, concat!($name, "\0").as_ptr() as *const c_char);
                     if p.is_null() {
                         dlclose(handle);
                         return Err(Error::Io(format!("Missing SDL2 symbol {}", $name)));
@@ -677,9 +673,8 @@ impl SdlContext {
                 }};
             }
             macro_rules! opt_sym {
-                ($name:expr, $ty:ty) => {{
-                    let cs = CString::new($name).unwrap();
-                    let p = dlsym(handle, cs.as_ptr());
+                ($name:literal, $ty:ty) => {{
+                    let p = dlsym(handle, concat!($name, "\0").as_ptr() as *const c_char);
                     if p.is_null() {
                         None
                     } else {
@@ -724,12 +719,10 @@ impl SdlContext {
             );
 
             for (k, v) in [
-                ("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true"),
-                ("SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT", "true"),
+                (b"SDL_WEBOS_ACCESS_POLICY_KEYS_BACK\0".as_ptr(), b"true\0".as_ptr()),
+                (b"SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT\0".as_ptr(), b"true\0".as_ptr()),
             ] {
-                let ck = CString::new(k).unwrap();
-                let cv = CString::new(v).unwrap();
-                set_hint(ck.as_ptr(), cv.as_ptr());
+                set_hint(k as *const c_char, v as *const c_char);
             }
 
             if sdl_init(0x20) != 0 {
@@ -745,9 +738,13 @@ impl SdlContext {
             gl_set_attr(17, 2);
             gl_set_attr(18, 0);
 
-            let c_title = CString::new(title).unwrap_or_else(|_| CString::new("SpotiRust").unwrap());
+            let c_title_owned = CString::new(title).ok();
+            let c_title_ptr = match &c_title_owned {
+                Some(cs) => cs.as_ptr(),
+                None => b"SpotiRust\0".as_ptr() as *const c_char,
+            };
             let flags = 0x02 | 0x04 | if fullscreen { 0x01 } else { 0 };
-            let window = create_window(c_title.as_ptr(), 0x1FFF_0000, 0x1FFF_0000, width, height, flags);
+            let window = create_window(c_title_ptr, 0x1FFF_0000, 0x1FFF_0000, width, height, flags);
             if window.is_null() {
                 quit_fn();
                 dlclose(handle);
@@ -923,9 +920,8 @@ impl Gles2Context {
     fn try_init() -> Result<Self> {
         unsafe {
             let mut handle = std::ptr::null_mut();
-            for name in ["libGLESv2.so.2", "libGLESv2.so"] {
-                let c = CString::new(name).unwrap();
-                handle = dlopen(c.as_ptr(), 1);
+            for name in [b"libGLESv2.so.2\0".as_ptr(), b"libGLESv2.so\0".as_ptr()] {
+                handle = dlopen(name as *const c_char, 1);
                 if !handle.is_null() {
                     break;
                 }
@@ -934,9 +930,8 @@ impl Gles2Context {
                 return Err(Error::Io("libGLESv2.so.2 not found".into()));
             }
             macro_rules! sym {
-                ($n:expr, $t:ty) => {{
-                    let cs = CString::new($n).unwrap();
-                    let p = dlsym(handle, cs.as_ptr());
+                ($n:literal, $t:ty) => {{
+                    let p = dlsym(handle, concat!($n, "\0").as_ptr() as *const c_char);
                     if p.is_null() {
                         dlclose(handle);
                         return Err(Error::Io(format!("Missing GL symbol {}", $n)));
@@ -945,9 +940,8 @@ impl Gles2Context {
                 }};
             }
             macro_rules! opt_sym {
-                ($n:expr, $t:ty) => {{
-                    let cs = CString::new($n).unwrap();
-                    let p = dlsym(handle, cs.as_ptr());
+                ($n:literal, $t:ty) => {{
+                    let p = dlsym(handle, concat!($n, "\0").as_ptr() as *const c_char);
                     if p.is_null() {
                         None
                     } else {
@@ -978,13 +972,15 @@ impl Gles2Context {
             let gl_use_program = sym!("glUseProgram", unsafe extern "C" fn(c_uint));
             let gl_uniform1i = sym!("glUniform1i", unsafe extern "C" fn(c_int, c_int));
 
-            let c_apos = CString::new("a_pos").unwrap();
-            let c_auv = CString::new("a_uv").unwrap();
-            let c_acol = CString::new("a_col").unwrap();
+            let c_apos = b"a_pos\0".as_ptr() as *const c_char;
+            let c_auv = b"a_uv\0".as_ptr() as *const c_char;
+            let c_acol = b"a_col\0".as_ptr() as *const c_char;
 
-            let compile_prog = |vs_s: &str, fs_s: &str, has_col: bool| -> c_uint {
-                let vs_c = CString::new(vs_s).unwrap();
-                let fs_c = CString::new(fs_s).unwrap();
+            let compile_prog = |vs_s: &str, fs_s: &str, has_col: bool| -> Result<c_uint> {
+                let vs_c = CString::new(vs_s)
+                    .map_err(|_| Error::Io("vertex shader contains NUL byte".into()))?;
+                let fs_c = CString::new(fs_s)
+                    .map_err(|_| Error::Io("fragment shader contains NUL byte".into()))?;
                 let vs = gl_create_shader(0x8B31);
                 let vp = vs_c.as_ptr();
                 gl_shader_src(vs, 1, &vp, std::ptr::null());
@@ -996,28 +992,28 @@ impl Gles2Context {
                 let p = gl_create_prog();
                 gl_attach(p, vs);
                 gl_attach(p, fs);
-                gl_bind_attr(p, 0, c_apos.as_ptr());
-                gl_bind_attr(p, 1, c_auv.as_ptr());
+                gl_bind_attr(p, 0, c_apos);
+                gl_bind_attr(p, 1, c_auv);
                 if has_col {
-                    gl_bind_attr(p, 2, c_acol.as_ptr());
+                    gl_bind_attr(p, 2, c_acol);
                 }
                 gl_link(p);
                 if let Some(del) = gl_delete_shader {
                     del(vs);
                     del(fs);
                 }
-                p
+                Ok(p)
             };
 
-            let solid_prog = compile_prog(shaders::TEX_BATCH_VS, shaders::SOLID_FS, true);
-            let alpha_prog = compile_prog(shaders::TEX_BATCH_VS, shaders::ALPHA_TEX_FS, true);
-            let rgba_prog = compile_prog(shaders::TEX_BATCH_VS, shaders::RGBA_TEX_FS, true);
-            let rect_prog = compile_prog(shaders::SDF_RECT_VS, shaders::SDF_RECT_FS, false);
-            let tex_prog = compile_prog(shaders::SDF_RECT_VS, shaders::ROUNDED_TEX_FS, false);
+            let solid_prog = compile_prog(shaders::TEX_BATCH_VS, shaders::SOLID_FS, true)?;
+            let alpha_prog = compile_prog(shaders::TEX_BATCH_VS, shaders::ALPHA_TEX_FS, true)?;
+            let rgba_prog = compile_prog(shaders::TEX_BATCH_VS, shaders::RGBA_TEX_FS, true)?;
+            let rect_prog = compile_prog(shaders::SDF_RECT_VS, shaders::SDF_RECT_FS, false)?;
+            let tex_prog = compile_prog(shaders::SDF_RECT_VS, shaders::ROUNDED_TEX_FS, false)?;
 
             macro_rules! uni {
-                ($p:expr, $n:expr) => {
-                    gl_get_uni($p, CString::new($n).unwrap().as_ptr())
+                ($p:expr, $n:literal) => {
+                    gl_get_uni($p, concat!($n, "\0").as_ptr() as *const c_char)
                 };
             }
 

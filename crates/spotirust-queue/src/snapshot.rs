@@ -325,6 +325,10 @@ pub(crate) fn queue_to_json(q: &SmartQueue) -> JsonValue {
             JsonValue::String(q.dedup_window_ms.to_string()),
         ),
         ("next_uid", JsonValue::String(q.next_uid.to_string())),
+        (
+            "shuffle_seed",
+            JsonValue::String(q.shuffle_seed.to_string()),
+        ),
     ])
 }
 
@@ -398,6 +402,11 @@ pub(crate) fn queue_from_json(v: &JsonValue) -> Result<SmartQueue> {
     let stored_uid = v.get("next_uid").and_then(parse_u64_lossless).unwrap_or(1);
     let next_uid = stored_uid.max(max_existing_uid.saturating_add(1));
 
+    let shuffle_seed = v
+        .get("shuffle_seed")
+        .and_then(parse_u64_lossless)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15 ^ mutation_seq.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+
     Ok(SmartQueue {
         playing_next,
         next_up,
@@ -416,7 +425,9 @@ pub(crate) fn queue_from_json(v: &JsonValue) -> Result<SmartQueue> {
         last_add_timestamp_ms: None,
         last_album_add_key: None,
         last_album_add_timestamp_ms: None,
-        shuffle_seed: 0x9e37_79b9_7f4a_7c15 ^ mutation_seq.wrapping_mul(0xbf58_476d_1ce4_e5b9),
+        shuffle_seed,
+        optimistic_base: None,
+        optimistic_log: Vec::new(),
     })
 }
 

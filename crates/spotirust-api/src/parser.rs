@@ -1,14 +1,15 @@
 //! Resilient zero-dependency JSON parsers mapping Spotify Web API payloads
 //! into `spotirust_core::models` types.
 //!
-//! Handles missing/null fields gracefully, filters null playlists in search
+//! Handles missing/null fields gracefully, filters null playlists/episodes in search
 //! results (Spotifast pattern), and supports both classic `track` and 2026
 //! `/playlists/{id}/items` `item` field shapes.
 
 use spotirust_core::json::JsonValue;
 use spotirust_core::models::{
-    AlbumSummary, ArtistSummary, ConnectDevice, ContentKind, ImageRef, PlaybackContext,
-    PlaybackState, PlaylistSummary, RepeatMode, SearchResults, ShowSummary, Track, UserProfile,
+    AlbumSummary, ArtistProfile, ArtistSummary, ConnectDevice, ContentKind, EpisodeSummary,
+    FullSearchResults, ImageRef, PlayHistoryEntry, PlaybackContext, PlaybackState, PlaylistSummary,
+    PositionedItem, RepeatMode, SearchPage, SearchResults, ShowSummary, Track, UserProfile,
 };
 
 fn str_field(val: &JsonValue, key: &str) -> String {
@@ -66,6 +67,47 @@ pub fn parse_artist_summary(val: &JsonValue) -> Option<ArtistSummary> {
     Some(ArtistSummary { id, uri, name })
 }
 
+pub fn parse_artist_profile(val: &JsonValue) -> Option<ArtistProfile> {
+    if matches!(val, JsonValue::Null) {
+        return None;
+    }
+    let name = str_field(val, "name");
+    let id = str_field(val, "id");
+    let uri = str_field(val, "uri");
+    if name.is_empty() && id.is_empty() {
+        return None;
+    }
+    let genres = val
+        .get("genres")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let followers = val
+        .path(&["followers", "total"])
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let popularity = val
+        .get("popularity")
+        .and_then(JsonValue::as_u64)
+        .map(|n| n.min(100) as u8)
+        .unwrap_or(0);
+    Some(ArtistProfile {
+        id,
+        uri,
+        name,
+        images: parse_images(val.get("images")),
+        genres,
+        followers,
+        popularity,
+    })
+}
+
 pub fn parse_artists(val: Option<&JsonValue>) -> Vec<ArtistSummary> {
     let arr = match val.and_then(JsonValue::as_array) {
         Some(a) => a,
@@ -110,16 +152,63 @@ pub fn parse_track(val: &JsonValue) -> Option<Track> {
     if id.is_empty() && name.is_empty() && uri.is_empty() {
         return None;
     }
-    let album = val
-        .get("album")
-        .and_then(parse_album_summary)
-        .unwrap_or_default();
-    let is_playable = val
-        .get("is_playable")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(true);
+    let is_episode = val.get("type").and_then(JsonValue::as_str) == Some("episode")
+        || uri.starts_with("spotify:episode:");
+
+    let (artists, album) = if is_episode {
+        let show = val.get("show");
+        let show_id = show.map(|s| str_field(s, "id")).unwrap_or_default();
+        let show_uri = show.map(|s| str_field(s, "uri")).unwrap_or_default();
+        let show_name = show.map(|s| str_field(s, "name")).unwrap_or_default();
+        let show_publisher = show.map(|s| str_field(s, "publisher")).unwrap_or_default();
+        let total_episodes = show.map(|s| u32_field(s, "total_episodes")).unwrap_or(0);
+        let mut images = parse_images(val.get("images"));
+        if images.is_empty() {
+            images = parse_images(val.path(&["show", "images"]));
+        }
+        let artist_label = if !show_publisher.is_empty() {
+            show_publisher
+        } else {
+            show_name.clone()
+        };
+        let ep_artists = if !artist_label.is_empty() {
+            vec![ArtistSummary {
+                id: show_id.clone(),
+                uri: show_uri.clone(),
+                name: artist_label,
+            }]
+        } else {
+            parse_artists(val.get("artists"))
+        };
+        let ep_album = AlbumSummary {
+            id: show_id,
+            uri: show_uri,
+            name: show_name,
+            release_date: str_field(val, "release_date"),
+            total_tracks: total_episodes,
+            images,
+            artists: Vec::new(),
+        };
+        (ep_artists, ep_album)
+    } else {
+        let album = val
+            .get("album")
+            .and_then(parse_album_summary)
+            .unwrap_or_default();
+        (parse_artists(val.get("artists")), album)
+    };
+
+    let is_local = bool_field(val, "is_local") || uri.starts_with("spotify:local:");
+    let is_playable = if is_local {
+        false
+    } else {
+        val.get("is_playable")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(!id.is_empty() || !uri.is_empty())
+    };
     let preview_url = val
         .get("preview_url")
+        .or_else(|| val.get("audio_preview_url"))
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
         .map(String::from);
@@ -128,7 +217,7 @@ pub fn parse_track(val: &JsonValue) -> Option<Track> {
         id,
         uri,
         name,
-        artists: parse_artists(val.get("artists")),
+        artists,
         album,
         duration_ms: u32_field(val, "duration_ms"),
         explicit: bool_field(val, "explicit"),
@@ -144,14 +233,41 @@ pub fn parse_playlist_track_item(val: &JsonValue) -> Option<Track> {
     if matches!(val, JsonValue::Null) {
         return None;
     }
-    let inner = match val.get("track") {
-        Some(t) if !matches!(t, JsonValue::Null) => t,
-        _ => match val.get("item") {
-            Some(it) if !matches!(it, JsonValue::Null) => it,
+    let wrapper_local = bool_field(val, "is_local");
+    let inner = match val.get("item") {
+        Some(it) if !matches!(it, JsonValue::Null) => it,
+        _ => match val.get("track") {
+            Some(t) if !matches!(t, JsonValue::Null) => t,
             _ => return None,
         },
     };
-    parse_track(inner)
+    let mut track = parse_track(inner)?;
+    if wrapper_local {
+        track.is_playable = false;
+    }
+    Some(track)
+}
+
+/// Parses a playlist page's `items` array while capturing each item's raw 0-based position
+/// (`base_offset + raw_index`) BEFORE filtering `null` or unparseable rows.
+pub fn parse_playlist_tracks_positioned(
+    val: &JsonValue,
+    base_offset: usize,
+) -> Vec<PositionedItem<Track>> {
+    let arr = match val.get("items").and_then(JsonValue::as_array) {
+        Some(a) => a,
+        None => return Vec::new(),
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, entry) in arr.iter().enumerate() {
+        if let Some(track) = parse_playlist_track_item(entry) {
+            out.push(PositionedItem {
+                position: base_offset + idx,
+                item: track,
+            });
+        }
+    }
+    out
 }
 
 pub fn parse_playlist_summary(val: &JsonValue) -> Option<PlaylistSummary> {
@@ -167,14 +283,26 @@ pub fn parse_playlist_summary(val: &JsonValue) -> Option<PlaylistSummary> {
     let owner_name = val
         .path(&["owner", "display_name"])
         .and_then(JsonValue::as_str)
-        .or_else(|| val.path(&["owner", "id"]).and_then(JsonValue::as_str))
-        .unwrap_or("")
-        .to_string();
-    // Support both classic `tracks.total` and 2026 `items.total`
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            val.path(&["owner", "id"])
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|id_str| {
+                    if id_str.eq_ignore_ascii_case("spotify") {
+                        "Spotify".to_string()
+                    } else {
+                        id_str.to_string()
+                    }
+                })
+        })
+        .unwrap_or_default();
+    // Prefer 2026 `items.total` over classic `tracks.total` (Spotifast pattern)
     let total_tracks = val
-        .path(&["tracks", "total"])
+        .path(&["items", "total"])
         .and_then(JsonValue::as_u64)
-        .or_else(|| val.path(&["items", "total"]).and_then(JsonValue::as_u64))
+        .or_else(|| val.path(&["tracks", "total"]).and_then(JsonValue::as_u64))
         .map(|n| n.min(u32::MAX as u64) as u32)
         .unwrap_or(0);
 
@@ -208,6 +336,101 @@ pub fn parse_show_summary(val: &JsonValue) -> Option<ShowSummary> {
         total_episodes: u32_field(val, "total_episodes"),
         images: parse_images(val.get("images")),
     })
+}
+
+pub fn parse_episode_summary(val: &JsonValue) -> Option<EpisodeSummary> {
+    if matches!(val, JsonValue::Null) {
+        return None;
+    }
+    let id = str_field(val, "id");
+    let name = str_field(val, "name");
+    let uri = str_field(val, "uri");
+    if id.is_empty() && name.is_empty() && uri.is_empty() {
+        return None;
+    }
+    let show_name = val
+        .path(&["show", "name"])
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut images = parse_images(val.get("images"));
+    if images.is_empty() {
+        images = parse_images(val.path(&["show", "images"]));
+    }
+    let resume_position_ms = val
+        .path(&["resume_point", "resume_position_ms"])
+        .and_then(JsonValue::as_u64)
+        .map(|n| n.min(u32::MAX as u64) as u32)
+        .unwrap_or(0);
+    let fully_played = val
+        .path(&["resume_point", "fully_played"])
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+
+    Some(EpisodeSummary {
+        id,
+        uri,
+        name,
+        description: str_field(val, "description"),
+        show_name,
+        release_date: str_field(val, "release_date"),
+        duration_ms: u32_field(val, "duration_ms"),
+        resume_position_ms,
+        fully_played,
+        images,
+    })
+}
+
+pub fn parse_playback_context(ctx: &JsonValue) -> Option<PlaybackContext> {
+    if matches!(ctx, JsonValue::Null) {
+        return None;
+    }
+    let uri = str_field(ctx, "uri");
+    if uri.is_empty() {
+        return None;
+    }
+    let kind = match ctx.get("type").and_then(JsonValue::as_str) {
+        Some("album") => ContentKind::Album,
+        Some("playlist") => ContentKind::Playlist,
+        Some("artist") => ContentKind::Artist,
+        Some("show") => ContentKind::Show,
+        Some("episode") => ContentKind::Episode,
+        _ => ContentKind::Track,
+    };
+    Some(PlaybackContext {
+        uri,
+        kind,
+        title: String::new(),
+    })
+}
+
+pub fn parse_play_history_entry(val: &JsonValue) -> Option<PlayHistoryEntry> {
+    if matches!(val, JsonValue::Null) {
+        return None;
+    }
+    let track = val.get("track").and_then(parse_track)?;
+    let played_at = val
+        .get("played_at")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let context = val.get("context").and_then(parse_playback_context);
+    Some(PlayHistoryEntry {
+        track,
+        played_at,
+        context,
+    })
+}
+
+/// Parses a JSON array of booleans returned by `/me/*/contains` endpoints.
+pub fn parse_bool_array(val: &JsonValue) -> Vec<bool> {
+    match val.as_array() {
+        Some(arr) => arr
+            .iter()
+            .map(|v| v.as_bool().unwrap_or(false))
+            .collect(),
+        None => Vec::new(),
+    }
 }
 
 pub fn parse_user_profile(val: &JsonValue) -> UserProfile {
@@ -268,28 +491,7 @@ pub fn parse_playback_state(val: &JsonValue) -> Option<PlaybackState> {
         .get("repeat_state")
         .and_then(JsonValue::as_str)
         .unwrap_or("off");
-    let context = val.get("context").and_then(|ctx| {
-        if matches!(ctx, JsonValue::Null) {
-            return None;
-        }
-        let uri = str_field(ctx, "uri");
-        if uri.is_empty() {
-            return None;
-        }
-        let kind = match ctx.get("type").and_then(JsonValue::as_str) {
-            Some("album") => ContentKind::Album,
-            Some("playlist") => ContentKind::Playlist,
-            Some("artist") => ContentKind::Artist,
-            Some("show") => ContentKind::Show,
-            Some("episode") => ContentKind::Episode,
-            _ => ContentKind::Track,
-        };
-        Some(PlaybackContext {
-            uri,
-            kind,
-            title: String::new(),
-        })
-    });
+    let context = val.get("context").and_then(parse_playback_context);
 
     Some(PlaybackState {
         is_playing: bool_field(val, "is_playing"),
@@ -304,66 +506,74 @@ pub fn parse_playback_state(val: &JsonValue) -> Option<PlaybackState> {
     })
 }
 
-pub fn parse_search_results(query: &str, val: &JsonValue) -> SearchResults {
-    let mut out = SearchResults {
-        query: query.to_string(),
-        ..SearchResults::default()
+/// Parses a paginated search category object (`tracks`, `artists`, `albums`, `playlists`, `shows`, `episodes`).
+pub fn parse_search_page<T, F>(val: Option<&JsonValue>, mut f: F) -> SearchPage<T>
+where
+    F: FnMut(&JsonValue) -> Option<T>,
+{
+    let obj = match val {
+        Some(v) if !matches!(v, JsonValue::Null) => v,
+        _ => return SearchPage::default(),
     };
+    let total = u32_field(obj, "total");
+    let limit = u32_field(obj, "limit");
+    let offset = u32_field(obj, "offset");
+    let next = obj
+        .get("next")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
-    if let Some(tracks_obj) = val.get("tracks") {
-        out.total_tracks = u32_field(tracks_obj, "total");
-        if let Some(arr) = tracks_obj.get("items").and_then(JsonValue::as_array) {
-            for item in arr {
-                if let Some(t) = parse_track(item) {
-                    out.tracks.push(t);
-                }
-            }
-        }
-    }
-
-    if let Some(arr) = val
-        .path(&["artists", "items"])
-        .and_then(JsonValue::as_array)
-    {
+    let mut items = Vec::new();
+    if let Some(arr) = obj.get("items").and_then(JsonValue::as_array) {
         for item in arr {
-            if let Some(a) = parse_artist_summary(item) {
-                out.artists.push(a);
+            if let Some(parsed) = f(item) {
+                items.push(parsed);
             }
         }
     }
 
-    if let Some(arr) = val.path(&["albums", "items"]).and_then(JsonValue::as_array) {
-        for item in arr {
-            if let Some(a) = parse_album_summary(item) {
-                out.albums.push(a);
-            }
-        }
+    SearchPage {
+        items,
+        total,
+        limit,
+        offset,
+        next,
     }
+}
 
+/// Parses all 6 Spotify search categories (`tracks`, `artists`, `albums`, `playlists`, `shows`, `episodes`)
+/// with pagination metadata and null-entry filtering.
+pub fn parse_full_search_results(query: &str, val: &JsonValue) -> FullSearchResults {
+    let tracks = parse_search_page(val.get("tracks"), parse_track);
+    let artists = parse_search_page(val.get("artists"), parse_artist_profile);
+    let albums = parse_search_page(val.get("albums"), parse_album_summary);
     // Spotifast null-playlist filtering: Spotify search routinely emits `null` entries
     // inside `playlists.items`. Filter both explicit JSON nulls and empty shells.
-    if let Some(arr) = val
-        .path(&["playlists", "items"])
-        .and_then(JsonValue::as_array)
-    {
-        for item in arr {
-            if let Some(p) = parse_playlist_summary(item) {
-                if !p.id.is_empty() {
-                    out.playlists.push(p);
-                }
-            }
+    let playlists = parse_search_page(val.get("playlists"), |item| {
+        let p = parse_playlist_summary(item)?;
+        if p.id.is_empty() {
+            None
+        } else {
+            Some(p)
         }
-    }
+    });
+    let shows = parse_search_page(val.get("shows"), parse_show_summary);
+    let episodes = parse_search_page(val.get("episodes"), parse_episode_summary);
 
-    if let Some(arr) = val.path(&["shows", "items"]).and_then(JsonValue::as_array) {
-        for item in arr {
-            if let Some(s) = parse_show_summary(item) {
-                out.shows.push(s);
-            }
-        }
+    FullSearchResults {
+        query: query.to_string(),
+        tracks,
+        artists,
+        albums,
+        playlists,
+        shows,
+        episodes,
     }
+}
 
-    out
+pub fn parse_search_results(query: &str, val: &JsonValue) -> SearchResults {
+    parse_full_search_results(query, val).to_summary()
 }
 
 /// Extracts Spotify error message and optional `reason` (e.g. `"QUOTA_EXCEEDED"`).

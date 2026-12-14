@@ -449,19 +449,40 @@ impl SoftwareRenderer {
     ) {
         if let Some(img) = self.textures.get(&texture_id) {
             let (x0, y0, x1, y1) = self.bounds_i32(x, y, w, h);
+            let r = radius.min(w * 0.5).min(h * 0.5);
+            let cx = x + w * 0.5;
+            let cy = y + h * 0.5;
+            let bx = w * 0.5 - r;
+            let by = h * 0.5 - r;
             for py in y0..y1 {
                 let sy = (((py as f32 + 0.5 - y) / h) * img.height as f32)
                     .clamp(0.0, (img.height - 1) as f32) as usize;
+                let dy = (py as f32 + 0.5 - cy).abs() - by;
                 for px in x0..x1 {
+                    let cov = if r >= 1.0 {
+                        let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                        let d = if dx > 0.0 && dy > 0.0 {
+                            (dx * dx + dy * dy).sqrt() - r
+                        } else {
+                            dx.max(dy) - r
+                        };
+                        (0.5 - d).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    if cov <= 0.0 {
+                        continue;
+                    }
                     let sx = (((px as f32 + 0.5 - x) / w) * img.width as f32)
                         .clamp(0.0, (img.width - 1) as f32) as usize;
                     let idx = (sy * img.width as usize + sx) * 4;
                     if idx + 3 < img.data.len() {
+                        let base_a = ((img.data[idx + 3] as u16 * tint[3] as u16) / 255) as f32;
                         let col = [
                             ((img.data[idx] as u16 * tint[0] as u16) / 255) as u8,
                             ((img.data[idx + 1] as u16 * tint[1] as u16) / 255) as u8,
                             ((img.data[idx + 2] as u16 * tint[2] as u16) / 255) as u8,
-                            ((img.data[idx + 3] as u16 * tint[3] as u16) / 255) as u8,
+                            (base_a * cov).round() as u8,
                         ];
                         self.blend_pixel(fb, px, py, col);
                     }

@@ -8,13 +8,14 @@ use spotirust_core::models::{JamGuest, JamSession, Track};
 use spotirust_core::qr::QrCode;
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 pub const MAX_JAM_GUESTS: usize = 32;
 pub const MAX_JAM_QUEUE: usize = 100;
+const MAX_CONCURRENT_JAM_WORKERS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JamQueueEntry {
@@ -259,13 +260,37 @@ impl JamInviteResponder {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop_flag);
+        struct JamWorkerGuard(Arc<AtomicUsize>);
+        impl Drop for JamWorkerGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
         let worker = thread::spawn(move || {
+            let active_workers = Arc::new(AtomicUsize::new(0));
             while !worker_stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                        handle_jam_http(&mut stream, &manager);
+                        if active_workers.load(Ordering::SeqCst) >= MAX_CONCURRENT_JAM_WORKERS {
+                            send_jam_response(
+                                &mut stream,
+                                503,
+                                "Service Unavailable",
+                                r#"{"error":"Jam server busy"}"#,
+                            );
+                            continue;
+                        }
+                        active_workers.fetch_add(1, Ordering::SeqCst);
+                        let wg = Arc::clone(&active_workers);
+                        let mgr_ref = Arc::clone(&manager);
+                        thread::spawn(move || {
+                            let _guard = JamWorkerGuard(wg);
+                            handle_jam_http(&mut stream, &mgr_ref);
+                        });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -378,6 +403,21 @@ fn send_jam_response(stream: &mut TcpStream, status: u16, status_text: &str, bod
 }
 
 fn extract_name_param(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(json) = JsonValue::parse(trimmed) {
+            if let Some(name) = json
+                .get("name")
+                .or_else(|| json.get("displayName"))
+                .and_then(JsonValue::as_str)
+            {
+                if !name.trim().is_empty() {
+                    return Some(name.trim().to_string());
+                }
+            }
+        }
+        return None;
+    }
     for pair in raw.split('&') {
         if let Some(eq) = pair.find('=') {
             if &pair[..eq] == "name" {
@@ -478,6 +518,28 @@ mod tests {
         assert_eq!(
             parsed.get("displayName").and_then(JsonValue::as_str),
             Some("Dana WebOS")
+        );
+
+        // POST with JSON body {"name": "..."}
+        let json_body = r#"{"name":"Alex TV Guest"}"#;
+        let mut stream2 = TcpStream::connect(addr).unwrap();
+        write!(
+            stream2,
+            "POST /jam/{}/join HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sid,
+            addr,
+            json_body.len(),
+            json_body
+        )
+        .unwrap();
+        let mut resp2 = String::new();
+        stream2.read_to_string(&mut resp2).unwrap();
+        let body2 = resp2.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed2 = JsonValue::parse(body2).unwrap();
+        assert_eq!(parsed2.get("joined").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            parsed2.get("displayName").and_then(JsonValue::as_str),
+            Some("Alex TV Guest")
         );
 
         responder.stop();

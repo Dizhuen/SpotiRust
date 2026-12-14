@@ -422,5 +422,51 @@ mod tests {
         assert_eq!(Lang::Ru.toggle(), Lang::En);
         assert_eq!(strings(Lang::Ru).nav_home, "Главная");
         assert_eq!(strings(Lang::En).nav_home, "Home");
+        assert_eq!(Lang::from_code(""), Lang::Ru);
+        assert_eq!(Lang::from_code("  EN-gb "), Lang::En);
+    }
+
+    #[test]
+    fn test_all_i18n_strings_non_empty() {
+        for lang in [Lang::Ru, Lang::En] {
+            let s = strings(lang);
+            let all = [
+                s.nav_home, s.nav_search, s.nav_library, s.nav_now_playing, s.nav_lyrics,
+                s.nav_queue, s.nav_devices, s.nav_jam, s.nav_radio, s.nav_settings,
+                s.home_greeting_morning, s.home_greeting_day, s.home_greeting_evening,
+                s.home_recently_played, s.home_made_for_you, s.home_your_playlists,
+                s.home_new_releases, s.home_featured, s.home_play_now,
+                s.search_title, s.search_placeholder, s.search_tracks, s.search_artists,
+                s.search_albums, s.search_playlists, s.search_shows, s.search_no_results,
+                s.search_clear, s.search_backspace, s.search_space,
+                s.library_title, s.library_liked_songs, s.library_playlists, s.library_albums,
+                s.library_artists, s.library_podcasts, s.library_empty,
+                s.detail_play, s.detail_shuffle, s.detail_save, s.detail_saved,
+                s.detail_start_radio, s.detail_tracks_count, s.artist_top_tracks,
+                s.artist_albums, s.artist_related, s.artist_follow, s.artist_following,
+                s.player_playing_from, s.player_nothing_playing, s.player_shuffle_on,
+                s.player_shuffle_off, s.player_repeat_off, s.player_repeat_context,
+                s.player_repeat_track, s.player_like_added, s.player_like_removed,
+                s.player_volume, s.player_explicit,
+                s.lyrics_title, s.lyrics_loading, s.lyrics_unavailable,
+                s.lyrics_instrumental, s.lyrics_unsynced_hint,
+                s.queue_title, s.queue_now_playing, s.queue_up_next,
+                s.queue_empty, s.queue_added_toast,
+                s.devices_title, s.devices_current, s.devices_select_hint,
+                s.devices_refresh, s.devices_none, s.devices_local_tv,
+                s.jam_title, s.jam_start, s.jam_leave, s.jam_scan_qr,
+                s.jam_guests, s.jam_allow_volume,
+                s.settings_title, s.settings_account, s.settings_sign_in,
+                s.settings_sign_out, s.settings_language, s.settings_audio_quality,
+                s.settings_normalize_volume, s.settings_autoplay, s.settings_device_name,
+                s.settings_about, s.auth_title, s.auth_scan_qr, s.auth_enter_code,
+                s.auth_waiting, s.auth_expired, s.auth_retry,
+                s.common_on, s.common_off, s.common_loading, s.common_error,
+                s.common_back, s.common_ok,
+            ];
+            for entry in all {
+                assert!(!entry.trim().is_empty(), "empty i18n string for {:?}", lang);
+            }
+        }
     }
 }

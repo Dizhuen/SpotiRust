@@ -2,13 +2,14 @@
 //! - `libNDL_directmedia.so.1` / `libndl-directmedia.so.1` (NDL DirectMedia v1)
 //! - `libstarfish-media-apis.so.1` / `libplayerAPIs.so.1` (StarfishMediaAPIs)
 //!
-//! Supports audio stream load, feed, play, pause, seek, volume, and unload,
-//! with a clean headless no-op fallback for host/CI builds without webOS libs.
+//! Supports audio stream load, feed, play, pause, seek, volume, focus transitions,
+//! pipeline recovery on error/EOS/resource-release, and unload, with a clean headless
+//! fallback for host/CI builds without webOS libs.
 
 use spotirust_core::error::{Error, Result};
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int, c_uint};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -18,6 +19,7 @@ extern "C" {
     fn dlclose(handle: *mut c_void) -> c_int;
 }
 
+#[cfg(unix)]
 const RTLD_LAZY_LOCAL: c_int = 1;
 
 // NDL DirectMedia v1 audio source codes (webOS 3.5)
@@ -26,6 +28,7 @@ pub const NDL_AUDIO_SOURCE_MP3: c_int = 2;
 pub const NDL_AUDIO_SOURCE_AAC: c_int = 3;
 
 // StarfishMediaAPIs event codes (ported from RustTube)
+const SF_EVENT_FRAME_READY: c_int = 0x00;
 const SF_EVENT_ERROR: c_int = 0x12;
 const SF_EVENT_ERROR_TEXT: c_int = 0x13;
 const SF_EVENT_PRELOAD_COMPLETED: c_int = 0x15;
@@ -172,7 +175,7 @@ struct NdlAudioInfo {
 static NDL_RESOURCE_RELEASED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn ndl_resource_released(_kind: *const c_char) {
-    NDL_RESOURCE_RELEASED.store(true, Ordering::Relaxed);
+    NDL_RESOURCE_RELEASED.store(true, Ordering::Release);
 }
 
 pub struct NdlAudioFfi {
@@ -290,7 +293,7 @@ struct NdlAudioSession {
 
 impl NdlAudioSession {
     fn open(ffi: Arc<NdlAudioFfi>, cfg: &AudioStreamConfig) -> Result<Self> {
-        NDL_RESOURCE_RELEASED.store(false, Ordering::Relaxed);
+        NDL_RESOURCE_RELEASED.store(false, Ordering::Release);
         let c_id = CString::new(cfg.app_id.as_str())
             .unwrap_or_else(|_| CString::new("com.spotirust.app").unwrap());
         unsafe {
@@ -321,11 +324,23 @@ impl NdlAudioSession {
         })
     }
 
+    fn is_resource_released(&self) -> bool {
+        !self.audio_open || NDL_RESOURCE_RELEASED.load(Ordering::Acquire)
+    }
+
+    fn set_app_state(&self, state: c_int) {
+        if let Some(set_state) = self.ffi.set_app_state {
+            unsafe {
+                let _ = set_state(state);
+            }
+        }
+    }
+
     fn feed(&self, data: &[u8]) -> Result<bool> {
         if data.is_empty() {
             return Ok(true);
         }
-        if !self.audio_open || NDL_RESOURCE_RELEASED.load(Ordering::Relaxed) {
+        if self.is_resource_released() {
             return Ok(false);
         }
         let rc = unsafe { (self.ffi.audio_play)(data.as_ptr() as *mut c_void, data.len() as c_uint) };
@@ -348,7 +363,9 @@ impl NdlAudioSession {
         }
     }
 
-    fn flush(&self) {
+    /// Flushes NDL audio buffers. Resumes playback ONLY when `resume_after` is true
+    /// (preserving the `Paused` state when seeking while paused).
+    fn flush(&self, resume_after: bool) {
         unsafe {
             if let Some(pause) = self.ffi.audio_pause {
                 let _ = pause();
@@ -356,8 +373,10 @@ impl NdlAudioSession {
             if let Some(flush) = self.ffi.audio_flush {
                 let _ = flush();
             }
-            if let Some(resume) = self.ffi.audio_resume {
-                let _ = resume();
+            if resume_after {
+                if let Some(resume) = self.ffi.audio_resume {
+                    let _ = resume();
+                }
             }
         }
     }
@@ -431,14 +450,49 @@ impl StarfishStatus {
             pts_ns: AtomicI64::new(-1),
         }
     }
+
+    #[cfg(test)]
+    fn reset(&self) {
+        self.loaded.store(0, Ordering::Release);
+        self.unloaded.store(0, Ordering::Release);
+        self.error.store(0, Ordering::Release);
+        self.playing.store(0, Ordering::Release);
+        self.ended.store(0, Ordering::Release);
+        self.resetting.store(0, Ordering::Release);
+        self.pts_ns.store(-1, Ordering::Release);
+    }
 }
 
-static SF_LEGACY_STATUS_PTR: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+/// Legacy StarfishMediaAPIs `Load(const char*, void(*)(int, int64_t, const char*))` has no
+/// `user_data` pointer. We guard this single slot with atomic `compare_exchange` ownership
+/// so a second legacy session cannot clobber an active session's pointer and `Drop` only
+/// releases the slot it owns.
+static SF_LEGACY_STATUS_PTR: AtomicUsize = AtomicUsize::new(0);
+
+fn acquire_legacy_sf_slot(status_ptr: usize) -> bool {
+    SF_LEGACY_STATUS_PTR
+        .compare_exchange(0, status_ptr, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+fn release_legacy_sf_slot(status_ptr: usize) {
+    let _ = SF_LEGACY_STATUS_PTR.compare_exchange(
+        status_ptr,
+        0,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
 
 fn handle_sf_event(status: &StarfishStatus, kind: c_int, value: i64) {
+    // Ignore stale pre-seek frames and EOS callbacks while a seek reset is in flight.
+    if (kind == SF_EVENT_FRAME_READY || kind == SF_EVENT_END_OF_STREAM)
+        && status.resetting.load(Ordering::Acquire) != 0
+    {
+        return;
+    }
     match kind {
-        0x00 => {
+        SF_EVENT_FRAME_READY => {
             status.pts_ns.store(value, Ordering::Release);
         }
         SF_EVENT_ERROR | SF_EVENT_ERROR_TEXT => {
@@ -501,6 +555,7 @@ pub struct StarfishAudioFfi {
     dtor_str_modern: Option<unsafe extern "C" fn(*mut ModernStdString)>,
     dtor_str_legacy: Option<unsafe extern "C" fn(*mut LegacyStdString)>,
     notify_foreground: unsafe extern "C" fn(*mut c_void) -> bool,
+    notify_background: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
     play: unsafe extern "C" fn(*mut c_void) -> bool,
     pause: unsafe extern "C" fn(*mut c_void) -> bool,
     unload: unsafe extern "C" fn(*mut c_void) -> bool,
@@ -634,6 +689,10 @@ impl StarfishAudioFfi {
                     unsafe extern "C" fn(*mut LegacyStdString)
                 ),
                 notify_foreground,
+                notify_background: opt_sym!(
+                    "_ZN17StarfishMediaAPIs16notifyBackgroundEv",
+                    unsafe extern "C" fn(*mut c_void) -> bool
+                ),
                 play,
                 pause,
                 unload,
@@ -710,6 +769,7 @@ struct StarfishAudioSession {
     sf: Arc<StarfishAudioFfi>,
     storage: Box<StarfishStorage>,
     status: Box<StarfishStatus>,
+    owns_legacy_slot: bool,
 }
 
 impl StarfishAudioSession {
@@ -728,19 +788,30 @@ impl StarfishAudioSession {
         let c_load = CString::new(load_json)
             .map_err(|_| Error::Audio("Invalid Starfish audio load JSON".into()))?;
         let status_ptr = (&*status as *const StarfishStatus) as *mut c_void;
+        let mut owns_legacy_slot = false;
         let ok = unsafe {
             let _ = (sf.notify_foreground)(obj);
             if let Some(load_fn) = sf.load_with_data {
                 load_fn(obj, c_load.as_ptr(), sf_cb_with_data, status_ptr)
             } else if let Some(load_fn) = sf.load_legacy {
-                SF_LEGACY_STATUS_PTR.store(status_ptr as usize, Ordering::Release);
+                if !acquire_legacy_sf_slot(status_ptr as usize) {
+                    if let Some(dtor) = sf.dtor {
+                        dtor(obj);
+                    }
+                    return Err(Error::Audio(
+                        "Legacy Starfish callback slot already in use by another session".into(),
+                    ));
+                }
+                owns_legacy_slot = true;
                 load_fn(obj, c_load.as_ptr(), sf_cb_legacy)
             } else {
                 false
             }
         };
         if !ok {
-            SF_LEGACY_STATUS_PTR.store(0, Ordering::Release);
+            if owns_legacy_slot {
+                release_legacy_sf_slot(status_ptr as usize);
+            }
             if let Some(dtor) = sf.dtor {
                 unsafe {
                     dtor(obj);
@@ -752,6 +823,7 @@ impl StarfishAudioSession {
             sf,
             storage,
             status,
+            owns_legacy_slot,
         })
     }
 
@@ -759,9 +831,45 @@ impl StarfishAudioSession {
         self.storage.as_mut() as *mut StarfishStorage as *mut c_void
     }
 
+    fn has_error(&self) -> bool {
+        self.status.error.load(Ordering::Acquire) != 0
+    }
+
+    fn is_ended(&self) -> bool {
+        self.status.ended.load(Ordering::Acquire) != 0
+    }
+
+    fn pts_ms(&self) -> Option<u64> {
+        let ns = self.status.pts_ns.load(Ordering::Acquire);
+        if ns >= 0 {
+            Some((ns / 1_000_000) as u64)
+        } else {
+            None
+        }
+    }
+
+    fn notify_foreground(&mut self) {
+        let obj = self.obj_ptr();
+        unsafe {
+            let _ = (self.sf.notify_foreground)(obj);
+        }
+    }
+
+    fn notify_background(&mut self) {
+        if let Some(bg) = self.sf.notify_background {
+            let obj = self.obj_ptr();
+            unsafe {
+                let _ = bg(obj);
+            }
+        }
+    }
+
     fn feed(&mut self, data: &[u8], pts_ms: u64) -> Result<bool> {
         if data.is_empty() {
             return Ok(true);
+        }
+        if self.has_error() {
+            return Err(Error::Audio("Starfish pipeline is in error state".into()));
         }
         let pts_ns = (pts_ms as i64).saturating_mul(1_000_000);
         let body = format!(
@@ -795,6 +903,8 @@ impl StarfishAudioSession {
         if let Some(seek_fn) = self.sf.seek {
             if let Ok(msg) = CString::new(format!("{}", position_ms)) {
                 self.status.resetting.store(1, Ordering::Release);
+                self.status.pts_ns.store(-1, Ordering::Release);
+                self.status.ended.store(0, Ordering::Release);
                 let obj = self.obj_ptr();
                 let ok = unsafe {
                     let _ = (self.sf.pause)(obj);
@@ -825,11 +935,14 @@ impl StarfishAudioSession {
 
 impl Drop for StarfishAudioSession {
     fn drop(&mut self) {
+        let status_ptr = (&*self.status as *const StarfishStatus) as usize;
         let obj = self.obj_ptr();
         unsafe {
             let _ = (self.sf.unload)(obj);
         }
-        SF_LEGACY_STATUS_PTR.store(0, Ordering::Release);
+        if self.owns_legacy_slot {
+            release_legacy_sf_slot(status_ptr);
+        }
         if let Some(dtor) = self.sf.dtor {
             unsafe {
                 dtor(obj);
@@ -850,15 +963,18 @@ enum ActiveAudioSession {
 }
 
 /// High-level LG webOS 3.5 audio FFI controller supporting stream load, feed,
-/// play, pause, seek, volume, and unload.
+/// play, pause, seek, volume, focus transitions, pipeline recovery, and unload.
 pub struct WebOsAudioEngine {
     ndl_ffi: Option<Arc<NdlAudioFfi>>,
     starfish_ffi: Option<Arc<StarfishAudioFfi>>,
     session: ActiveAudioSession,
+    last_config: Option<AudioStreamConfig>,
     state: AudioState,
+    was_playing_before_focus_loss: bool,
     volume: f32,
     position_ms: u64,
     bytes_fed: u64,
+    recovery_count: u64,
 }
 
 impl WebOsAudioEngine {
@@ -869,10 +985,13 @@ impl WebOsAudioEngine {
             ndl_ffi: NdlAudioFfi::try_load().map(Arc::new),
             starfish_ffi: StarfishAudioFfi::try_load().map(Arc::new),
             session: ActiveAudioSession::None,
+            last_config: None,
             state: AudioState::Unloaded,
+            was_playing_before_focus_loss: false,
             volume: 1.0,
             position_ms: 0,
             bytes_fed: 0,
+            recovery_count: 0,
         }
     }
 
@@ -881,10 +1000,13 @@ impl WebOsAudioEngine {
             ndl_ffi: None,
             starfish_ffi: None,
             session: ActiveAudioSession::None,
+            last_config: None,
             state: AudioState::Unloaded,
+            was_playing_before_focus_loss: false,
             volume: 1.0,
             position_ms: 0,
             bytes_fed: 0,
+            recovery_count: 0,
         }
     }
 
@@ -907,6 +1029,11 @@ impl WebOsAudioEngine {
     }
 
     pub fn position_ms(&self) -> u64 {
+        if let ActiveAudioSession::Starfish(ref s) = self.session {
+            if let Some(hw_ms) = s.pts_ms() {
+                return hw_ms;
+            }
+        }
         self.position_ms
     }
 
@@ -914,8 +1041,32 @@ impl WebOsAudioEngine {
         self.bytes_fed
     }
 
+    pub fn recovery_count(&self) -> u64 {
+        self.recovery_count
+    }
+
+    pub fn has_error(&self) -> bool {
+        match &self.session {
+            ActiveAudioSession::Ndl(s) => s.is_resource_released(),
+            ActiveAudioSession::Starfish(s) => s.has_error(),
+            ActiveAudioSession::Headless | ActiveAudioSession::None => false,
+        }
+    }
+
+    pub fn is_ended(&self) -> bool {
+        match &self.session {
+            ActiveAudioSession::Starfish(s) => s.is_ended(),
+            _ => false,
+        }
+    }
+
+    pub fn needs_recovery(&self) -> bool {
+        self.has_error() || (self.state == AudioState::Playing && self.is_ended())
+    }
+
     pub fn load(&mut self, cfg: &AudioStreamConfig) -> Result<()> {
         self.unload()?;
+        self.last_config = Some(cfg.clone());
         self.position_ms = cfg.start_position_ms;
         self.bytes_fed = 0;
 
@@ -931,6 +1082,54 @@ impl WebOsAudioEngine {
             self.session = ActiveAudioSession::Headless;
         }
         self.state = AudioState::Loaded;
+        Ok(())
+    }
+
+    /// Rebuilds the underlying NDL or Starfish pipeline at the current position
+    /// after a hardware error, EOS, or webOS resource release, preserving volume and play state.
+    pub fn recover(&mut self) -> Result<()> {
+        let mut cfg = match self.last_config.clone() {
+            Some(c) => c,
+            None => return Err(Error::Audio("Cannot recover: no audio stream loaded".into())),
+        };
+        let resume_pos = self.position_ms();
+        let was_playing = self.state == AudioState::Playing;
+        cfg.start_position_ms = resume_pos;
+
+        self.load(&cfg)?;
+        self.recovery_count += 1;
+        if was_playing {
+            self.play()?;
+        }
+        Ok(())
+    }
+
+    pub fn on_focus_lost(&mut self) -> Result<()> {
+        self.was_playing_before_focus_loss = self.state == AudioState::Playing;
+        if self.state == AudioState::Playing {
+            self.pause()?;
+        }
+        match &mut self.session {
+            ActiveAudioSession::Ndl(s) => s.set_app_state(1),
+            ActiveAudioSession::Starfish(s) => s.notify_background(),
+            ActiveAudioSession::Headless | ActiveAudioSession::None => {}
+        }
+        Ok(())
+    }
+
+    pub fn on_focus_gained(&mut self) -> Result<()> {
+        match &mut self.session {
+            ActiveAudioSession::Ndl(s) => s.set_app_state(0),
+            ActiveAudioSession::Starfish(s) => s.notify_foreground(),
+            ActiveAudioSession::Headless | ActiveAudioSession::None => {}
+        }
+        if self.needs_recovery() && self.last_config.is_some() {
+            self.recover()?;
+        }
+        if self.was_playing_before_focus_loss && self.state != AudioState::Unloaded {
+            self.was_playing_before_focus_loss = false;
+            self.play()?;
+        }
         Ok(())
     }
 
@@ -954,6 +1153,7 @@ impl WebOsAudioEngine {
         match &mut self.session {
             ActiveAudioSession::Ndl(s) => s.play(),
             ActiveAudioSession::Starfish(s) => {
+                s.notify_foreground();
                 let _ = s.play();
             }
             ActiveAudioSession::Headless => {}
@@ -981,8 +1181,9 @@ impl WebOsAudioEngine {
     }
 
     pub fn seek_ms(&mut self, position_ms: u64) -> Result<()> {
+        let resume_after = self.state == AudioState::Playing;
         match &mut self.session {
-            ActiveAudioSession::Ndl(s) => s.flush(),
+            ActiveAudioSession::Ndl(s) => s.flush(resume_after),
             ActiveAudioSession::Starfish(s) => {
                 let _ = s.seek_ms(position_ms);
             }
@@ -996,7 +1197,11 @@ impl WebOsAudioEngine {
     }
 
     pub fn set_volume(&mut self, volume: f32) -> Result<()> {
-        let clamped = volume.clamp(0.0, 1.0);
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self.volume = clamped;
         match &mut self.session {
             ActiveAudioSession::Ndl(s) => s.set_volume(clamped),
@@ -1009,6 +1214,7 @@ impl WebOsAudioEngine {
     pub fn unload(&mut self) -> Result<()> {
         self.session = ActiveAudioSession::None;
         self.state = AudioState::Unloaded;
+        self.was_playing_before_focus_loss = false;
         Ok(())
     }
 }
@@ -1072,7 +1278,7 @@ mod tests {
     }
 
     #[test]
-    fn test_headless_audio_engine_lifecycle() {
+    fn test_headless_audio_engine_lifecycle_focus_and_recovery() {
         let mut engine = WebOsAudioEngine::headless();
         assert_eq!(engine.backend_kind(), AudioBackendKind::Headless);
         assert_eq!(engine.state(), AudioState::Unloaded);
@@ -1087,17 +1293,76 @@ mod tests {
         assert_eq!(engine.bytes_fed(), 4);
         assert_eq!(engine.position_ms(), 250);
 
+        // Volume clamping including NaN / Infinity safety
         engine.set_volume(1.5).unwrap();
         assert!((engine.volume() - 1.0).abs() < 1e-6);
+        engine.set_volume(f32::NAN).unwrap();
+        assert_eq!(engine.volume(), 0.0);
         engine.set_volume(0.35).unwrap();
         assert!((engine.volume() - 0.35).abs() < 1e-6);
 
-        engine.pause().unwrap();
+        // Focus lost pauses playback; focus gained resumes it
+        engine.on_focus_lost().unwrap();
         assert_eq!(engine.state(), AudioState::Paused);
+        engine.on_focus_gained().unwrap();
+        assert_eq!(engine.state(), AudioState::Playing);
+
+        // Pipeline recovery preserves position, volume, and playing state
         engine.seek_ms(42_000).unwrap();
         assert_eq!(engine.position_ms(), 42_000);
+        engine.recover().unwrap();
+        assert_eq!(engine.recovery_count(), 1);
+        assert_eq!(engine.position_ms(), 42_000);
+        assert_eq!(engine.state(), AudioState::Playing);
+        assert!((engine.volume() - 0.35).abs() < 1e-6);
+
+        // Seeking while paused preserves Paused state
+        engine.pause().unwrap();
+        assert_eq!(engine.state(), AudioState::Paused);
+        engine.seek_ms(12_000).unwrap();
+        assert_eq!(engine.state(), AudioState::Paused);
+        assert_eq!(engine.position_ms(), 12_000);
 
         engine.unload().unwrap();
         assert_eq!(engine.state(), AudioState::Unloaded);
+    }
+
+    #[test]
+    fn test_starfish_ffi_ignores_stale_frames_and_eos_during_seek() {
+        let status = StarfishStatus::new();
+        handle_sf_event(&status, SF_EVENT_FRAME_READY, 30_000_000_000);
+        assert_eq!(status.pts_ns.load(Ordering::Acquire), 30_000_000_000);
+
+        status.resetting.store(1, Ordering::Release);
+        status.pts_ns.store(-1, Ordering::Release);
+        handle_sf_event(&status, SF_EVENT_FRAME_READY, 31_000_000_000);
+        handle_sf_event(&status, SF_EVENT_END_OF_STREAM, 0);
+        assert_eq!(status.pts_ns.load(Ordering::Acquire), -1);
+        assert_eq!(status.ended.load(Ordering::Acquire), 0);
+
+        handle_sf_event(&status, SF_EVENT_SEEK_DONE, 0);
+        handle_sf_event(&status, SF_EVENT_FRAME_READY, 5_000_000_000);
+        assert_eq!(status.pts_ns.load(Ordering::Acquire), 5_000_000_000);
+
+        handle_sf_event(&status, SF_EVENT_ERROR, 9);
+        assert_eq!(status.error.load(Ordering::Acquire), 9);
+        status.reset();
+        assert_eq!(status.error.load(Ordering::Acquire), 0);
+        assert_eq!(status.pts_ns.load(Ordering::Acquire), -1);
+    }
+
+    #[test]
+    fn test_legacy_starfish_slot_guard_prevents_clobbering() {
+        SF_LEGACY_STATUS_PTR.store(0, Ordering::Release);
+        assert!(acquire_legacy_sf_slot(0x1000));
+        assert!(!acquire_legacy_sf_slot(0x2000));
+        // Wrong owner cannot release
+        release_legacy_sf_slot(0x2000);
+        assert_eq!(SF_LEGACY_STATUS_PTR.load(Ordering::Acquire), 0x1000);
+        // Right owner releases cleanly
+        release_legacy_sf_slot(0x1000);
+        assert_eq!(SF_LEGACY_STATUS_PTR.load(Ordering::Acquire), 0);
+        assert!(acquire_legacy_sf_slot(0x2000));
+        release_legacy_sf_slot(0x2000);
     }
 }

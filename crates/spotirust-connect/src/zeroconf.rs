@@ -4,13 +4,13 @@
 //! - Spotifast-compatible outer AES-128-CTR + HMAC-SHA1 and inner PBKDF2-HMAC-SHA1 + AES-192-ECB + XOR + varint credential decryption
 //! - Pure-`std` HTTP `/zc` server (`getInfo`, `addUser`, `resetUsers`) with Slowloris deadline, 16 KB body cap, and lock-free callbacks
 
-use spotirust_core::crypto::{aes128_ctr, base64_decode, base64_encode, hmac_sha1, random_bytes, sha1, sha1_hex};
+use spotirust_core::crypto::{aes128_ctr, base64_decode, base64_encode, ct_eq, hmac_sha1, random_bytes, sha1, sha1_hex};
 use spotirust_core::error::{Error, Result};
 use spotirust_core::json::JsonValue;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,6 +25,7 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const HTTP_REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_EVENT_QUEUE: usize = 64;
 const MAX_MDNS_RECORDS: usize = 64;
+const MAX_CONCURRENT_ZC_WORKERS: usize = 4;
 
 /// Spotify's Zeroconf login fixed initialisation vector (matching Spotifast).
 pub const FIXED_IV: [u8; 16] = [
@@ -375,6 +376,19 @@ impl BigUint {
         out
     }
 
+    /// Big-endian bytes without leading zeros (matches `num_bigint::BigUint::to_bytes_be`).
+    fn to_be_bytes(&self) -> Vec<u8> {
+        if self.limbs.is_empty() {
+            return vec![0];
+        }
+        let mut out = Vec::with_capacity(self.limbs.len() * 4);
+        for &limb in self.limbs.iter().rev() {
+            out.extend_from_slice(&limb.to_be_bytes());
+        }
+        let first_nz = out.iter().position(|&b| b != 0).unwrap_or(out.len() - 1);
+        out.split_off(first_nz)
+    }
+
     fn cmp_val(&self, other: &Self) -> std::cmp::Ordering {
         if self.limbs.len() != other.limbs.len() {
             return self.limbs.len().cmp(&other.limbs.len());
@@ -543,7 +557,7 @@ impl DhKeyPair {
         base64_encode(&self.public_key)
     }
 
-    /// Computes the 96-byte big-endian shared secret `peer_pub ^ private_key mod P`,
+    /// Computes the big-endian shared secret `peer_pub ^ private_key mod P` without leading zeros,
     /// validating `1 < peer_pub < P - 1` against small-subgroup / trivial-key attacks.
     pub fn shared_secret(&self, peer_public_key: &[u8]) -> Result<Vec<u8>> {
         if peer_public_key.is_empty() {
@@ -561,7 +575,7 @@ impl DhKeyPair {
         }
         let exp = BigUint::from_be_bytes(&self.private_key);
         let shared = peer.mod_pow(&exp, &prime);
-        Ok(shared.to_be_bytes_padded(96))
+        Ok(shared.to_be_bytes())
     }
 }
 
@@ -587,18 +601,26 @@ impl fmt::Debug for SpotifyCredential {
     }
 }
 
-fn write_varint(out: &mut Vec<u8>, value: u32) {
-    if value < 0x80 {
-        out.push(value as u8);
-    } else {
+fn write_varint(out: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
         out.push(0x80 | (value & 0x7F) as u8);
-        out.push((value >> 7) as u8);
+        value >>= 7;
     }
+    out.push(value as u8);
 }
 
 fn write_varbytes(out: &mut Vec<u8>, value: &[u8]) {
     write_varint(out, value.len() as u32);
     out.extend_from_slice(value);
+}
+
+fn read_u8(data: &[u8], pos: &mut usize) -> Result<u8> {
+    if *pos >= data.len() {
+        return Err(Error::Decode("Truncated tag byte in inner blob".into()));
+    }
+    let b = data[*pos];
+    *pos += 1;
+    Ok(b)
 }
 
 fn read_varint(data: &[u8], pos: &mut usize) -> Result<u32> {
@@ -653,8 +675,8 @@ pub fn encrypt_inner_credential(cred: &SpotifyCredential, receiver_device_id: &s
     blob.push((padding + 1) as u8);
 
     let length = blob.len();
-    for index in (0..=length.saturating_sub(0x11)).rev() {
-        blob[length - index - 1] ^= blob[length - index - 0x11];
+    for i in 0x10..length {
+        blob[i] ^= blob[i - 0x10];
     }
 
     let key = derive_inner_blob_key(receiver_device_id, &cred.username);
@@ -680,51 +702,30 @@ pub fn decrypt_inner_credential(
         return Err(Error::Auth("Empty decrypted inner blob".into()));
     }
 
-    // Reverse Spotifast's forward XOR obfuscation pass
+    // Reverse forward XOR obfuscation pass (matches librespot Credentials::with_blob)
     for i in (0x10..length).rev() {
         blob[i] ^= blob[i - 0x10];
     }
 
-    let pad_len = *blob.last().unwrap_or(&0) as usize;
-    if pad_len == 0 || pad_len > 16 || pad_len > blob.len() {
-        return Err(Error::Auth("Invalid padding in decrypted inner credential blob".into()));
-    }
-    blob.truncate(blob.len() - pad_len);
-
+    // Match librespot/core/src/authentication.rs:137-151:
+    // Skip the first tag + byte field (real Spotify clients may put arbitrary binary data
+    // and non-0x49 tags there), then read auth_type and auth_data.
     let mut pos = 0usize;
-    let mut parsed_user = None;
-    let mut parsed_type = None;
-    let mut parsed_data = None;
+    let _ = read_u8(&blob, &mut pos)?;
+    let first_field = read_varbytes(&blob, &mut pos)?;
+    let _ = read_u8(&blob, &mut pos)?;
+    let auth_type = read_varint(&blob, &mut pos)?;
+    let _ = read_u8(&blob, &mut pos)?;
+    let auth_data = read_varbytes(&blob, &mut pos)?.to_vec();
 
-    while pos < blob.len() {
-        let tag = read_varint(&blob, &mut pos)?;
-        match tag {
-            0x49 => {
-                let bytes = read_varbytes(&blob, &mut pos)?;
-                parsed_user = Some(
-                    String::from_utf8(bytes.to_vec())
-                        .map_err(|_| Error::Decode("Invalid UTF-8 username in inner blob".into()))?,
-                );
-            }
-            0x50 => {
-                parsed_type = Some(read_varint(&blob, &mut pos)?);
-            }
-            0x51 => {
-                let bytes = read_varbytes(&blob, &mut pos)?;
-                parsed_data = Some(bytes.to_vec());
-            }
-            _ => {
-                return Err(Error::Decode(format!("Unknown tag 0x{:02x} in inner blob", tag)));
-            }
-        }
-    }
-
-    let uname = parsed_user.ok_or_else(|| Error::Auth("Missing username (0x49) in inner blob".into()))?;
-    let auth_type = parsed_type.ok_or_else(|| Error::Auth("Missing auth_type (0x50) in inner blob".into()))?;
-    let auth_data = parsed_data.ok_or_else(|| Error::Auth("Missing auth_data (0x51) in inner blob".into()))?;
+    let resolved_username = if !username.is_empty() {
+        username.to_string()
+    } else {
+        String::from_utf8(first_field.to_vec()).unwrap_or_default()
+    };
 
     Ok(SpotifyCredential {
-        username: uname,
+        username: resolved_username,
         auth_type,
         auth_data,
     })
@@ -768,7 +769,7 @@ pub fn decrypt_zeroconf_blob(shared_secret: &[u8], blob_b64: &str) -> Result<Vec
 
     let checksum_key = hmac_sha1(base_key, b"checksum");
     let computed_mac = hmac_sha1(&checksum_key, ciphertext);
-    if !constant_time_eq(&computed_mac, expected_mac) {
+    if !ct_eq(&computed_mac, expected_mac) {
         return Err(Error::Auth("Zeroconf blob HMAC-SHA1 checksum mismatch".into()));
     }
 
@@ -777,17 +778,6 @@ pub fn decrypt_zeroconf_blob(shared_secret: &[u8], blob_b64: &str) -> Result<Vec
     enc_key.copy_from_slice(&enc_mac[..16]);
 
     Ok(aes128_ctr(&enc_key, &iv, ciphertext))
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 // ============================================================================
@@ -856,6 +846,13 @@ pub struct MdnsQuestion {
     pub name: String,
     pub qtype: u16,
     pub qclass: u16,
+}
+
+impl MdnsQuestion {
+    /// Returns true if the RFC 6762 unicast-response (QU) bit (`0x8000`) is set.
+    pub fn wants_unicast(&self) -> bool {
+        (self.qclass & 0x8000) != 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1017,14 +1014,34 @@ fn sanitize_hostname(name: &str) -> String {
 
 /// Builds a complete RFC 6762 mDNS announcement packet for `_spotify-connect._tcp.local.`.
 pub fn build_spotify_connect_announcement(config: &ZeroconfConfig, host_ip: Ipv4Addr) -> Vec<u8> {
+    build_spotify_connect_response_opts(config, host_ip, 0, 120, true)
+}
+
+/// Builds an mDNS response packet with explicit DNS transaction `id` (0 for multicast,
+/// copied query `id` for unicast / legacy unicast responses per RFC 6762 §6.7).
+pub fn build_spotify_connect_response(
+    config: &ZeroconfConfig,
+    host_ip: Ipv4Addr,
+    id: u16,
+) -> Vec<u8> {
+    build_spotify_connect_response_opts(config, host_ip, id, 120, true)
+}
+
+fn build_spotify_connect_response_opts(
+    config: &ZeroconfConfig,
+    host_ip: Ipv4Addr,
+    id: u16,
+    ttl: u32,
+    cache_flush: bool,
+) -> Vec<u8> {
     let instance_label = sanitize_mdns_label(&config.remote_name);
     let instance_fqdn = format!("{}.{}", instance_label, SERVICE_TYPE);
     let host_fqdn = format!("{}.local.", sanitize_hostname(&config.remote_name));
     let cpath = config.normalized_cpath();
-    let ttl: u32 = 120;
+    let unique_class = if cache_flush { CLASS_IN_FLUSH } else { CLASS_IN };
 
     let mut pkt = Vec::with_capacity(256);
-    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&id.to_be_bytes());
     pkt.extend_from_slice(&0x8400u16.to_be_bytes());
     pkt.extend_from_slice(&0u16.to_be_bytes());
     pkt.extend_from_slice(&4u16.to_be_bytes());
@@ -1040,7 +1057,7 @@ pub fn build_spotify_connect_announcement(config: &ZeroconfConfig, host_ip: Ipv4
     srv_rdata.extend_from_slice(&0u16.to_be_bytes());
     srv_rdata.extend_from_slice(&config.port.to_be_bytes());
     encode_dns_name(&mut srv_rdata, &host_fqdn);
-    write_rr_header(&mut pkt, &instance_fqdn, TYPE_SRV, CLASS_IN_FLUSH, ttl, &srv_rdata);
+    write_rr_header(&mut pkt, &instance_fqdn, TYPE_SRV, unique_class, ttl, &srv_rdata);
 
     let txt_fields = [
         format!("CPath={}", cpath),
@@ -1054,13 +1071,13 @@ pub fn build_spotify_connect_announcement(config: &ZeroconfConfig, host_ip: Ipv4
         txt_rdata.push(len as u8);
         txt_rdata.extend_from_slice(&bytes[..len]);
     }
-    write_rr_header(&mut pkt, &instance_fqdn, TYPE_TXT, CLASS_IN_FLUSH, ttl, &txt_rdata);
+    write_rr_header(&mut pkt, &instance_fqdn, TYPE_TXT, unique_class, ttl, &txt_rdata);
 
     write_rr_header(
         &mut pkt,
         &host_fqdn,
         TYPE_A,
-        CLASS_IN_FLUSH,
+        unique_class,
         ttl,
         &host_ip.octets(),
     );
@@ -1097,7 +1114,8 @@ pub fn parse_mdns_packet(data: &[u8]) -> Result<MdnsPacket> {
             return Err(Error::Decode("Truncated mDNS question".into()));
         }
         let qtype = u16::from_be_bytes([data[offset], data[offset + 1]]);
-        let qclass = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) & 0x7FFF;
+        // Preserve bit 0x8000 (QU unicast-response bit, RFC 6762 §5.4)
+        let qclass = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
         offset += 4;
         questions.push(MdnsQuestion { name, qtype, qclass });
     }
@@ -1319,6 +1337,63 @@ pub fn respond_to_mdns_query(
     }
 }
 
+/// Checks an incoming mDNS query and returns `(response_packet, target_addr)`.
+/// If any matching question sets the QU bit (`0x8000`) or `src.port() != 5353` (legacy unicast,
+/// RFC 6762 §6.7), responds unicast to `src` with the original query `id`; otherwise responds
+/// multicast to `224.0.0.251:5353` with `id = 0`.
+pub fn respond_to_mdns_query_for_peer(
+    query: &[u8],
+    config: &ZeroconfConfig,
+    host_ip: Ipv4Addr,
+    src: SocketAddr,
+) -> Option<(Vec<u8>, SocketAddr)> {
+    let parsed = parse_mdns_packet(query).ok()?;
+    if (parsed.flags & 0x8000) != 0 {
+        return None;
+    }
+    let instance_fqdn = format!("{}.{}", sanitize_mdns_label(&config.remote_name), SERVICE_TYPE);
+    let host_fqdn = format!("{}.local.", sanitize_hostname(&config.remote_name));
+
+    let mut matched = false;
+    let mut qu_requested = false;
+    for q in &parsed.questions {
+        let is_service = q.name.eq_ignore_ascii_case(SERVICE_TYPE)
+            && (q.qtype == TYPE_PTR || q.qtype == TYPE_ANY);
+        let is_instance = q.name.eq_ignore_ascii_case(&instance_fqdn)
+            && (q.qtype == TYPE_SRV || q.qtype == TYPE_TXT || q.qtype == TYPE_ANY);
+        let is_host = q.name.eq_ignore_ascii_case(&host_fqdn)
+            && (q.qtype == TYPE_A || q.qtype == TYPE_ANY);
+        if is_service || is_instance || is_host {
+            matched = true;
+            if q.wants_unicast() {
+                qu_requested = true;
+            }
+        }
+    }
+    if !matched {
+        return None;
+    }
+    let legacy_unicast = src.port() != MDNS_PORT;
+    if legacy_unicast {
+        // RFC 6762 §6.7: legacy unicast responses MUST cap TTL <= 10s and clear cache-flush bit
+        Some((
+            build_spotify_connect_response_opts(config, host_ip, parsed.id, 10, false),
+            src,
+        ))
+    } else if qu_requested {
+        Some((
+            build_spotify_connect_response_opts(config, host_ip, parsed.id, 120, true),
+            src,
+        ))
+    } else {
+        let target = SocketAddr::from((MDNS_MULTICAST_ADDR, MDNS_PORT));
+        Some((
+            build_spotify_connect_response_opts(config, host_ip, 0, 120, true),
+            target,
+        ))
+    }
+}
+
 // ============================================================================
 // Pure-std mDNS UDP Multicast Broadcaster with SO_REUSEADDR / SO_REUSEPORT
 // ============================================================================
@@ -1414,6 +1489,7 @@ impl MdnsBroadcaster {
         let socket = bind_reusable_udp_5353()
             .or_else(|| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok());
         if let Some(ref sock) = socket {
+            let _ = sock.set_nonblocking(true);
             let _ = sock.set_multicast_ttl_v4(255);
             let _ = sock.join_multicast_v4(&MDNS_MULTICAST_ADDR, &Ipv4Addr::UNSPECIFIED);
         }
@@ -1445,6 +1521,33 @@ impl MdnsBroadcaster {
     /// Inspects an incoming mDNS query packet and returns a response if it asks for `_spotify-connect._tcp.local.`.
     pub fn respond_to_query(&self, query: &[u8]) -> Option<Vec<u8>> {
         respond_to_mdns_query(query, &self.config, self.host_ip)
+    }
+
+    /// Non-blocking poll of the mDNS UDP socket: drains up to 16 pending queries
+    /// and sends unicast (QU / legacy unicast) or multicast responses for matching queries.
+    pub fn poll_once(&self) -> usize {
+        let sock = match self.socket.as_ref() {
+            Some(s) => s,
+            None => return 0,
+        };
+        let mut buf = [0u8; 1500];
+        let mut responded = 0usize;
+        for _ in 0..16 {
+            match sock.recv_from(&mut buf) {
+                Ok((n, src)) => {
+                    if let Some((resp, target)) =
+                        respond_to_mdns_query_for_peer(&buf[..n], &self.config, self.host_ip, src)
+                    {
+                        if sock.send_to(&resp, target).is_ok() {
+                            responded += 1;
+                        }
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        responded
     }
 }
 
@@ -1487,15 +1590,39 @@ impl ZeroconfServer {
         }));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
+        struct ZcWorkerGuard(Arc<AtomicUsize>);
+        impl Drop for ZcWorkerGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
         let worker_inner = Arc::clone(&inner);
         let worker_stop = Arc::clone(&stop_flag);
         let worker = thread::spawn(move || {
+            let active_workers = Arc::new(AtomicUsize::new(0));
             while !worker_stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                        handle_http_connection(&mut stream, &worker_inner);
+                        if active_workers.load(Ordering::SeqCst) >= MAX_CONCURRENT_ZC_WORKERS {
+                            send_http_response(
+                                &mut stream,
+                                503,
+                                "Service Unavailable",
+                                &json_status(202, "ERROR-BUSY", 0),
+                            );
+                            continue;
+                        }
+                        active_workers.fetch_add(1, Ordering::SeqCst);
+                        let wg = Arc::clone(&active_workers);
+                        let inner_ref = Arc::clone(&worker_inner);
+                        thread::spawn(move || {
+                            let _guard = ZcWorkerGuard(wg);
+                            handle_http_connection(&mut stream, &inner_ref);
+                        });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -1662,15 +1789,17 @@ fn build_get_info_json(inner: &ServerInner) -> String {
         .unwrap_or_default();
     let val = JsonValue::object(vec![
         ("status", JsonValue::Number(101.0)),
-        ("statusString", JsonValue::String("ERROR-OK".into())),
+        ("statusString", JsonValue::String("OK".into())),
         ("spotifyError", JsonValue::Number(0.0)),
-        ("version", JsonValue::String("2.7.1".into())),
+        ("version", JsonValue::String("2.9.0".into())),
         ("deviceID", JsonValue::String(inner.config.device_id.clone())),
         ("remoteName", JsonValue::String(inner.config.remote_name.clone())),
         ("activeUser", JsonValue::String(active_user)),
         ("publicKey", JsonValue::String(inner.dh.public_key_base64())),
         ("deviceType", JsonValue::String(DEVICE_TYPE.into())),
         ("libraryVersion", JsonValue::String("spotirust-0.1.0".into())),
+        ("resolverVersion", JsonValue::String("1".into())),
+        ("groupStatus", JsonValue::String("NONE".into())),
         ("accountReq", JsonValue::String("PREMIUM".into())),
         ("brandDisplayName", JsonValue::String("LG".into())),
         ("modelDisplayName", JsonValue::String("webOS TV".into())),
@@ -1680,6 +1809,9 @@ fn build_get_info_json(inner: &ServerInner) -> String {
         ("tokenType", JsonValue::String("default".into())),
         ("clientID", JsonValue::String(inner.client_id.clone())),
         ("scope", JsonValue::String("streaming".into())),
+        ("supported_drm_media_formats", JsonValue::Array(Vec::new())),
+        ("supported_capabilities", JsonValue::Number(1.0)),
+        ("aliases", JsonValue::Array(Vec::new())),
     ]);
     val.to_json_string()
 }
@@ -1716,7 +1848,7 @@ fn handle_add_user(
 
     let outer_plaintext = match decrypt_zeroconf_blob(&shared, blob_b64) {
         Ok(pt) => pt,
-        Err(_) => return (400, "Bad Request", json_status(203, "ERROR-CHECKSUM-FAILED", 0), None),
+        Err(_) => return (200, "OK", json_status(102, "ERROR-MAC", 1), None),
     };
 
     let credential = match decrypt_inner_credential(
@@ -1811,6 +1943,7 @@ pub(crate) fn read_http_request(stream: &mut TcpStream) -> std::result::Result<R
     };
 
     let mut content_length: usize = 0;
+    let mut is_chunked = false;
     for line in lines {
         if let Some(colon) = line.find(':') {
             let key = line[..colon].trim();
@@ -1820,37 +1953,49 @@ pub(crate) fn read_http_request(stream: &mut TcpStream) -> std::result::Result<R
                 if content_length > MAX_HTTP_BODY_BYTES {
                     return Err(HttpReadError::TooLarge);
                 }
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                if val
+                    .split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    is_chunked = true;
+                }
             }
         }
     }
 
-    let mut body_bytes = buf[header_end..].to_vec();
-    if body_bytes.len() > MAX_HTTP_BODY_BYTES {
-        return Err(HttpReadError::TooLarge);
-    }
-    while body_bytes.len() < content_length {
-        let remaining = match deadline.checked_duration_since(Instant::now()) {
-            Some(r) if !r.is_zero() => r,
-            _ => return Err(HttpReadError::Timeout),
-        };
-        let _ = stream.set_read_timeout(Some(remaining));
-        let n = match stream.read(&mut tmp) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(ref e)
-                if e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::WouldBlock =>
-            {
-                return Err(HttpReadError::Timeout);
-            }
-            Err(_) => return Err(HttpReadError::Io),
-        };
-        body_bytes.extend_from_slice(&tmp[..n]);
+    let body_bytes = if is_chunked {
+        read_chunked_body(stream, buf[header_end..].to_vec(), deadline)?
+    } else {
+        let mut body_bytes = buf[header_end..].to_vec();
         if body_bytes.len() > MAX_HTTP_BODY_BYTES {
             return Err(HttpReadError::TooLarge);
         }
-    }
-    body_bytes.truncate(content_length);
+        while body_bytes.len() < content_length {
+            let remaining = match deadline.checked_duration_since(Instant::now()) {
+                Some(r) if !r.is_zero() => r,
+                _ => return Err(HttpReadError::Timeout),
+            };
+            let _ = stream.set_read_timeout(Some(remaining));
+            let n = match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    return Err(HttpReadError::Timeout);
+                }
+                Err(_) => return Err(HttpReadError::Io),
+            };
+            body_bytes.extend_from_slice(&tmp[..n]);
+            if body_bytes.len() > MAX_HTTP_BODY_BYTES {
+                return Err(HttpReadError::TooLarge);
+            }
+        }
+        body_bytes.truncate(content_length);
+        body_bytes
+    };
     let body = String::from_utf8_lossy(&body_bytes).into_owned();
 
     Ok(RawHttpRequest {
@@ -1859,6 +2004,80 @@ pub(crate) fn read_http_request(stream: &mut TcpStream) -> std::result::Result<R
         query,
         body,
     })
+}
+
+fn read_chunked_body(
+    stream: &mut TcpStream,
+    mut raw: Vec<u8>,
+    deadline: Instant,
+) -> std::result::Result<Vec<u8>, HttpReadError> {
+    const MAX_RAW_CHUNKED_BYTES: usize = MAX_HTTP_BODY_BYTES * 2 + 4096;
+    let mut decoded = Vec::new();
+    let mut cursor: usize = 0;
+    let mut tmp = [0u8; 1024];
+
+    let read_more = |stream: &mut TcpStream, raw: &mut Vec<u8>, tmp: &mut [u8; 1024]| -> std::result::Result<bool, HttpReadError> {
+        let remaining = match deadline.checked_duration_since(Instant::now()) {
+            Some(r) if !r.is_zero() => r,
+            _ => return Err(HttpReadError::Timeout),
+        };
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(tmp) {
+            Ok(0) => Ok(false),
+            Ok(n) => {
+                raw.extend_from_slice(&tmp[..n]);
+                if raw.len() > MAX_RAW_CHUNKED_BYTES {
+                    return Err(HttpReadError::TooLarge);
+                }
+                Ok(true)
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                Err(HttpReadError::Timeout)
+            }
+            Err(_) => Err(HttpReadError::Io),
+        }
+    };
+
+    loop {
+        // Read until chunk-size line CRLF
+        let line_end = loop {
+            if let Some(rel) = find_subslice(&raw[cursor..], b"\r\n") {
+                break cursor + rel;
+            }
+            if !read_more(stream, &mut raw, &mut tmp)? {
+                return Err(HttpReadError::Io);
+            }
+        };
+        let size_line = std::str::from_utf8(&raw[cursor..line_end])
+            .map_err(|_| HttpReadError::Io)?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| HttpReadError::Io)?;
+        cursor = line_end + 2;
+        if chunk_size == 0 {
+            break;
+        }
+        if decoded.len().saturating_add(chunk_size) > MAX_HTTP_BODY_BYTES {
+            return Err(HttpReadError::TooLarge);
+        }
+        let needed = cursor.saturating_add(chunk_size).saturating_add(2);
+        while raw.len() < needed {
+            if !read_more(stream, &mut raw, &mut tmp)? {
+                return Err(HttpReadError::Io);
+            }
+        }
+        decoded.extend_from_slice(&raw[cursor..cursor + chunk_size]);
+        cursor += chunk_size;
+        if &raw[cursor..cursor + 2] != b"\r\n" {
+            return Err(HttpReadError::Io);
+        }
+        cursor += 2;
+    }
+
+    Ok(decoded)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -2166,5 +2385,190 @@ mod tests {
         assert_eq!(cb_seen.lock().unwrap().len(), 2);
 
         server.stop();
+    }
+
+    #[test]
+    fn test_inner_blob_short_16_bytes_and_zero_padding_compat() {
+        // 1. Short credential fitting in a single 16-byte AES block must not underflow
+        let short_cred = SpotifyCredential {
+            username: "u".into(),
+            auth_type: 1,
+            auth_data: b"ab".to_vec(),
+        };
+        let device_id = "0123456789abcdef0123456789abcdef01234567";
+        let enc = encrypt_inner_credential(&short_cred, device_id).unwrap();
+        let dec = decrypt_inner_credential(enc.as_bytes(), device_id, "u").unwrap();
+        assert_eq!(dec, short_cred);
+
+        // 2. Real Spotify clients may zero-pad the final AES block (last byte == 0x00)
+        let mut raw_blob = Vec::new();
+        write_varint(&mut raw_blob, 0x49);
+        write_varbytes(&mut raw_blob, b"real_user");
+        write_varint(&mut raw_blob, 0x50);
+        write_varint(&mut raw_blob, 1);
+        write_varint(&mut raw_blob, 0x51);
+        write_varbytes(&mut raw_blob, b"mobile_app_token_payload");
+        while raw_blob.len() % 16 != 0 {
+            raw_blob.push(0x00);
+        }
+        for i in 0x10..raw_blob.len() {
+            raw_blob[i] ^= raw_blob[i - 0x10];
+        }
+        let key = derive_inner_blob_key(device_id, "real_user");
+        let ct = aes192_ecb_encrypt(&key, &raw_blob).unwrap();
+        let b64 = base64_encode(&ct);
+        let parsed = decrypt_inner_credential(b64.as_bytes(), device_id, "real_user").unwrap();
+        assert_eq!(parsed.username, "real_user");
+        assert_eq!(parsed.auth_type, 1);
+        assert_eq!(parsed.auth_data, b"mobile_app_token_payload");
+    }
+
+    #[test]
+    fn test_decrypt_inner_credential_with_binary_non_utf8_first_field() {
+        // Real official Spotify clients put arbitrary tag + binary (non-UTF-8) first field
+        let device_id = "0123456789abcdef0123456789abcdef01234567";
+        let mut raw_blob = Vec::new();
+        raw_blob.push(0x99); // non-0x49 tag byte (>= 0x80)
+        write_varbytes(&mut raw_blob, &[0xFF, 0xFE, 0x80, 0xC0, 0x01, 0x02]); // non-UTF-8
+        raw_blob.push(0x50);
+        write_varint(&mut raw_blob, 1);
+        raw_blob.push(0x51);
+        write_varbytes(&mut raw_blob, b"official_client_reusable_cred");
+        while raw_blob.len() % 16 != 0 {
+            raw_blob.push(0x00);
+        }
+        for i in 0x10..raw_blob.len() {
+            raw_blob[i] ^= raw_blob[i - 0x10];
+        }
+        let key = derive_inner_blob_key(device_id, "spotify_mobile_user");
+        let ct = aes192_ecb_encrypt(&key, &raw_blob).unwrap();
+        let b64 = base64_encode(&ct);
+
+        let parsed = decrypt_inner_credential(b64.as_bytes(), device_id, "spotify_mobile_user")
+            .expect("must accept binary non-UTF-8 first field like librespot");
+        assert_eq!(parsed.username, "spotify_mobile_user");
+        assert_eq!(parsed.auth_type, 1);
+        assert_eq!(parsed.auth_data, b"official_client_reusable_cred");
+    }
+
+    #[test]
+    fn test_dh_to_be_bytes_strips_leading_zeros_and_chunked_and_error_mac_and_mdns_qu() {
+        // 1. BigUint::to_be_bytes() strips leading zero bytes
+        let small = BigUint::from_be_bytes(&[0x00, 0x00, 0x01, 0x23]);
+        assert_eq!(small.to_be_bytes(), vec![0x01, 0x23]);
+        assert_eq!(BigUint::zero().to_be_bytes(), vec![0x00]);
+
+        // 2. Live ZeroconfServer: chunked POST addUser + ERROR-MAC response
+        let cfg = ZeroconfConfig {
+            device_id: "deadbeef0123456789abcdef0123456789abcdef".into(),
+            remote_name: "SpotiRust TV".into(),
+            port: 0,
+            cpath: "/zc".into(),
+        };
+        let mut server = ZeroconfServer::start(
+            cfg.clone(),
+            Ipv4Addr::LOCALHOST,
+            "spotirust-client-id".into(),
+        )
+        .unwrap();
+        let addr = server.local_addr();
+        let tv_pub = base64_decode(&server.public_key_base64()).unwrap();
+        let phone_dh = DhKeyPair::from_private_bytes(vec![0x5A; 32]);
+        let shared = phone_dh.shared_secret(&tv_pub).unwrap();
+
+        // 2a. Tampered MAC returns HTTP 200 OK with status=102, spotifyError=1, ERROR-MAC
+        let bad_blob = base64_encode(&[0x42u8; 48]);
+        let bad_form = format!(
+            "action=addUser&userName=alice&blob={}&clientKey={}",
+            url_encode(&bad_blob),
+            url_encode(&phone_dh.public_key_base64()),
+        );
+        let post_bad = format!(
+            "POST /zc HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            addr, bad_form.len(), bad_form
+        );
+        let (st, body) = http_exchange(addr, &post_bad);
+        assert_eq!(st, 200);
+        let j = JsonValue::parse(&body).unwrap();
+        assert_eq!(j.get("status").and_then(JsonValue::as_u64), Some(102));
+        assert_eq!(j.get("spotifyError").and_then(JsonValue::as_u64), Some(1));
+        assert_eq!(j.get("statusString").and_then(JsonValue::as_str), Some("ERROR-MAC"));
+
+        // 2b. Transfer-Encoding: chunked POST addUser
+        let cred = SpotifyCredential {
+            username: "chunked_user".into(),
+            auth_type: 1,
+            auth_data: b"chunked_token".to_vec(),
+        };
+        let inner_b64 = encrypt_inner_credential(&cred, &cfg.device_id).unwrap();
+        let outer_blob = encrypt_zeroconf_blob(&shared, &FIXED_IV, inner_b64.as_bytes());
+        let form = format!(
+            "action=addUser&userName=chunked_user&blob={}&clientKey={}",
+            url_encode(&outer_blob),
+            url_encode(&phone_dh.public_key_base64()),
+        );
+        let mid = form.len() / 2;
+        let chunked_body = format!(
+            "{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            mid, &form[..mid], form.len() - mid, &form[mid..]
+        );
+        let post_chunked = format!(
+            "POST /zc HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{}",
+            addr, chunked_body
+        );
+        let (st_c, _) = http_exchange(addr, &post_chunked);
+        assert_eq!(st_c, 200);
+        assert_eq!(server.active_user().unwrap().credential, cred);
+        server.stop();
+
+        // 3. mDNS QU bit and legacy unicast handling
+        let ip = Ipv4Addr::new(192, 168, 1, 77);
+        let build_q = |id: u16, qclass: u16| -> Vec<u8> {
+            let mut q = Vec::new();
+            q.extend_from_slice(&id.to_be_bytes());
+            q.extend_from_slice(&0u16.to_be_bytes());
+            q.extend_from_slice(&1u16.to_be_bytes());
+            q.extend_from_slice(&0u16.to_be_bytes());
+            q.extend_from_slice(&0u16.to_be_bytes());
+            q.extend_from_slice(&0u16.to_be_bytes());
+            encode_dns_name(&mut q, SERVICE_TYPE);
+            q.extend_from_slice(&TYPE_PTR.to_be_bytes());
+            q.extend_from_slice(&qclass.to_be_bytes());
+            q
+        };
+
+        // QU bit set (0x8001) -> preserved in parse_mdns_packet and unicast reply with id
+        let q_qu = build_q(0x1234, 0x8001);
+        let parsed_qu = parse_mdns_packet(&q_qu).unwrap();
+        assert!(parsed_qu.questions[0].wants_unicast());
+        let peer_5353 = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 50), 5353));
+        let (resp_qu, target_qu) = respond_to_mdns_query_for_peer(&q_qu, &cfg, ip, peer_5353).unwrap();
+        assert_eq!(target_qu, peer_5353);
+        assert_eq!(parse_mdns_packet(&resp_qu).unwrap().id, 0x1234);
+
+        // Legacy unicast (src port != 5353, QM query) -> unicast reply with original id, ttl=10, no cache-flush
+        let q_legacy = build_q(0xABCD, CLASS_IN);
+        let peer_ephemeral = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 51), 54321));
+        let (resp_leg, target_leg) = respond_to_mdns_query_for_peer(&q_legacy, &cfg, ip, peer_ephemeral).unwrap();
+        assert_eq!(target_leg, peer_ephemeral);
+        let parsed_leg = parse_mdns_packet(&resp_leg).unwrap();
+        assert_eq!(parsed_leg.id, 0xABCD);
+        for rec in &parsed_leg.answers {
+            let ttl = match rec {
+                MdnsRecord::Ptr { ttl, .. }
+                | MdnsRecord::Srv { ttl, .. }
+                | MdnsRecord::Txt { ttl, .. }
+                | MdnsRecord::A { ttl, .. }
+                | MdnsRecord::Other { ttl, .. } => *ttl,
+            };
+            assert_eq!(ttl, 10);
+        }
+        // Verify cache-flush bit (0x8001) does not appear in legacy unicast response
+        assert!(!resp_leg.windows(2).any(|w| w == [0x80, 0x01]));
+
+        // Standard multicast query (port 5353, QM) -> multicast reply with id = 0
+        let (resp_mc, target_mc) = respond_to_mdns_query_for_peer(&q_legacy, &cfg, ip, peer_5353).unwrap();
+        assert_eq!(target_mc, SocketAddr::from((MDNS_MULTICAST_ADDR, MDNS_PORT)));
+        assert_eq!(parse_mdns_packet(&resp_mc).unwrap().id, 0);
     }
 }

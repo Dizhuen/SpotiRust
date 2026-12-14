@@ -4,17 +4,17 @@
 //! Designed for LG webOS 3.5 (`rustc 1.63.0`, zero external crates).
 
 use spotirust_core::config::AppConfig;
-use spotirust_core::crypto::{base64url_encode, pkce_challenge, random_bytes};
+use spotirust_core::crypto::{base64url_encode, ct_eq, pkce_challenge, random_bytes};
 use spotirust_core::error::{Error, Result};
 use spotirust_core::http::{HttpRequest, HttpResponse, HttpTransport, QueryBuilder};
 use spotirust_core::json::JsonValue;
 use std::fmt;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SPOTIFY_AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";
 pub const SPOTIFY_TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
@@ -25,6 +25,7 @@ pub const REQUEST_LINE_LIMIT: usize = 8 * 1024;
 pub const MAX_PAIRING_HEADERS: usize = 32;
 pub const MAX_CONCURRENT_PAIRING_WORKERS: usize = 2;
 pub const PAIRING_IO_TIMEOUT: Duration = Duration::from_secs(2);
+pub const PAIRING_REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Returns current UNIX epoch time in seconds.
 pub fn now_epoch_secs() -> u64 {
@@ -270,6 +271,11 @@ impl TokenSet {
         cfg.access_token = Some(self.access_token.clone());
         cfg.refresh_token = Some(self.refresh_token.clone());
         cfg.token_expires_epoch = self.expires_at_epoch;
+        cfg.oauth_scope = if self.scope.is_empty() {
+            None
+        } else {
+            Some(self.scope.clone())
+        };
     }
 
     pub fn from_config(cfg: &AppConfig) -> Option<Self> {
@@ -289,7 +295,7 @@ impl TokenSet {
             access_token,
             refresh_token,
             expires_at_epoch: cfg.token_expires_epoch,
-            scope: String::new(),
+            scope: cfg.oauth_scope.clone().unwrap_or_default(),
         })
     }
 }
@@ -352,6 +358,11 @@ fn parse_token_response(
     previous_refresh: Option<&str>,
 ) -> Result<TokenSet> {
     let text = resp.text().unwrap_or_default();
+    if resp.status == 429 {
+        return Err(Error::RateLimited {
+            retry_after_secs: resp.retry_after_secs().unwrap_or(5),
+        });
+    }
     if resp.status >= 400 && resp.status < 500 {
         let error_code = JsonValue::parse(&text)
             .ok()
@@ -696,7 +707,9 @@ impl TvPairingServer {
     }
 
     pub fn pairing_url(&self, local_ip: &str) -> String {
-        format!("http://{}:{}/", local_ip.trim(), self.port)
+        let raw_host = format!("{}:{}", local_ip.trim(), self.port);
+        let host = sanitize_host_header(Some(&raw_host), self.port);
+        format!("http://{}/", host)
     }
 
     pub fn callback_url(&self, _local_ip: &str) -> String {
@@ -777,50 +790,99 @@ pub fn sanitize_host_header(raw: Option<&str>, fallback_port: u16) -> String {
     format!("127.0.0.1:{}", fallback_port)
 }
 
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some(pos + 4);
+    }
+    if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+        return Some(pos + 2);
+    }
+    None
+}
+
 fn handle_pairing_connection(
     mut stream: TcpStream,
     shared: &Arc<Mutex<PairingSharedState>>,
     tx: &mpsc::Sender<PairingResult>,
 ) -> std::io::Result<()> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(PAIRING_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(PAIRING_IO_TIMEOUT));
 
     // Bound total request head (request line + headers) to REQUEST_LINE_LIMIT (8192 bytes)
-    let limited = stream.try_clone()?.take(REQUEST_LINE_LIMIT as u64);
-    let mut reader = BufReader::new(limited);
-
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
-    if n == 0 {
-        return Ok(());
-    }
-    if !request_line.ends_with('\n') {
-        return write_http_response(
-            &mut stream,
-            "414 URI Too Long",
-            "text/plain; charset=utf-8",
-            None,
-            "Request line exceeds 8192 bytes",
-        );
-    }
-
-    let mut raw_host_header: Option<String> = None;
-    let mut header_count: usize = 0;
-    loop {
-        let mut line = String::new();
-        let bytes_read = reader.read_line(&mut line)?;
-        if bytes_read == 0 || line == "\r\n" || line == "\n" {
-            break;
+    // and enforce an overall request deadline against Slowloris attacks.
+    let deadline = Instant::now() + PAIRING_REQUEST_DEADLINE;
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        if let Some(end) = find_header_end(&buf) {
+            break end;
         }
-        if !line.ends_with('\n') {
+        if buf.len() >= REQUEST_LINE_LIMIT {
+            let has_newline = buf[..REQUEST_LINE_LIMIT].contains(&b'\n');
+            let (status, msg) = if !has_newline {
+                ("414 URI Too Long", "Request line exceeds 8192 bytes")
+            } else {
+                (
+                    "431 Request Header Fields Too Large",
+                    "Request headers exceed 8192 bytes",
+                )
+            };
             return write_http_response(
                 &mut stream,
-                "431 Request Header Fields Too Large",
+                status,
                 "text/plain; charset=utf-8",
                 None,
-                "Request headers exceed 8192 bytes",
+                msg,
             );
+        }
+        let remaining = match deadline.checked_duration_since(Instant::now()) {
+            Some(r) if !r.is_zero() => r,
+            _ => {
+                return write_http_response(
+                    &mut stream,
+                    "408 Request Timeout",
+                    "text/plain; charset=utf-8",
+                    None,
+                    "Request timed out",
+                );
+            }
+        };
+        let _ = stream.set_read_timeout(Some(remaining.min(PAIRING_IO_TIMEOUT)));
+        let max_read = (REQUEST_LINE_LIMIT - buf.len()).min(tmp.len());
+        match stream.read(&mut tmp[..max_read]) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(());
+                }
+                break buf.len();
+            }
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return write_http_response(
+                    &mut stream,
+                    "408 Request Timeout",
+                    "text/plain; charset=utf-8",
+                    None,
+                    "Request timed out",
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    let head_str = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head_str.lines();
+    let request_line = match lines.next() {
+        Some(l) if !l.is_empty() => l,
+        _ => return Ok(()),
+    };
+    let mut header_count: usize = 0;
+    for line in lines {
+        if line.is_empty() {
+            break;
         }
         header_count += 1;
         if header_count > MAX_PAIRING_HEADERS {
@@ -831,13 +893,6 @@ fn handle_pairing_connection(
                 None,
                 "Too many request headers",
             );
-        }
-        let trimmed = line.trim_end_matches(|c| c == '\r' || c == '\n');
-        if let Some(colon) = trimmed.find(':') {
-            let name = trimmed[..colon].trim();
-            if name.eq_ignore_ascii_case("host") {
-                raw_host_header = Some(trimmed[colon + 1..].to_string());
-            }
         }
     }
 
@@ -861,13 +916,12 @@ fn handle_pairing_connection(
 
     match path {
         "/" => {
-            let (prefill_cid, port) = {
+            let (prefill_cid, port, pkce_state) = {
                 let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                (guard.client_id.clone(), guard.port)
+                (guard.client_id.clone(), guard.port, guard.pkce.state.clone())
             };
-            
             let callback_hint = format!("http://127.0.0.1:{}{REDIRECT_PATH}", port);
-            let html = render_pairing_page(&prefill_cid, &callback_hint);
+            let html = render_pairing_page(&prefill_cid, &callback_hint, &pkce_state);
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -893,42 +947,68 @@ fn handle_pairing_connection(
                     &html,
                 );
             }
-        if !looks_like_client_id(&submitted_cid) {
-            let html = render_error_page(
-                "Некорректный Client ID: требуется 32 шестнадцатеричных символа (0-9, a-f).",
-            );
-            return write_http_response(
-                &mut stream,
-                "400 Bad Request",
-                "text/html; charset=utf-8",
-                None,
-                &html,
-            );
-        }
-        let submitted_redirect_uri = params
-            .iter()
-            .find(|(k, _)| k == "redirect_uri")
-            .map(|(_, v)| v.trim().to_string())
-            .unwrap_or_default();
+            if !looks_like_client_id(&submitted_cid) {
+                let html = render_error_page(
+                    "Некорректный Client ID: требуется 32 шестнадцатеричных символа (0-9, a-f).",
+                );
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/html; charset=utf-8",
+                    None,
+                    &html,
+                );
+            }
+            let submitted_redirect_uri = params
+                .iter()
+                .find(|(k, _)| k == "redirect_uri")
+                .map(|(_, v)| v.trim().to_string())
+                .unwrap_or_default();
             let auth_url = {
                 let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                // Do not let an arbitrary /start request overwrite an already-bound Client ID
-                if !guard.client_id.is_empty() && guard.client_id != submitted_cid {
-                    let html = render_error_page(
-                        "Сессия входа уже привязана к другому Client ID. Перезапустите вход на ТВ.",
-                    );
-                    return write_http_response(
-                        &mut stream,
-                        "409 Conflict",
-                        "text/html; charset=utf-8",
-                        None,
-                        &html,
-                    );
-                }
-                let _ = sanitize_host_header(raw_host_header.as_deref(), guard.port);
-                let redirect_uri = if !submitted_redirect_uri.is_empty() && (submitted_redirect_uri.strip_prefix("http://").is_some_and(|s| s.starts_with("127.0.0.1") || s.starts_with("[::1]")) || submitted_redirect_uri.starts_with("https://")) { submitted_redirect_uri } else { format!("http://127.0.0.1:{}{REDIRECT_PATH}", guard.port) };
-                guard.client_id = submitted_cid.clone();
-                guard.redirect_uri = redirect_uri.clone();
+                // Do not let an arbitrary /start request overwrite an already-bound Client ID or redirect_uri
+                let default_redirect = format!("http://127.0.0.1:{}{REDIRECT_PATH}", guard.port);
+                let candidate_redirect = if !submitted_redirect_uri.is_empty()
+                    && (submitted_redirect_uri
+                        .strip_prefix("http://")
+                        .map_or(false, |s| s.starts_with("127.0.0.1") || s.starts_with("[::1]"))
+                        || submitted_redirect_uri.starts_with("https://"))
+                {
+                    submitted_redirect_uri
+                } else {
+                    default_redirect
+                };
+                let redirect_uri = if !guard.client_id.is_empty() {
+                    if guard.client_id != submitted_cid {
+                        let html = render_error_page(
+                            "Сессия входа уже привязана к другому Client ID. Перезапустите вход на ТВ.",
+                        );
+                        return write_http_response(
+                            &mut stream,
+                            "409 Conflict",
+                            "text/html; charset=utf-8",
+                            None,
+                            &html,
+                        );
+                    }
+                    if candidate_redirect != guard.redirect_uri {
+                        let html = render_error_page(
+                            "Сессия входа уже привязана к другому Redirect URI. Перезапустите вход на ТВ.",
+                        );
+                        return write_http_response(
+                            &mut stream,
+                            "409 Conflict",
+                            "text/html; charset=utf-8",
+                            None,
+                            &html,
+                        );
+                    }
+                    guard.redirect_uri.clone()
+                } else {
+                    guard.client_id = submitted_cid.clone();
+                    guard.redirect_uri = candidate_redirect.clone();
+                    candidate_redirect
+                };
                 guard
                     .pkce
                     .authorize_url(&submitted_cid, &redirect_uri, OAuthScopes::WEB_SCOPES)
@@ -957,24 +1037,37 @@ fn handle_pairing_connection(
                 .find(|(k, _)| k == "callback_url")
                 .map(|(_, v)| v.trim().to_string())
                 .unwrap_or_default();
-            let extracted_query = match raw_input.find('?') {
-                Some(idx) => &raw_input[idx + 1..],
+            let form_state = params
+                .iter()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.trim().to_string())
+                .filter(|s| !s.is_empty());
+            // Strip any URL #fragment before parsing query parameters
+            let without_fragment = match raw_input.find('#') {
+                Some(idx) => &raw_input[..idx],
                 None => raw_input.as_str(),
+            };
+            let is_url_or_query = without_fragment.contains('?')
+                || without_fragment.contains('=')
+                || without_fragment.contains("://");
+            let extracted_query = match without_fragment.find('?') {
+                Some(idx) => &without_fragment[idx + 1..],
+                None => without_fragment,
             };
             let parsed = parse_query_params(extracted_query);
             let mut code: Option<String> = None;
-            let mut state: Option<String> = None;
+            let mut url_state: Option<String> = None;
             let mut oauth_error: Option<String> = None;
             for (k, v) in parsed {
                 match k.as_str() {
                     "code" => code = Some(v),
-                    "state" => state = Some(v),
+                    "state" => url_state = Some(v),
                     "error" => oauth_error = Some(v),
                     _ => {}
                 }
             }
-            if code.is_none() && !raw_input.is_empty() && !raw_input.contains("://") && !raw_input.contains('=') {
-                code = Some(raw_input.clone());
+            if code.is_none() && !without_fragment.is_empty() && !is_url_or_query {
+                code = Some(without_fragment.to_string());
             }
             if let Some(err) = oauth_error {
                 let html = render_error_page(&format!("Spotify отклонил вход: {}", html_escape(&err)));
@@ -993,11 +1086,26 @@ fn handle_pairing_connection(
                 let html = render_error_page("Сначала нажмите «1. Войти через Spotify» с вашим Client ID.");
                 return write_http_response(&mut stream, "400 Bad Request", "text/html; charset=utf-8", None, &html);
             }
-            if let Some(s) = state.as_deref() {
-                if s != expected_state.as_str() {
-                    let html = render_error_page("Ошибка проверки безопасности (CSRF state mismatch). Начните вход заново.");
-                    return write_http_response(&mut stream, "400 Bad Request", "text/html; charset=utf-8", None, &html);
+            let form_state_valid = match form_state.as_deref() {
+                Some(s) => ct_eq(s.as_bytes(), expected_state.as_bytes()),
+                None => true,
+            };
+            let state_ok = if !form_state_valid {
+                false
+            } else if is_url_or_query {
+                match url_state.as_deref() {
+                    Some(s) => ct_eq(s.as_bytes(), expected_state.as_bytes()),
+                    None => false,
                 }
+            } else {
+                match form_state.as_deref() {
+                    Some(s) => ct_eq(s.as_bytes(), expected_state.as_bytes()),
+                    None => false,
+                }
+            };
+            if !state_ok {
+                let html = render_error_page("Ошибка проверки безопасности (CSRF state mismatch). Начните вход заново.");
+                return write_http_response(&mut stream, "400 Bad Request", "text/html; charset=utf-8", None, &html);
             }
             let auth_code = match code {
                 Some(c) if !c.is_empty() => c,
@@ -1016,7 +1124,7 @@ fn handle_pairing_connection(
             let html = render_success_page();
             write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", None, &html)
         }
-   "/login" |      "/callback" => {
+        "/login" | "/callback" => {
             let params = parse_query_params(query);
             let mut code: Option<String> = None;
             let mut state: Option<String> = None;
@@ -1049,8 +1157,20 @@ fn handle_pairing_connection(
                     guard.pkce.verifier.clone(),
                 )
             };
+            if client_id.is_empty() {
+                let html = render_error_page(
+                    "Сначала нажмите «1. Войти через Spotify» с вашим Client ID.",
+                );
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/html; charset=utf-8",
+                    None,
+                    &html,
+                );
+            }
             match state.as_deref() {
-                Some(s) if s == expected_state.as_str() => {}
+                Some(s) if ct_eq(s.as_bytes(), expected_state.as_bytes()) => {}
                 _ => {
                     let html = render_error_page(
                         "Ошибка проверки безопасности (CSRF state mismatch). Попробуйте снова.",
@@ -1198,9 +1318,10 @@ fn html_escape(input: &str) -> String {
     out
 }
 
-fn render_pairing_page(prefill_client_id: &str, callback_hint: &str) -> String {
+fn render_pairing_page(prefill_client_id: &str, callback_hint: &str, csrf_state: &str) -> String {
     let escaped_cid = html_escape(prefill_client_id);
     let escaped_cb = html_escape(callback_hint);
+    let escaped_state = html_escape(csrf_state);
     format!(
         r#"<!DOCTYPE html>
 <html lang="ru">
@@ -1232,6 +1353,7 @@ code{{color:#1DB954}}
 <hr style="border:none;border-top:1px solid #333;margin:20px 0">
 <p>2. После входа Spotify перенаправит на <code>127.0.0.1</code> (страница не откроется — это нормально). Скопируйте ссылку из адресной строки и вставьте сюда:</p>
 <form action="/complete" method="GET">
+<input type="hidden" name="state" value="{2}">
 <label for="callback_url">Ссылка из адресной строки</label>
 <input id="callback_url" name="callback_url" type="text" placeholder="Вставьте ссылку после входа (?code=...)" required autocomplete="off">
 <button type="submit">2. Завершить вход на ТВ</button>
@@ -1240,7 +1362,7 @@ code{{color:#1DB954}}
 </div>
 </body>
 </html>"#,
-        escaped_cid, escaped_cb
+        escaped_cid, escaped_cb, escaped_state
     )
 }
 
@@ -1544,6 +1666,13 @@ mod tests {
         let hijack_resp = http_get_raw(port, "/start?client_id=11111111111111111111111111111111");
         assert!(hijack_resp.starts_with("HTTP/1.1 409 Conflict"));
 
+        // 2c. Attempting to overwrite bound redirect_uri on the same client_id is rejected (409)
+        let hijack_redir = http_get_raw(
+            port,
+            "/start?client_id=abcdef0123456789abcdef0123456789&redirect_uri=https%3A%2F%2Fevil.example%2Fcb",
+        );
+        assert!(hijack_redir.starts_with("HTTP/1.1 409 Conflict"));
+
         // 3. GET /login with WRONG state -> 400 Bad Request, nothing sent on channel
         let bad_cb = http_get_raw(port, "/login?code=evil_code&state=WRONG_STATE");
         assert!(bad_cb.starts_with("HTTP/1.1 400 Bad Request"));
@@ -1608,6 +1737,97 @@ mod tests {
         // Port-in-use error mentions port number cleanly
         let err = TvPairingServer::start(port, None).err().unwrap();
         assert!(err.to_string().contains("already in use"));
+
+        server.stop();
+    }
+
+    #[test]
+    fn test_token_429_rate_limited_and_config_roundtrip() {
+        let mock_429 = MockHttpClient::new();
+        mock_429.stub(
+            "/api/token",
+            429,
+            vec![("Retry-After".into(), "17".into())],
+            b"Too Many Requests".to_vec(),
+        );
+        let err = refresh_token(&mock_429, "cid_123", "ref_123").unwrap_err();
+        assert_eq!(err, Error::RateLimited { retry_after_secs: 17 });
+
+        let mut cfg = AppConfig::default();
+        assert!(TokenSet::from_config(&cfg).is_none());
+        let ts = TokenSet {
+            client_id: "0123456789abcdef0123456789abcdef".into(),
+            access_token: "ACC_SAVE".into(),
+            refresh_token: "REF_SAVE".into(),
+            expires_at_epoch: 1_900_000_000,
+            scope: "user-read-private streaming".into(),
+        };
+        ts.apply_to_config(&mut cfg);
+        assert_eq!(TokenSet::from_config(&cfg), Some(ts));
+    }
+
+    #[test]
+    fn test_complete_endpoint_csrf_and_fragment_and_unbound_login() {
+        let (mut server, rx) = TvPairingServer::start(0, None).unwrap();
+        let port = server.port();
+        let pkce = server.pkce();
+
+        // /login before /start (empty client_id) must be rejected with 400
+        let early = http_get_raw(port, &format!("/login?code=abc&state={}", pkce.state));
+        assert!(early.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(rx.try_recv().is_err());
+
+        // Bind client_id via /start
+        let start = http_get_raw(port, "/start?client_id=abcdef0123456789abcdef0123456789");
+        assert!(start.starts_with("HTTP/1.1 302 Found"));
+
+        // Pairing page / must include hidden CSRF state input for /complete
+        let index = http_get_raw(port, "/");
+        assert!(index.contains(&format!("name=\"state\" value=\"{}\"", pkce.state)));
+
+        // /complete with raw code and NO state must be rejected (no CSRF bypass)
+        let raw_no_state = http_get_raw(port, "/complete?callback_url=RAW_CODE_NO_STATE");
+        assert!(raw_no_state.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(rx.try_recv().is_err());
+
+        // /complete with raw code and WRONG form state must be rejected
+        let raw_bad_state = http_get_raw(
+            port,
+            "/complete?callback_url=RAW_CODE_BAD&state=WRONG_STATE",
+        );
+        assert!(raw_bad_state.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(rx.try_recv().is_err());
+
+        // /complete with raw code and VALID hidden form state succeeds
+        let raw_ok = http_get_raw(
+            port,
+            &format!("/complete?callback_url=RAW_CODE_OK&state={}", pkce.state),
+        );
+        assert!(raw_ok.starts_with("HTTP/1.1 200 OK"));
+        let delivered_raw = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(delivered_raw.code, "RAW_CODE_OK");
+
+        // /complete with URL missing state= must be rejected even if form state is provided
+        let missing_state = http_get_raw(
+            port,
+            &format!(
+                "/complete?callback_url=http%3A%2F%2F127.0.0.1%3A8989%2Flogin%3Fcode%3Devil&state={}",
+                pkce.state
+            ),
+        );
+        assert!(missing_state.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(rx.try_recv().is_err());
+
+        // /complete with valid URL + #fragment must strip fragment and succeed
+        let pasted = format!(
+            "http://127.0.0.1:{}/login?code=CODE_FRAG&state={}#_=_",
+            port, pkce.state
+        );
+        let q = spotirust_core::http::url_encode(&pasted);
+        let ok = http_get_raw(port, &format!("/complete?callback_url={}", q));
+        assert!(ok.starts_with("HTTP/1.1 200 OK"));
+        let delivered = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(delivered.code, "CODE_FRAG");
 
         server.stop();
     }
