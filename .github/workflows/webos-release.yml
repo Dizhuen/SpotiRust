@@ -1,0 +1,126 @@
+name: webOS 3.5 CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Generate Roboto font atlas & Spotify TV SVG icon atlas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-roboto python3-pil python3-cairo
+          mkdir -p assets/icons artifacts_check
+          python3 scripts/gen_font_atlas.py
+          python3 scripts/gen_icon_atlas.py
+      - name: Run unit tests, self-test, RAM/CPU budget check, and 1080p visual parity audit
+        run: |
+          cargo test --workspace
+          cargo run --release --bin spotirust -- --self-test
+          cargo run --release --bin spotirust -- --bench-budget
+          cargo run --release --bin spotirust -- --render-screens artifacts_check/screens
+          python3 scripts/verify_ui_parity.py artifacts_check/screens
+      - name: Upload 1080p UI mockups
+        uses: actions/upload-artifact@v4
+        with:
+          name: spotirust-ui-mockups
+          path: artifacts_check/screens/*.png
+
+  build-webos-ipk:
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabi
+      - name: Install webosbrew toolchain, Roboto/SVG asset tools, and ares-package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bzip2 fonts-roboto python3-pil python3-cairo
+          mkdir -p assets/icons artifacts_check
+          python3 scripts/gen_font_atlas.py
+          python3 scripts/gen_icon_atlas.py
+          npm install -g @webos-tools/cli@3.2.6
+          mkdir -p "$HOME/webos-sdk"
+          curl -sSL "https://github.com/webosbrew/native-toolchain/releases/download/webos-d7ed7ee.6/arm-webos-linux-gnueabi_sdk-buildroot_linux-aarch64.tar.bz2" \
+            | tar -xjf - -C "$HOME/webos-sdk" --strip-components=1
+          "$HOME/webos-sdk/relocate-sdk.sh"
+      - name: Cross-compile and package LG webOS 3.5 IPK via ares-package
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER: /home/runner/webos-sdk/bin/arm-webos-linux-gnueabi-gcc
+          RUSTFLAGS: "-C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib"
+        run: |
+          umask 022
+          cargo build --release --target armv7-unknown-linux-gnueabi --bin spotirust
+          STAGE="$PWD/build/webos/app"
+          mkdir -p "$STAGE/lib" "$PWD/dist"
+          cp target/armv7-unknown-linux-gnueabi/release/spotirust "$STAGE/spotirust"
+          chmod 755 "$STAGE/spotirust"
+          cp packaging/webos/appinfo.json "$STAGE/appinfo.json"
+          if [[ -f /etc/ssl/certs/ca-certificates.crt ]]; then cp /etc/ssl/certs/ca-certificates.crt "$STAGE/cacert.pem"; fi
+          SYSROOT="$HOME/webos-sdk/arm-webos-linux-gnueabi/sysroot"
+          for lib in libcurl.so.4 libssl.so.1.1 libcrypto.so.1.1; do
+            if [[ -f "$SYSROOT/usr/lib/$lib" ]]; then cp -L "$SYSROOT/usr/lib/$lib" "$STAGE/lib/$lib"; fi
+          done
+          python3 - "$STAGE" << 'PYEOF'
+          import math, os, sys, cairo
+          from PIL import Image
+          d = sys.argv[1]
+          def render_spotify_icon(path, w, h, bg):
+              surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+              ctx = cairo.Context(surf)
+              ctx.set_antialias(cairo.ANTIALIAS_BEST)
+              ctx.set_source_rgb(*bg)
+              ctx.paint()
+              r = min(w, h) * 0.36
+              cx, cy = w / 2.0, h / 2.0
+              ctx.arc(cx, cy, r, 0, 2 * math.pi)
+              ctx.set_source_rgb(29/255, 185/255, 84/255)
+              ctx.fill()
+              ctx.set_source_rgb(18/255, 18/255, 18/255)
+              ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+              for frac, lw, arc_span in [(0.56, 0.11, 0.55), (0.34, 0.095, 0.48), (0.12, 0.08, 0.40)]:
+                  ctx.set_line_width(r * lw)
+                  arc_r = r * (1.2 + frac * 0.8)
+                  cy_arc = cy + arc_r - r * (frac - 0.18)
+                  ctx.arc(cx, cy_arc, arc_r, -math.pi/2 - arc_span, -math.pi/2 + arc_span)
+                  ctx.stroke()
+              buf = bytes(surf.get_data())
+              rgba = bytearray(len(buf))
+              for i in range(0, len(buf), 4):
+                  rgba[i], rgba[i+1], rgba[i+2], rgba[i+3] = buf[i+2], buf[i+1], buf[i], buf[i+3]
+              Image.frombytes("RGBA", (w, h), bytes(rgba)).save(path)
+          render_spotify_icon(os.path.join(d, "icon.png"), 80, 80, (18/255, 18/255, 18/255))
+          render_spotify_icon(os.path.join(d, "largeIcon.png"), 130, 130, (18/255, 18/255, 18/255))
+          render_spotify_icon(os.path.join(d, "splash.png"), 1920, 1080, (18/255, 18/255, 18/255))
+          PYEOF
+          ares-package "$STAGE" -o "$PWD/dist"
+          ls -lh "$PWD/dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spotirust-webos-ipk
+          path: dist/
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(python3 -c "import json; print(json.load(open('packaging/webos/appinfo.json'))['version'])")
+          TAG="v${VERSION}"
+          gh release view "${TAG}" >/dev/null 2>&1 \
+            && gh release upload "${TAG}" dist/* --clobber \
+            || gh release create "${TAG}" dist/* --title "SpotiRust ${TAG} (LG webOS 3.5)" --notes "Native std-only Rust Spotify TV client for LG webOS 3.5: OAuth PKCE TV QR pairing, Spotify Connect Zeroconf + Web API control, Starfish/NDL hardware audio, synced lyrics (Spotify + LRCLIB), Jam sessions with QR, Track Radio, Smart Queue with optimistic UI, Search with TV keyboard, Home recommendations, and verified 1080p Spotify TV UI parity."
