@@ -892,7 +892,7 @@ fn handle_pairing_connection(
                     None,
                     &html,
                 );
-         
+            }
         if !looks_like_client_id(&submitted_cid) {
             let html = render_error_page(
                 "Некорректный Client ID: требуется 32 шестнадцатеричных символа (0-9, a-f).",
