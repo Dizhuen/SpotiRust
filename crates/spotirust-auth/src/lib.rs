@@ -680,8 +680,8 @@ impl TvPairingServer {
         format!("http://{}:{}/", local_ip.trim(), self.port)
     }
 
-    pub fn callback_url(&self, local_ip: &str) -> String {
-        format!("http://{}:{}/callback", local_ip.trim(), self.port)
+    pub fn callback_url(&self, _local_ip: &str) -> String {
+        format!("http://127.0.0.1:{}/callback", self.port)
     }
 
     pub fn stop(&mut self) {
@@ -846,8 +846,8 @@ fn handle_pairing_connection(
                 let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 (guard.client_id.clone(), guard.port)
             };
-            let host = sanitize_host_header(raw_host_header.as_deref(), port);
-            let callback_hint = format!("http://{}/callback", host);
+            
+            let callback_hint = format!("http://127.0.0.1:{}/callback", port);
             let html = render_pairing_page(&prefill_cid, &callback_hint);
             write_http_response(
                 &mut stream,
@@ -889,8 +889,8 @@ fn handle_pairing_connection(
                         &html,
                     );
                 }
-                let host = sanitize_host_header(raw_host_header.as_deref(), guard.port);
-                let redirect_uri = format!("http://{}/callback", host);
+                let _ = sanitize_host_header(raw_host_header.as_deref(), guard.port);
+                let redirect_uri = format!("http://127.0.0.1:{}/callback", guard.port);
                 guard.client_id = submitted_cid.clone();
                 guard.redirect_uri = redirect_uri.clone();
                 guard
@@ -913,6 +913,72 @@ fn handle_pairing_connection(
                 Some(&auth_url),
                 "Redirecting to Spotify...",
             )
+        }
+        "/complete" => {
+            let params = parse_query_params(query);
+            let raw_input = params
+                .iter()
+                .find(|(k, _)| k == "callback_url")
+                .map(|(_, v)| v.trim().to_string())
+                .unwrap_or_default();
+            let extracted_query = match raw_input.find('?') {
+                Some(idx) => &raw_input[idx + 1..],
+                None => raw_input.as_str(),
+            };
+            let parsed = parse_query_params(extracted_query);
+            let mut code: Option<String> = None;
+            let mut state: Option<String> = None;
+            let mut oauth_error: Option<String> = None;
+            for (k, v) in parsed {
+                match k.as_str() {
+                    "code" => code = Some(v),
+                    "state" => state = Some(v),
+                    "error" => oauth_error = Some(v),
+                    _ => {}
+                }
+            }
+            if code.is_none() && !raw_input.is_empty() && !raw_input.contains("://") && !raw_input.contains('=') {
+                code = Some(raw_input.clone());
+            }
+            if let Some(err) = oauth_error {
+                let html = render_error_page(&format!("Spotify отклонил вход: {}", html_escape(&err)));
+                return write_http_response(&mut stream, "400 Bad Request", "text/html; charset=utf-8", None, &html);
+            }
+            let (expected_state, client_id, redirect_uri, verifier) = {
+                let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.pkce.state.clone(),
+                    guard.client_id.clone(),
+                    guard.redirect_uri.clone(),
+                    guard.pkce.verifier.clone(),
+                )
+            };
+            if client_id.is_empty() {
+                let html = render_error_page("Сначала нажмите «1. Войти через Spotify» с вашим Client ID.");
+                return write_http_response(&mut stream, "400 Bad Request", "text/html; charset=utf-8", None, &html);
+            }
+            if let Some(s) = state.as_deref() {
+                if s != expected_state.as_str() {
+                    let html = render_error_page("Ошибка проверки безопасности (CSRF state mismatch). Начните вход заново.");
+                    return write_http_response(&mut stream, "400 Bad Request", "text/html; charset=utf-8", None, &html);
+                }
+            }
+            let auth_code = match code {
+                Some(c) if !c.is_empty() => c,
+                _ => {
+                    let html = render_error_page("Не найден параметр code=. Вставьте полную ссылку из адресной строки.");
+                    return write_http_response(&mut stream, "400 Bad Request", "text/html; charset=utf-8", None, &html);
+                }
+            };
+            let _ = tx.send(PairingResult {
+                code: auth_code,
+                state: expected_state,
+                client_id,
+                redirect_uri,
+                code_verifier: verifier,
+            });
+            let html = render_success_page();
+            write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", None, &html)
         }
         "/callback" => {
             let params = parse_query_params(query);
@@ -1121,13 +1187,20 @@ code{{color:#1DB954}}
 <body>
 <div class="card">
 <h1>SpotiRust TV</h1>
-<p>Вставьте Spotify Client ID вашего приложения и нажмите кнопку ниже для входа на телевизоре.</p>
-<form action="/start" method="GET">
+<p>1. Укажите в Spotify Dashboard Redirect URI: <code>{1}</code>, введите Client ID и откройте вход.</p>
+<form action="/start" method="GET" target="_blank">
 <label for="client_id">Spotify Client ID</label>
-<input id="client_id" name="client_id" type="text" value="{}" placeholder="32-символьный Client ID" required autocomplete="off">
-<button type="submit">Войти через Spotify</button>
+<input id="client_id" name="client_id" type="text" value="{0}" placeholder="32-символьный Client ID" required autocomplete="off">
+<button type="submit">1. Войти через Spotify</button>
 </form>
-<div class="hint">Redirect URI для Spotify Dashboard:<br><code>{}</code></div>
+<hr style="border:none;border-top:1px solid #333;margin:20px 0">
+<p>2. После входа Spotify перенаправит на <code>127.0.0.1</code> (страница не откроется — это нормально). Скопируйте ссылку из адресной строки и вставьте сюда:</p>
+<form action="/complete" method="GET">
+<label for="callback_url">Ссылка из адресной строки</label>
+<input id="callback_url" name="callback_url" type="text" placeholder="Вставьте ссылку после входа (?code=...)" required autocomplete="off">
+<button type="submit">2. Завершить вход на ТВ</button>
+</form>
+<div class="hint">Redirect URI для Spotify Dashboard:<br><code>{1}</code></div>
 </div>
 </body>
 </html>"#,
