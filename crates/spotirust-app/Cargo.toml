@@ -15,6 +15,7 @@ native-playback = [
     "dep:librespot-connect",
     "dep:librespot-metadata",
     "dep:tokio",
+    "dep:vergen",
 ]
 
 [dependencies]
@@ -33,3 +34,8 @@ librespot-playback = { version = "0.8", default-features = false, features = ["r
 librespot-connect = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 librespot-metadata = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"], optional = true }
+
+[build-dependencies]
+# Pin vergen 9.0.6 to avoid vergen-lib 0.1.6 vs 9.1.0 split in librespot-core 0.8 build.rs
+# (see https://github.com/rustyhorde/vergen/issues/478)
+vergen = { version = "=9.0.6", default-features = false, optional = true }
