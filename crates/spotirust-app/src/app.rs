@@ -1070,6 +1070,7 @@ pub fn run_tv_app() -> Result<()> {
     let mut ui = UiState::new();
     if tokens.current_token().is_none() {
         ui.screen = ScreenId::Login;
+        ui.focus = UiState::default_focus_for(ScreenId::Login);
         if let Some(ref srv) = pairing_server {
             ui.login_pairing_url = srv.pairing_url(&lan_ip);
             ui.login_auth_url = ui.login_pairing_url.clone();
