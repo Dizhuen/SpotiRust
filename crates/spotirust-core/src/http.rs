@@ -485,10 +485,12 @@ impl HttpTransport for MockHttpClient {
             .unwrap_or_else(|e| e.into_inner())
             .push(req.clone());
         let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-        for (needle, resp) in routes.iter() {
-            if req.url.contains(needle.as_str()) {
-                return Ok(resp.clone());
-            }
+        if let Some((_, resp)) = routes
+            .iter()
+            .filter(|(needle, _)| req.url.contains(needle.as_str()))
+            .max_by_key(|(needle, _)| needle.len())
+        {
+            return Ok(resp.clone());
         }
         Err(Error::Network(format!("No mock route for {}", req.url)))
     }

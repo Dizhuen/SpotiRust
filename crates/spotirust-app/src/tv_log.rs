@@ -1,22 +1,35 @@
-//! File-based runtime and crash logging to `/tmp` on LG webOS TV (modeled on RustTube).
+//! File-based runtime and crash logging to `/tmp` (with `/var/tmp` fallback and
+//! optional persistent secondary app directory) on LG webOS TV.
 //!
 //! Writes:
-//! - `/tmp/spotirust.log`: timestamped lifecycle & event log (truncated on each launch, capped at 256 KB).
-//! - `/tmp/spotirust_crash.log`: panic hook + POSIX fatal signal (`SIGSEGV`/`SIGABRT`/`SIGILL`/`SIGBUS`/`SIGFPE`) crash log.
+//! - `/tmp/spotirust.log` (fallback `/var/tmp/spotirust.log`) + optional `<dir>/spotirust.log`:
+//!   timestamped lifecycle & event log (truncated on each launch, capped at 256 KB).
+//! - `/tmp/spotirust_crash.log` (fallback `/var/tmp/spotirust_crash.log`) + optional
+//!   `<dir>/spotirust_crash.log`: panic hook + POSIX fatal signal crash log.
+//! - Also mirrors lines to `stderr` for SSH / webOS journal visibility.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
 pub const RUNTIME_LOG_PATH: &str = "/tmp/spotirust.log";
+pub const FALLBACK_RUNTIME_LOG_PATH: &str = "/var/tmp/spotirust.log";
 pub const CRASH_LOG_PATH: &str = "/tmp/spotirust_crash.log";
+pub const FALLBACK_CRASH_LOG_PATH: &str = "/var/tmp/spotirust_crash.log";
 const MAX_LOG_BYTES: usize = 256 * 1024;
+const MAX_EARLY_BUFFER_BYTES: usize = 32 * 1024;
 
 struct LoggerState {
     start: Instant,
-    file: Option<File>,
+    primary_file: Option<File>,
+    primary_path: String,
+    secondary_file: Option<File>,
+    secondary_path: Option<PathBuf>,
+    secondary_crash_path: Option<PathBuf>,
+    early_buffer: Vec<u8>,
     written: usize,
 }
 
@@ -55,24 +68,103 @@ pub const PHASE_TEXTURE_UPLOAD: usize = 7;
 pub const PHASE_RENDER_FRAME: usize = 8;
 pub const PHASE_SHUTDOWN: usize = 9;
 
-/// Initializes `/tmp/spotirust.log`, installs the panic hook writing to `/tmp/spotirust_crash.log`,
-/// and registers async-signal-safe POSIX fatal signal handlers on Unix.
-pub fn init() {
-    if let Ok(mut guard) = LOGGER.lock() {
-        if guard.is_none() {
-            let file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(RUNTIME_LOG_PATH)
-                .ok();
-            *guard = Some(LoggerState {
-                start: Instant::now(),
-                file,
-                written: 0,
-            });
+#[cfg(unix)]
+fn chmod_world_rw(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
+}
+
+#[cfg(not(unix))]
+fn chmod_world_rw(_path: &Path) {}
+
+fn open_log_file(path: &Path, truncate: bool) -> Option<File> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
         }
     }
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    match opts.open(path) {
+        Ok(file) => {
+            chmod_world_rw(path);
+            Some(file)
+        }
+        Err(_) => None,
+    }
+}
+
+fn open_primary_runtime_log() -> (Option<File>, String) {
+    let primary = Path::new(RUNTIME_LOG_PATH);
+    if let Some(f) = open_log_file(primary, true) {
+        return (Some(f), RUNTIME_LOG_PATH.to_string());
+    }
+    let fallback = Path::new(FALLBACK_RUNTIME_LOG_PATH);
+    if let Some(f) = open_log_file(fallback, true) {
+        return (Some(f), FALLBACK_RUNTIME_LOG_PATH.to_string());
+    }
+    (None, "<stderr-only>".to_string())
+}
+
+fn write_crash_file(path: &Path, msg: &str, append: bool) -> bool {
+    if let Some(mut f) = open_log_file(path, !append) {
+        let ok = f.write_all(msg.as_bytes()).is_ok();
+        let _ = f.flush();
+        return ok;
+    }
+    false
+}
+
+fn write_crash_everywhere(msg: &str, append: bool) {
+    if !write_crash_file(Path::new(CRASH_LOG_PATH), msg, append) {
+        let _ = write_crash_file(Path::new(FALLBACK_CRASH_LOG_PATH), msg, append);
+    }
+    // Use try_lock() so a panic while holding LOGGER never self-deadlocks.
+    let secondary_crash = match LOGGER.try_lock() {
+        Ok(g) => g.as_ref().and_then(|s| s.secondary_crash_path.clone()),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            e.into_inner()
+                .as_ref()
+                .and_then(|s| s.secondary_crash_path.clone())
+        }
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    if let Some(sec_path) = secondary_crash {
+        let _ = write_crash_file(&sec_path, msg, append);
+    }
+}
+
+/// Initializes `/tmp/spotirust.log` (with `/var/tmp/spotirust.log` fallback),
+/// installs the panic hook writing to `/tmp/spotirust_crash.log` (and secondary dir if set),
+/// and registers async-signal-safe POSIX fatal signal handlers on Unix.
+pub fn init() {
+    let primary_path_msg = {
+        let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let (primary_file, primary_path) = open_primary_runtime_log();
+            let msg = primary_path.clone();
+            *guard = Some(LoggerState {
+                start: Instant::now(),
+                primary_file,
+                primary_path,
+                secondary_file: None,
+                secondary_path: None,
+                secondary_crash_path: None,
+                early_buffer: Vec::new(),
+                written: 0,
+            });
+            msg
+        } else if let Some(ref s) = *guard {
+            s.primary_path.clone()
+        } else {
+            String::new()
+        }
+    };
 
     std::panic::set_hook(Box::new(|info| {
         let thread_name = std::thread::current()
@@ -87,44 +179,150 @@ pub fn init() {
             "[SpotiRust PANIC] thread={} phase={} {}\n",
             thread_name, phase, info
         );
-        let _ = std::fs::write(CRASH_LOG_PATH, &msg);
-        log_line("PANIC", &msg);
+        write_crash_everywhere(&msg, false);
+        try_log_line("PANIC", &msg);
         eprint!("{}", msg);
     }));
 
     #[cfg(unix)]
     install_signal_handlers();
 
-    log_line("BOOT", "SpotiRust logger initialized (/tmp/spotirust.log)");
+    log_line(
+        "BOOT",
+        &format!("SpotiRust logger initialized ({})", primary_path_msg),
+    );
 }
 
-/// Appends a single timestamped line to `/tmp/spotirust.log`.
-pub fn log_line(tag: &str, msg: &str) {
-    if let Ok(mut guard) = LOGGER.lock() {
+/// Attaches a persistent secondary log directory (e.g. `config_dir`) so logs are written
+/// to BOTH `/tmp/spotirust.log` AND `<dir>/spotirust.log`, and crashes are also recorded
+/// in `<dir>/spotirust_crash.log`. Any early boot lines logged before this call are
+/// immediately replayed into `<dir>/spotirust.log`.
+#[allow(dead_code)]
+pub fn add_secondary_log_dir(dir: &Path) {
+    let runtime_path = dir.join("spotirust.log");
+    let crash_path = dir.join("spotirust_crash.log");
+
+    let mut attached = false;
+    {
+        let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let (primary_file, primary_path) = open_primary_runtime_log();
+            *guard = Some(LoggerState {
+                start: Instant::now(),
+                primary_file,
+                primary_path,
+                secondary_file: None,
+                secondary_path: None,
+                secondary_crash_path: None,
+                early_buffer: Vec::new(),
+                written: 0,
+            });
+        }
         if let Some(ref mut state) = *guard {
-            if state.written >= MAX_LOG_BYTES {
-                return;
-            }
-            let elapsed = state.start.elapsed();
-            let line = format!(
-                "[+{:4}.{:03}] [{}] {}\n",
-                elapsed.as_secs(),
-                elapsed.subsec_millis(),
-                tag,
-                msg.trim_end()
-            );
-            if let Some(ref mut f) = state.file {
-                if f.write_all(line.as_bytes()).is_ok() {
-                    let _ = f.flush();
-                    state.written = state.written.saturating_add(line.len());
+            if let Some(mut sec_file) = open_log_file(&runtime_path, true) {
+                if !state.early_buffer.is_empty() {
+                    let _ = sec_file.write_all(&state.early_buffer);
+                    let _ = sec_file.flush();
+                    state.early_buffer.clear();
                 }
+                state.secondary_file = Some(sec_file);
+                state.secondary_path = Some(runtime_path.clone());
+                state.secondary_crash_path = Some(crash_path.clone());
+                attached = true;
             }
         }
+    }
+
+    if attached {
+        log_line(
+            "BOOT",
+            &format!(
+                "Secondary log enabled: {} (crash: {})",
+                runtime_path.display(),
+                crash_path.display()
+            ),
+        );
+    } else {
+        log_line(
+            "BOOT",
+            &format!(
+                "Failed to open secondary log at {}",
+                runtime_path.display()
+            ),
+        );
+    }
+}
+
+fn write_line_locked(guard: &mut Option<LoggerState>, tag: &str, msg: &str) -> Option<String> {
+    if let Some(ref mut state) = *guard {
+        if state.written >= MAX_LOG_BYTES {
+            return None;
+        }
+        let elapsed = state.start.elapsed();
+        let line = format!(
+            "[+{:4}.{:03}] [{}] {}\n",
+            elapsed.as_secs(),
+            elapsed.subsec_millis(),
+            tag,
+            msg.trim_end()
+        );
+        let bytes = line.as_bytes();
+        let mut wrote_any = false;
+        if let Some(ref mut f) = state.primary_file {
+            if f.write_all(bytes).is_ok() {
+                let _ = f.flush();
+                wrote_any = true;
+            }
+        }
+        if let Some(ref mut sec) = state.secondary_file {
+            if sec.write_all(bytes).is_ok() {
+                let _ = sec.flush();
+                wrote_any = true;
+            }
+        } else if state.early_buffer.len().saturating_add(bytes.len()) <= MAX_EARLY_BUFFER_BYTES {
+            state.early_buffer.extend_from_slice(bytes);
+        }
+        if wrote_any {
+            state.written = state.written.saturating_add(bytes.len());
+        }
+        Some(line)
+    } else {
+        Some(format!("[+   0.000] [{}] {}\n", tag, msg.trim_end()))
+    }
+}
+
+/// Non-blocking log attempt for panic/crash paths (never deadlocks if LOGGER is held).
+fn try_log_line(tag: &str, msg: &str) {
+    let formatted = match LOGGER.try_lock() {
+        Ok(mut guard) => write_line_locked(&mut guard, tag, msg),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut guard = e.into_inner();
+            write_line_locked(&mut guard, tag, msg)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            Some(format!("[+   0.000] [{}] {}\n", tag, msg.trim_end()))
+        }
+    };
+    if let Some(line) = formatted {
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+}
+
+/// Appends a single timestamped line to `/tmp/spotirust.log`, the secondary log file
+/// (if configured), and `stderr`. Recovers from a poisoned mutex so logging stays alive.
+pub fn log_line(tag: &str, msg: &str) {
+    let formatted = {
+        let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+        write_line_locked(&mut guard, tag, msg)
+    };
+
+    if let Some(line) = formatted {
+        let _ = std::io::stderr().write_all(line.as_bytes());
     }
 }
 
 /// Records a caught panic or fatal error directly into `/tmp/spotirust_crash.log`
-/// without terminating the process.
+/// (with `/var/tmp` fallback and secondary dir if configured) without terminating the process.
 #[allow(dead_code)]
 pub fn record_crash(context: &str, details: &str) {
     let phase = PHASES
@@ -135,15 +333,8 @@ pub fn record_crash(context: &str, details: &str) {
         "[SpotiRust CRASH] context={} phase={} {}\n",
         context, phase, details
     );
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(CRASH_LOG_PATH)
-    {
-        let _ = f.write_all(msg.as_bytes());
-        let _ = f.flush();
-    }
-    log_line("CRASH", &msg);
+    write_crash_everywhere(&msg, true);
+    try_log_line("CRASH", &msg);
 }
 
 #[cfg(unix)]
@@ -173,12 +364,20 @@ mod unix_signals {
 
     extern "C" fn fatal_signal_handler(sig: c_int) {
         unsafe {
-            let path = b"/tmp/spotirust_crash.log\0";
-            let fd = open(
-                path.as_ptr() as *const c_char,
+            let primary = b"/tmp/spotirust_crash.log\0";
+            let fallback = b"/var/tmp/spotirust_crash.log\0";
+            let mut fd = open(
+                primary.as_ptr() as *const c_char,
                 O_WRONLY | O_CREAT | O_TRUNC,
-                0o644,
+                0o666,
             );
+            if fd < 0 {
+                fd = open(
+                    fallback.as_ptr() as *const c_char,
+                    O_WRONLY | O_CREAT | O_TRUNC,
+                    0o666,
+                );
+            }
             if fd >= 0 {
                 let prefix = b"[SpotiRust SIGNAL] sig=";
                 let _ = write(fd, prefix.as_ptr() as *const c_void, prefix.len());

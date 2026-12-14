@@ -598,40 +598,20 @@ impl<T: HttpTransport> SpotifyApi<T> {
             }
         };
 
-        // 4. New releases
-        let new_releases = match self.request_json(
-            HttpMethod::Get,
-            "/browse/new-releases?limit=20",
-            None,
-        ) {
-            Ok(json) => {
-                any_success = true;
-                match json.get("albums") {
-                    Some(albums_obj) => parse_items_array(albums_obj, parser::parse_album_summary),
-                    None => Vec::new(),
-                }
-            }
-            Err(e) => {
-                if matches!(e, Error::SignInExpired | Error::QuotaExhausted) {
-                    return Err(e);
-                }
-                last_err = Some(e);
-                Vec::new()
-            }
-        };
-
-        // 5. Made for you + Your top mixes discovery (paginate up to 2 pages = 100 playlists)
+        // 4. User playlists (`/me/playlists?limit=20`, up to 2 pages) — classifies Made for you,
+        //    Your top mixes, and keeps all remaining user playlists so Home is never sparse.
         let mut made_for_you: Vec<PlaylistSummary> = Vec::new();
         let mut top_mixes: Vec<PlaylistSummary> = Vec::new();
+        let mut user_playlists: Vec<PlaylistSummary> = Vec::new();
         let mut seen_pl_ids: HashSet<String> = HashSet::new();
 
         for page_idx in 0..2u32 {
-            let offset = page_idx * 50;
-            match self.fetch_playlists(50, offset) {
+            let offset = page_idx * 20;
+            match self.fetch_playlists(20, offset) {
                 Ok(page) => {
                     any_success = true;
                     let has_more =
-                        page.next.is_some() || (page.items.len() == 50 && page.total > offset + 50);
+                        page.next.is_some() || (page.items.len() == 20 && page.total > offset + 20);
                     for pl in page.items {
                         if pl.uri == UNSUPPORTED_DJ_URI || !seen_pl_ids.insert(pl.id.clone()) {
                             continue;
@@ -640,6 +620,8 @@ impl<T: HttpTransport> SpotifyApi<T> {
                             made_for_you.push(pl);
                         } else if is_top_mix_playlist(&pl) {
                             top_mixes.push(pl);
+                        } else {
+                            user_playlists.push(pl);
                         }
                     }
                     if !has_more {
@@ -656,13 +638,43 @@ impl<T: HttpTransport> SpotifyApi<T> {
             }
         }
 
+        // 5. Liked Songs (`/me/tracks?limit=20`) — active endpoint, gracefully skipped on 403/404.
+        let liked_tracks = match self.fetch_liked_songs(20, 0) {
+            Ok(page) => {
+                any_success = true;
+                page.items
+            }
+            Err(e) => {
+                if matches!(e, Error::SignInExpired | Error::QuotaExhausted) {
+                    return Err(e);
+                }
+                last_err = Some(e);
+                Vec::new()
+            }
+        };
+
+        // 6. Saved Albums (`/me/albums?limit=20`) — active endpoint, gracefully skipped on 403/404.
+        let saved_albums = match self.fetch_saved_albums(20, 0) {
+            Ok(page) => {
+                any_success = true;
+                page.items
+            }
+            Err(e) => {
+                if matches!(e, Error::SignInExpired | Error::QuotaExhausted) {
+                    return Err(e);
+                }
+                last_err = Some(e);
+                Vec::new()
+            }
+        };
+
         if !any_success {
             return Err(last_err.unwrap_or_else(|| {
                 Error::Network("All Home feed endpoints failed".into())
             }));
         }
 
-        // Build shortcuts (up to 8): Liked Songs + Made for you + recent tracks
+        // Build shortcuts (up to 8): Liked Songs + Made for you + user playlists + saved albums + recent/liked tracks
         let mut shortcuts: Vec<ShortcutCard> = Vec::new();
         shortcuts.push(ShortcutCard {
             id: "liked_songs".into(),
@@ -673,10 +685,25 @@ impl<T: HttpTransport> SpotifyApi<T> {
             image_url: String::new(),
             accent_rgb: [80, 56, 160],
         });
-        for pl in made_for_you.iter().take(4) {
+        for pl in made_for_you.iter().take(3) {
+            if shortcuts.len() >= 8 {
+                break;
+            }
             shortcuts.push(playlist_to_card(pl));
         }
-        for t in recent_tracks.iter() {
+        for pl in user_playlists.iter().take(3) {
+            if shortcuts.len() >= 8 {
+                break;
+            }
+            shortcuts.push(playlist_to_card(pl));
+        }
+        for al in saved_albums.iter().take(2) {
+            if shortcuts.len() >= 8 {
+                break;
+            }
+            shortcuts.push(album_to_card(al));
+        }
+        for t in recent_tracks.iter().chain(liked_tracks.iter()) {
             if shortcuts.len() >= 8 {
                 break;
             }
@@ -698,6 +725,13 @@ impl<T: HttpTransport> SpotifyApi<T> {
                 items: top_mixes.iter().map(playlist_to_card).collect(),
             });
         }
+        if !user_playlists.is_empty() {
+            shelves.push(HomeShelf {
+                id: "your_playlists".into(),
+                title: "Your playlists".into(),
+                items: user_playlists.iter().map(playlist_to_card).collect(),
+            });
+        }
         if !recent_tracks.is_empty() {
             shelves.push(HomeShelf {
                 id: "recently_played".into(),
@@ -712,6 +746,20 @@ impl<T: HttpTransport> SpotifyApi<T> {
                 items: top_tracks.iter().map(track_to_card).collect(),
             });
         }
+        if !liked_tracks.is_empty() {
+            shelves.push(HomeShelf {
+                id: "liked_songs".into(),
+                title: "Liked Songs".into(),
+                items: liked_tracks.iter().map(track_to_card).collect(),
+            });
+        }
+        if !saved_albums.is_empty() {
+            shelves.push(HomeShelf {
+                id: "saved_albums".into(),
+                title: "Saved albums".into(),
+                items: saved_albums.iter().map(album_to_card).collect(),
+            });
+        }
         if !top_artists.is_empty() {
             shelves.push(HomeShelf {
                 id: "top_artists".into(),
@@ -719,19 +767,15 @@ impl<T: HttpTransport> SpotifyApi<T> {
                 items: top_artists.iter().map(artist_to_card).collect(),
             });
         }
-        if !new_releases.is_empty() {
-            shelves.push(HomeShelf {
-                id: "new_releases".into(),
-                title: "New releases".into(),
-                items: new_releases.iter().map(album_to_card).collect(),
-            });
-        }
 
         let hero = made_for_you
             .first()
             .map(playlist_to_card)
+            .or_else(|| user_playlists.first().map(playlist_to_card))
             .or_else(|| top_tracks.first().map(track_to_card))
-            .or_else(|| recent_tracks.first().map(track_to_card));
+            .or_else(|| recent_tracks.first().map(track_to_card))
+            .or_else(|| liked_tracks.first().map(track_to_card))
+            .or_else(|| saved_albums.first().map(album_to_card));
 
         Ok(HomeFeed {
             hero,
@@ -881,6 +925,16 @@ impl<T: HttpTransport> SpotifyApi<T> {
         Ok(parse_paged(&json, parser::parse_playlist_track_item))
     }
 
+    /// Alias for [`Self::fetch_playlist_tracks`] used by playlist drill-down views.
+    pub fn get_playlist_tracks(
+        &self,
+        playlist_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedItems<Track>> {
+        self.fetch_playlist_tracks(playlist_id, limit, offset)
+    }
+
     /// Fetches playlist tracks while preserving each row's true 0-based `position` in the
     /// playlist (`offset + raw_index`) BEFORE filtering `null` or unparseable rows.
     pub fn fetch_playlist_tracks_positioned(
@@ -953,6 +1007,31 @@ impl<T: HttpTransport> SpotifyApi<T> {
         );
         let json = self.request_json(HttpMethod::Get, &path, None)?;
         Ok(parse_paged(&json, parser::parse_track))
+    }
+
+    /// Fetches album tracks and enriches simplified track items with the parent album's
+    /// metadata and cover art URL (since `/albums/{id}/tracks` omits `album.images`).
+    pub fn get_album_tracks(
+        &self,
+        album_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedItems<Track>> {
+        let mut page = self.fetch_album_tracks(album_id, limit, offset)?;
+        let needs_album_meta = page
+            .items
+            .iter()
+            .any(|t| t.album.images.is_empty() || t.album.id.is_empty());
+        if needs_album_meta {
+            if let Ok(album) = self.fetch_album(album_id) {
+                for track in &mut page.items {
+                    if track.album.images.is_empty() || track.album.id.is_empty() {
+                        track.album = album.clone();
+                    }
+                }
+            }
+        }
+        Ok(page)
     }
 
     pub fn check_saved_albums(&self, album_ids: &[&str]) -> Result<Vec<bool>> {
@@ -2862,5 +2941,88 @@ mod tests {
         assert_eq!(q.queue[0].artists_display(), "Tech Media");
         assert_eq!(q.queue[0].album.images[0].url, "https://img/sh2.jpg");
         assert_eq!(q.queue[0].preview_url.as_deref(), Some("https://p.scdn.co/ep2"));
+    }
+    #[test]
+    fn test_home_feed_resilient_on_403_404_and_populates_liked_and_saved_albums() {
+        let mock = MockHttpClient::new();
+        mock.stub(
+            "/me/player/recently-played",
+            403,
+            vec![],
+            br#"{"error":{"status":403,"message":"Forbidden"}}"#.to_vec(),
+        );
+        mock.stub(
+            "/me/top/tracks",
+            404,
+            vec![],
+            br#"{"error":{"status":404,"message":"Not Found"}}"#.to_vec(),
+        );
+        mock.stub(
+            "/me/top/artists",
+            403,
+            vec![],
+            br#"{"error":{"status":403,"message":"Forbidden"}}"#.to_vec(),
+        );
+        mock.stub(
+            "/me/playlists",
+            200,
+            vec![],
+            br#"{"items":[{"id":"pl_u1","uri":"spotify:playlist:pl_u1","name":"Road Trip","owner":{"display_name":"Alex"},"images":[{"url":"https://img/pl1.jpg","width":300,"height":300}],"tracks":{"total":12}}],"total":1,"limit":20,"offset":0}"#.to_vec(),
+        );
+        mock.stub(
+            "/me/tracks",
+            200,
+            vec![],
+            br#"{"items":[{"track":{"id":"t_like","uri":"spotify:track:t_like","name":"Liked Hit","artists":[{"id":"a1","name":"Artist"}],"album":{"id":"al1","name":"Alb","images":[{"url":"https://img/like.jpg","width":300,"height":300}]}}}],"total":1,"limit":20,"offset":0}"#.to_vec(),
+        );
+        mock.stub(
+            "/me/albums",
+            200,
+            vec![],
+            br#"{"items":[{"album":{"id":"al_saved","uri":"spotify:album:al_saved","name":"Saved LP","artists":[{"id":"a1","name":"Artist"}],"images":[{"url":"https://img/al.jpg","width":300,"height":300}]}}],"total":1,"limit":20,"offset":0}"#.to_vec(),
+        );
+
+        let api = SpotifyApi::new(mock, valid_token_manager("TOK")).with_retry_sleep(false);
+        let feed = api.fetch_home_feed().expect("resilient home feed");
+        assert!(feed.hero.is_some());
+        assert!(feed.shelves.iter().any(|s| s.id == "your_playlists"));
+        assert!(feed.shelves.iter().any(|s| s.id == "liked_songs"));
+        assert!(feed.shelves.iter().any(|s| s.id == "saved_albums"));
+    }
+
+    #[test]
+    fn test_get_album_tracks_populates_album_cover_url_and_get_playlist_tracks() {
+        let mock = MockHttpClient::new();
+        mock.stub(
+            "/albums/al99/tracks",
+            200,
+            vec![],
+            br#"{"items":[{"id":"t1","uri":"spotify:track:t1","name":"Track One","track_number":1,"duration_ms":210000,"artists":[{"id":"a1","name":"Band"}]}],"total":1,"limit":50,"offset":0}"#.to_vec(),
+        );
+        mock.stub(
+            "/albums/al99",
+            200,
+            vec![],
+            br#"{"id":"al99","uri":"spotify:album:al99","name":"Full Album","images":[{"url":"https://i.scdn.co/image/cover99","width":640,"height":640}],"artists":[{"id":"a1","name":"Band"}]}"#.to_vec(),
+        );
+        mock.stub(
+            "/playlists/pl77/items",
+            200,
+            vec![],
+            br#"{"items":[{"track":{"id":"pt1","uri":"spotify:track:pt1","name":"Pl Track","artists":[{"id":"a1","name":"Band"}],"album":{"id":"al1","name":"Alb","images":[{"url":"https://i.scdn.co/image/plcover","width":300,"height":300}]}}}],"total":1,"limit":50,"offset":0}"#.to_vec(),
+        );
+
+        let api = SpotifyApi::new(mock, valid_token_manager("TOK")).with_retry_sleep(false);
+        let album_tracks = api.get_album_tracks("al99", 50, 0).expect("album tracks");
+        assert_eq!(album_tracks.items.len(), 1);
+        assert_eq!(album_tracks.items[0].album.id, "al99");
+        assert_eq!(
+            album_tracks.items[0].album.best_image_url(),
+            Some("https://i.scdn.co/image/cover99")
+        );
+
+        let pl_tracks = api.get_playlist_tracks("pl77", 50, 0).expect("playlist tracks");
+        assert_eq!(pl_tracks.items.len(), 1);
+        assert_eq!(pl_tracks.items[0].id, "pt1");
     }
 }

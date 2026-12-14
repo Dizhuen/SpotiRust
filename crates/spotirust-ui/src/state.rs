@@ -1,83 +1,107 @@
-//! Spotify TV 10-screen UI state machine, LG Magic Remote D-pad & Air-Mouse
-//! navigation, smooth scroll interpolation, and rich demo state factory.
+//! SpotiRust TV — Clean-slate 10-foot TV UI state machine & unbreakable 4-way D-pad navigation.
 
 use spotirust_api::SearchGeneration;
 use spotirust_core::models::{
-    AlbumSummary, ArtistSummary, ConnectDevice, ContentKind, HomeFeed, HomeShelf, JamGuest,
-    JamSession, LyricLine, Lyrics, PlaybackContext, PlaybackState, PlaylistSummary, RadioStation,
+    AlbumSummary, ArtistSummary, ConnectDevice, ContentKind, HomeFeed, HomeShelf, ImageRef,
+    JamGuest, JamSession, LyricLine, Lyrics, PlaybackState, PlaylistSummary, RadioStation,
     RepeatMode, SearchResults, ShortcutCard, ShowSummary, Track, UserProfile,
 };
 use spotirust_webos::{PlatformEvent, RemoteKey};
 
+/// All screens in SpotiRust TV.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScreenId {
     Home,
+    CollectionDetail,
     NowPlaying,
     Lyrics,
     Queue,
     Library,
     Search,
-    Radio,
-    Jam,
     Devices,
     Login,
+    Radio,
+    Jam,
 }
 
 impl ScreenId {
-    pub const ALL: [ScreenId; 10] = [
+    pub const ALL: [ScreenId; 11] = [
         ScreenId::Home,
+        ScreenId::CollectionDetail,
         ScreenId::NowPlaying,
         ScreenId::Lyrics,
         ScreenId::Queue,
         ScreenId::Library,
         ScreenId::Search,
-        ScreenId::Radio,
-        ScreenId::Jam,
         ScreenId::Devices,
         ScreenId::Login,
+        ScreenId::Radio,
+        ScreenId::Jam,
     ];
 
     pub fn filename(self) -> &'static str {
         match self {
             ScreenId::Home => "01_home.png",
-            ScreenId::NowPlaying => "02_now_playing.png",
-            ScreenId::Lyrics => "03_lyrics.png",
-            ScreenId::Queue => "04_queue.png",
-            ScreenId::Library => "05_library.png",
-            ScreenId::Search => "06_search.png",
-            ScreenId::Radio => "07_radio.png",
-            ScreenId::Jam => "08_jam.png",
-            ScreenId::Devices => "09_devices.png",
-            ScreenId::Login => "10_login.png",
+            ScreenId::CollectionDetail => "02_collection_detail.png",
+            ScreenId::NowPlaying => "03_now_playing.png",
+            ScreenId::Lyrics => "04_lyrics.png",
+            ScreenId::Queue => "05_queue.png",
+            ScreenId::Library => "06_library.png",
+            ScreenId::Search => "07_search.png",
+            ScreenId::Devices => "08_devices.png",
+            ScreenId::Login => "09_login.png",
+            ScreenId::Radio => "10_radio.png",
+            ScreenId::Jam => "11_jam.png",
+        }
+    }
+
+    pub fn has_left_rail(self) -> bool {
+        !matches!(self, ScreenId::NowPlaying | ScreenId::Lyrics | ScreenId::Login)
+    }
+
+    pub fn rail_index(self) -> Option<usize> {
+        match self {
+            ScreenId::Home => Some(0),
+            ScreenId::Search => Some(1),
+            ScreenId::Library | ScreenId::CollectionDetail => Some(2),
+            ScreenId::NowPlaying | ScreenId::Lyrics | ScreenId::Queue => Some(3),
+            ScreenId::Devices | ScreenId::Radio | ScreenId::Jam => Some(4),
+            ScreenId::Login => None,
         }
     }
 }
 
+/// 5 clean items in the collapsible Left Navigation Rail.
+pub const RAIL_SCREENS: [ScreenId; 5] = [
+    ScreenId::Home,
+    ScreenId::Search,
+    ScreenId::Library,
+    ScreenId::NowPlaying,
+    ScreenId::Devices,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibraryTab {
-    LikedSongs,
     Playlists,
+    LikedSongs,
     Albums,
     Artists,
-    Shows,
 }
 
 impl LibraryTab {
-    pub const ALL: [LibraryTab; 5] = [
+    pub const ALL: [LibraryTab; 4] = [
         LibraryTab::LikedSongs,
         LibraryTab::Playlists,
         LibraryTab::Albums,
         LibraryTab::Artists,
-        LibraryTab::Shows,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn index(self) -> usize {
         match self {
-            LibraryTab::LikedSongs => "Liked Songs",
-            LibraryTab::Playlists => "Playlists",
-            LibraryTab::Albums => "Albums",
-            LibraryTab::Artists => "Artists",
-            LibraryTab::Shows => "Shows",
+            LibraryTab::LikedSongs => 0,
+            LibraryTab::Playlists => 1,
+            LibraryTab::Albums => 2,
+            LibraryTab::Artists => 3,
         }
     }
 }
@@ -86,67 +110,125 @@ impl LibraryTab {
 pub enum SearchFilter {
     All,
     Tracks,
-    Artists,
-    Albums,
     Playlists,
+    Albums,
+    Artists,
 }
 
 impl SearchFilter {
     pub const ALL: [SearchFilter; 5] = [
         SearchFilter::All,
         SearchFilter::Tracks,
-        SearchFilter::Artists,
-        SearchFilter::Albums,
         SearchFilter::Playlists,
+        SearchFilter::Albums,
+        SearchFilter::Artists,
     ];
 
     pub fn index(self) -> usize {
         match self {
             SearchFilter::All => 0,
             SearchFilter::Tracks => 1,
-            SearchFilter::Artists => 2,
+            SearchFilter::Playlists => 2,
             SearchFilter::Albums => 3,
-            SearchFilter::Playlists => 4,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            SearchFilter::All => "All",
-            SearchFilter::Tracks => "Tracks",
-            SearchFilter::Artists => "Artists",
-            SearchFilter::Albums => "Albums",
-            SearchFilter::Playlists => "Playlists",
+            SearchFilter::Artists => 4,
         }
     }
 }
 
+/// Compact TV keyboard layouts (rows 0..=3 letters, row 4 digits 0..9, row 5 actions).
+pub const KB_ROWS_EN: [&[&str]; 4] = [
+    &["A", "B", "C", "D", "E", "F", "G"],
+    &["H", "I", "J", "K", "L", "M", "N"],
+    &["O", "P", "Q", "R", "S", "T", "U"],
+    &["V", "W", "X", "Y", "Z"],
+];
+
+pub const KB_ROWS_RU: [&[&str]; 4] = [
+    &["А", "Б", "В", "Г", "Д", "Е", "Ж"],
+    &["З", "И", "Й", "К", "Л", "М", "Н"],
+    &["О", "П", "Р", "С", "Т", "У", "Ф"],
+    &["Х", "Ц", "Ч", "Ш", "Я"],
+];
+
+pub const KB_DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+/// State for `ScreenId::CollectionDetail` (opened when selecting any Playlist or Album).
+#[derive(Debug, Clone, Default)]
+pub struct CollectionDetailState {
+    pub uri: String,
+    pub title: String,
+    pub subtitle: String,
+    pub image_url: String,
+    pub kind: ContentKind,
+    pub tracks: Vec<Track>,
+    pub loading: bool,
+}
+
+/// Explicit, type-safe focus targets across all screens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusZone {
-    MiniPlayer,
-    TopNav(usize),
-    Shortcuts(usize),
-    Shelf(usize),
-    NowPlayingControls(usize),
+    /// Collapsible Left Navigation Rail (`0..5`).
+    Rail(usize),
+    /// Official Spotify TV top-right Now-Playing pill (opens full-screen `NowPlaying` on Enter).
+    TopNowPlaying,
+    /// Home 2×4 Quick-Access Shortcut tile (`0..8`, 4 cols × 2 rows).
+    HomeShortcut(usize),
+    /// Home shelf card `(shelf_idx, card_idx)`.
+    HomeShelf(usize, usize),
+    /// CollectionDetail action buttons: `0 = Play All`, `1 = Shuffle`.
+    CollectionAction(usize),
+    /// CollectionDetail numbered track row.
+    CollectionTrack(usize),
+    /// NowPlaying interactive timeline / scrub bar (Left/Right seeks ±10s).
+    NowPlayingScrub,
+    /// NowPlaying 5 large circular transport controls:
+    /// `0 = Shuffle`, `1 = Prev`, `2 = Play/Pause`, `3 = Next`, `4 = Repeat`.
+    NowPlayingTransport(usize),
+    /// NowPlaying 4 bottom quick-action pills:
+    /// `0 = Like`, `1 = Lyrics`, `2 = Queue`, `3 = Devices`.
+    NowPlayingAction(usize),
+    /// Lyrics line index.
     LyricsLine(usize),
-    QueueList(usize),
-    LibraryTabs(usize),
-    LibraryGrid(usize),
-    SearchKeyboard(usize, usize),
-    SearchLangToggle,
-    SearchDigits(usize),
+    /// Queue track row index.
+    QueueTrack(usize),
+    /// Library top filter tab (`0..4`).
+    LibraryTab(usize),
+    /// Library grid card (4-col) or Liked Songs track row.
+    LibraryItem(usize),
+    /// Search TV keyboard `(row, col)`:
+    /// rows 0..3 => cols 0..7; row 3 => cols 0..5 letters + col 5 EN/RU toggle;
+    /// row 4 => cols 0..10 digits 0..9; row 5 => cols 0..4 (SPACE, DEL, CLR, GO).
+    SearchKey(usize, usize),
+    /// Search category filter pills (`0..5`).
     SearchFilter(usize),
-    SearchResults(usize),
-    RadioActions(usize),
-    RadioTracks(usize),
-    JamControls(usize),
-    DevicesList(usize),
-    LoginActions(usize),
+    /// Search result rows.
+    SearchResult(usize),
+    /// Devices list rows: `0 = LG webOS TV (Native Player)`, `1..=N = Spotify Connect devices`.
+    DeviceRow(usize),
+    /// Devices footer utility pills: `0 = Language (EN/RU)`, `1 = Logout`.
+    DeviceFooter(usize),
+    /// Login actions: `0 = Refresh QR`, `1 = Language (EN/RU)`.
+    LoginAction(usize),
+    /// Radio actions (`0 = Play Radio`, `1 = Queue All`).
+    RadioAction(usize),
+    /// Radio track rows.
+    RadioTrack(usize),
+    /// Jam controls (`0 = Back`, `1 = End Jam`, `2 = Guests`).
+    JamAction(usize),
 }
 
+/// Actions emitted by `UiState::handle_event` for `spotirust-app` to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
     Navigate(ScreenId),
+    OpenCollection {
+        uri: String,
+        title: String,
+        subtitle: String,
+        image_url: String,
+        kind: ContentKind,
+    },
+    PlayCollectionShuffled(String),
     TogglePlayPause,
     NextTrack,
     PrevTrack,
@@ -162,42 +244,28 @@ pub enum UiAction {
     ToggleMute,
     EndJam,
     ToggleJamGuests,
-    SearchQueryChanged { query: String, generation: u64 },
+    SearchQueryChanged {
+        query: String,
+        generation: u64,
+    },
     RefreshPairing,
     ToggleLanguage,
+    Logout,
     Quit,
 }
 
-pub const SEARCH_KB_ROWS: [&[&str]; 5] = [
-    &["A", "B", "C", "D", "E", "F", "G"],
-    &["H", "I", "J", "K", "L", "M", "N"],
-    &["O", "P", "Q", "R", "S", "T", "U"],
-    &["V", "W", "X", "Y", "Z", "0", "1"],
-    &["SPACE", "DEL", "CLR", "GO", "2", "3", "4"],
-];
+/// Resolved search result entry shared between `state.rs` (Enter activation) and `render.rs`.
+#[derive(Debug, Clone)]
+pub struct ResolvedSearchItem {
+    pub uri: String,
+    pub title: String,
+    pub subtitle: String,
+    pub right_meta: String,
+    pub image_url: String,
+    pub kind: ContentKind,
+}
 
-pub const SEARCH_KB_ROWS_RU: [&[&str]; 4] = [
-    &["А", "Б", "В", "Г", "Д", "Е", "Ж"],
-    &["З", "И", "Й", "К", "Л", "М", "Н"],
-    &["О", "П", "Р", "С", "Т", "У", "Ф"],
-    &["Х", "Ц", "Ч", "Ш", "Щ", "Ы", "Я"],
-];
-
-pub const SEARCH_KB_DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
-
-/// Left-to-right visual order of Now Playing transport controls matching `render.rs`.
-pub const NOW_PLAYING_VISUAL_ORDER: [usize; 10] = [5, 3, 0, 1, 2, 4, 6, 7, 8, 9];
-
-/// Spotifast-style 6-item left sidebar screens mapped to `FocusZone::TopNav(0..=5)`.
-pub const SIDEBAR_SCREENS: [ScreenId; 6] = [
-    ScreenId::Home,
-    ScreenId::Search,
-    ScreenId::Library,
-    ScreenId::Radio,
-    ScreenId::Jam,
-    ScreenId::Devices,
-];
-
+/// Complete UI state for SpotiRust TV.
 pub struct UiState {
     pub screen: ScreenId,
     pub history: Vec<ScreenId>,
@@ -205,6 +273,7 @@ pub struct UiState {
     pub user: UserProfile,
     pub home: HomeFeed,
     pub playback: PlaybackState,
+    pub collection_detail: CollectionDetailState,
     pub lyrics: Lyrics,
     pub queue_up_next: Vec<Track>,
     pub library_tab: LibraryTab,
@@ -227,12 +296,20 @@ pub struct UiState {
     pub login_pairing_url: String,
     pub client_id_status: String,
     pub audio_quality_badge: String,
+    pub connection_status: String,
     pub status_message: Option<String>,
     pub status_expires_ms: u64,
     pub offline: bool,
     pub rate_limit_until_ms: u64,
     pub scroll_y: f32,
     pub target_scroll_y: f32,
+    pub rail_width: f32,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl UiState {
@@ -245,6 +322,7 @@ impl UiState {
             user: UserProfile::default(),
             home: HomeFeed::default(),
             playback: PlaybackState::default(),
+            collection_detail: CollectionDetailState::default(),
             lyrics: Lyrics::default(),
             queue_up_next: Vec::new(),
             library_tab: LibraryTab::LikedSongs,
@@ -267,22 +345,104 @@ impl UiState {
             login_pairing_url: String::new(),
             client_id_status: String::new(),
             audio_quality_badge: String::new(),
+            connection_status: "Connecting...".to_string(),
             status_message: None,
             status_expires_ms: 0,
             offline: false,
             rate_limit_until_ms: 0,
             scroll_y: 0.0,
             target_scroll_y: 0.0,
+            rail_width: crate::theme::RAIL_COLLAPSED_W,
         }
     }
 
-    pub fn set_status(&mut self, msg: impl Into<String>, now_ms: u64, duration_ms: u64) {
+    pub fn default_focus_for(screen: ScreenId) -> FocusZone {
+        match screen {
+            ScreenId::Home => FocusZone::HomeShortcut(0),
+            ScreenId::CollectionDetail => FocusZone::CollectionAction(0),
+            ScreenId::NowPlaying => FocusZone::NowPlayingTransport(2), // Play/Pause
+            ScreenId::Lyrics => FocusZone::LyricsLine(0),
+            ScreenId::Queue => FocusZone::QueueTrack(0),
+            ScreenId::Library => FocusZone::LibraryTab(0),
+            ScreenId::Search => FocusZone::SearchKey(0, 0),
+            ScreenId::Devices => FocusZone::DeviceRow(0),
+            ScreenId::Login => FocusZone::LoginAction(0),
+            ScreenId::Radio => FocusZone::RadioAction(0),
+            ScreenId::Jam => FocusZone::JamAction(0),
+        }
+    }
+
+    pub fn is_rail_expanded(&self) -> bool {
+        matches!(self.focus, FocusZone::Rail(_))
+    }
+
+    pub fn navigate(&mut self, next: ScreenId) {
+        if self.screen != next {
+            if self.screen != ScreenId::Login {
+                self.history.push(self.screen);
+                if self.history.len() > 24 {
+                    self.history.remove(0);
+                }
+            }
+            self.screen = next;
+            self.focus = Self::default_focus_for(next);
+            self.scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
+        }
+    }
+
+    pub fn open_collection(
+        &mut self,
+        uri: String,
+        title: String,
+        subtitle: String,
+        image_url: String,
+        kind: ContentKind,
+    ) {
+        self.collection_detail = CollectionDetailState {
+            uri,
+            title,
+            subtitle,
+            image_url,
+            kind,
+            tracks: Vec::new(),
+            loading: true,
+        };
+        self.navigate(ScreenId::CollectionDetail);
+    }
+
+    pub fn set_collection_tracks(&mut self, uri: &str, tracks: Vec<Track>) {
+        if self.collection_detail.uri == uri || self.collection_detail.uri.is_empty() {
+            self.collection_detail.tracks = tracks;
+            self.collection_detail.loading = false;
+        }
+    }
+
+    pub fn go_back(&mut self) -> Option<ScreenId> {
+        if let Some(prev) = self.history.pop() {
+            self.screen = prev;
+            self.focus = Self::default_focus_for(prev);
+            self.scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
+            Some(prev)
+        } else if self.screen != ScreenId::Home && self.screen != ScreenId::Login {
+            self.screen = ScreenId::Home;
+            self.focus = Self::default_focus_for(ScreenId::Home);
+            self.scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
+            Some(ScreenId::Home)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>, now_ms: u64, ttl_ms: u64) {
         self.status_message = Some(msg.into());
-        self.status_expires_ms = now_ms.saturating_add(duration_ms);
+        self.status_expires_ms = now_ms.saturating_add(ttl_ms);
     }
 
     pub fn clear_expired_status(&mut self, now_ms: u64) {
-        if self.status_expires_ms > 0 && now_ms >= self.status_expires_ms && !self.offline {
+        if self.status_expires_ms > 0 && now_ms >= self.status_expires_ms {
             self.status_message = None;
             self.status_expires_ms = 0;
         }
@@ -291,1390 +451,1689 @@ impl UiState {
         }
     }
 
-    pub fn set_rate_limited(&mut self, retry_after_secs: u64, now_ms: u64) {
-        let secs = retry_after_secs.max(1);
-        let dur_ms = secs.saturating_mul(1000);
-        self.rate_limit_until_ms = now_ms.saturating_add(dur_ms);
-        self.set_status(
-            format!("Spotify API rate limit: retry in {}s", secs),
-            now_ms,
-            dur_ms.max(4000),
-        );
+    pub fn set_rate_limit(&mut self, until_ms: u64) {
+        self.rate_limit_until_ms = until_ms;
     }
 
-    pub fn is_rate_limited(&self, now_ms: u64) -> bool {
-        self.rate_limit_until_ms > now_ms
+    pub fn set_offline(&mut self, offline: bool) {
+        self.offline = offline;
     }
 
-    pub fn set_offline(&mut self, offline: bool, now_ms: u64) {
-        if offline {
-            self.offline = true;
-            self.status_message = Some("Offline: reconnecting to Spotify...".into());
-            self.status_expires_ms = 0;
-        } else if self.offline {
-            self.offline = false;
-            self.set_status("Connection restored", now_ms, 3000);
-        }
-    }
-
-    pub fn navigate(&mut self, next: ScreenId) {
-        if self.screen != next {
-            self.history.push(self.screen);
-            self.screen = next;
-            self.scroll_y = 0.0;
-            self.target_scroll_y = 0.0;
-            self.focus = Self::default_focus_for(next);
-        }
-    }
-
-    pub fn go_back(&mut self) -> Option<UiAction> {
-        if let Some(prev) = self.history.pop() {
-            self.screen = prev;
-            self.scroll_y = 0.0;
-            self.target_scroll_y = 0.0;
-            self.focus = Self::default_focus_for(prev);
-            Some(UiAction::Navigate(prev))
-        } else if self.screen != ScreenId::Home && self.screen != ScreenId::Login {
-            self.screen = ScreenId::Home;
-            self.focus = Self::default_focus_for(ScreenId::Home);
-            Some(UiAction::Navigate(ScreenId::Home))
-        } else {
-            None
-        }
-    }
-
-    pub fn sidebar_index_for(screen: ScreenId) -> usize {
-        SIDEBAR_SCREENS
-            .iter()
-            .position(|&s| s == screen)
-            .unwrap_or(0)
-    }
-
-    pub fn default_focus_for(screen: ScreenId) -> FocusZone {
-        match screen {
-            ScreenId::Home => FocusZone::Shortcuts(0),
-            ScreenId::NowPlaying => FocusZone::NowPlayingControls(1),
-            ScreenId::Lyrics => FocusZone::LyricsLine(0),
-            ScreenId::Queue => FocusZone::QueueList(0),
-            ScreenId::Library => FocusZone::LibraryTabs(0),
-            ScreenId::Search => FocusZone::SearchKeyboard(0, 0),
-            ScreenId::Radio => FocusZone::RadioActions(0),
-            ScreenId::Jam => FocusZone::JamControls(0),
-            ScreenId::Devices => FocusZone::DevicesList(0),
-            ScreenId::Login => FocusZone::LoginActions(0),
-        }
-    }
-
+    /// Smoothly advances vertical scroll and collapsible rail width interpolation.
     pub fn tick(&mut self, dt_secs: f32) {
-        let alpha = (dt_secs * 12.0).clamp(0.05, 1.0);
+        let alpha = (dt_secs * 14.0).clamp(0.05, 1.0);
         self.scroll_y += (self.target_scroll_y - self.scroll_y) * alpha;
+        if (self.target_scroll_y - self.scroll_y).abs() < 0.5 {
+            self.scroll_y = self.target_scroll_y;
+        }
+        let target_rail = if self.is_rail_expanded() {
+            crate::theme::RAIL_EXPANDED_W
+        } else {
+            crate::theme::RAIL_COLLAPSED_W
+        };
+        self.rail_width += (target_rail - self.rail_width) * alpha;
+        if (target_rail - self.rail_width).abs() < 0.5 {
+            self.rail_width = target_rail;
+        }
     }
 
+    /// Builds up to 8 Quick-Access shortcut tiles for the Spotify TV 2×4 top grid.
+    pub fn resolved_home_shortcuts(&self) -> Vec<ShortcutCard> {
+        let mut items: Vec<ShortcutCard> = self.home.shortcuts.iter().take(8).cloned().collect();
+        let palette: [[u8; 3]; 8] = [
+            [90, 56, 186],
+            [186, 82, 62],
+            [42, 148, 98],
+            [62, 118, 188],
+            [176, 128, 48],
+            [146, 72, 168],
+            [52, 148, 164],
+            [168, 76, 108],
+        ];
+        if items.len() < 8 && !self.liked_tracks.is_empty() {
+            if !items.iter().any(|c| c.kind == ContentKind::LikedSongs) {
+                items.insert(
+                    0,
+                    ShortcutCard {
+                        id: "liked".into(),
+                        uri: "spotify:collection:tracks".into(),
+                        title: "Liked Songs".into(),
+                        subtitle: format!("{} songs", self.liked_tracks.len()),
+                        kind: ContentKind::LikedSongs,
+                        image_url: String::new(),
+                        accent_rgb: palette[0],
+                    },
+                );
+            }
+        }
+        for (i, pl) in self.playlists.iter().enumerate() {
+            if items.len() >= 8 {
+                break;
+            }
+            if !items.iter().any(|c| c.uri == pl.uri) {
+                items.push(ShortcutCard {
+                    id: pl.id.clone(),
+                    uri: pl.uri.clone(),
+                    title: pl.name.clone(),
+                    subtitle: format!("{} songs", pl.total_tracks),
+                    kind: ContentKind::Playlist,
+                    image_url: pl.best_image_url().unwrap_or("").to_string(),
+                    accent_rgb: palette[(i + 1) % palette.len()],
+                });
+            }
+        }
+        for (i, al) in self.albums.iter().enumerate() {
+            if items.len() >= 8 {
+                break;
+            }
+            if !items.iter().any(|c| c.uri == al.uri) {
+                items.push(ShortcutCard {
+                    id: al.id.clone(),
+                    uri: al.uri.clone(),
+                    title: al.name.clone(),
+                    subtitle: al.year().unwrap_or("Album").to_string(),
+                    kind: ContentKind::Album,
+                    image_url: al.best_image_url().unwrap_or("").to_string(),
+                    accent_rgb: palette[(i + 4) % palette.len()],
+                });
+            }
+        }
+        items.truncate(8);
+        items
+    }
+
+    /// Builds up to 3 clean 5-card horizontal shelves (`Recently Played`, `Your Playlists`, `Saved Albums`).
+    pub fn resolved_home_shelves(&self) -> Vec<(String, Vec<ShortcutCard>)> {
+        let mut out: Vec<(String, Vec<ShortcutCard>)> = Vec::new();
+        let palette: [[u8; 3]; 5] = [
+            [188, 88, 68],
+            [68, 136, 202],
+            [52, 168, 112],
+            [156, 86, 184],
+            [192, 142, 62],
+        ];
+
+        // Shelf 0: Recently Played
+        let mut s0_title = String::from("Recently Played");
+        let mut s0_items: Vec<ShortcutCard> = Vec::new();
+        if let Some(first) = self.home.shelves.first() {
+            if !first.title.is_empty() {
+                s0_title = first.title.clone();
+            }
+            s0_items.extend(first.items.iter().take(5).cloned());
+        }
+        if s0_items.is_empty() {
+            s0_items.extend(self.home.shortcuts.iter().take(5).cloned());
+        }
+        if !s0_items.is_empty() {
+            out.push((s0_title, s0_items));
+        }
+
+        // Shelf 1: Your Playlists
+        let mut s1_items: Vec<ShortcutCard> = self
+            .playlists
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(i, pl)| ShortcutCard {
+                id: pl.id.clone(),
+                uri: pl.uri.clone(),
+                title: pl.name.clone(),
+                subtitle: format!("Playlist · {} songs", pl.total_tracks),
+                kind: ContentKind::Playlist,
+                image_url: pl.best_image_url().unwrap_or("").to_string(),
+                accent_rgb: palette[i % palette.len()],
+            })
+            .collect();
+        if s1_items.is_empty() && self.home.shelves.len() > 1 {
+            s1_items.extend(self.home.shelves[1].items.iter().take(5).cloned());
+        }
+        if !s1_items.is_empty() {
+            out.push((String::from("Your Playlists"), s1_items));
+        }
+
+        // Shelf 2: Saved Albums / Made for You
+        let mut s2_items: Vec<ShortcutCard> = self
+            .albums
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(i, al)| ShortcutCard {
+                id: al.id.clone(),
+                uri: al.uri.clone(),
+                title: al.name.clone(),
+                subtitle: format!("Album · {}", al.year().unwrap_or("")),
+                kind: ContentKind::Album,
+                image_url: al.best_image_url().unwrap_or("").to_string(),
+                accent_rgb: palette[(i + 2) % palette.len()],
+            })
+            .collect();
+        if s2_items.is_empty() && self.home.shelves.len() > 2 {
+            s2_items.extend(self.home.shelves[2].items.iter().take(5).cloned());
+        }
+        if !s2_items.is_empty() {
+            out.push((String::from("Saved Albums"), s2_items));
+        }
+
+        out
+    }
+
+    /// Resolves filtered search items in deterministic display order.
+    pub fn resolved_search_items(&self) -> Vec<ResolvedSearchItem> {
+        let mut items = Vec::new();
+        let push_tracks = |out: &mut Vec<ResolvedSearchItem>| {
+            for tr in &self.search_results.tracks {
+                out.push(ResolvedSearchItem {
+                    uri: tr.uri.clone(),
+                    title: tr.name.clone(),
+                    subtitle: tr.artists_display(),
+                    right_meta: tr.duration_display(),
+                    image_url: tr.album.best_image_url().unwrap_or("").to_string(),
+                    kind: ContentKind::Track,
+                });
+            }
+        };
+        let push_playlists = |out: &mut Vec<ResolvedSearchItem>| {
+            for pl in &self.search_results.playlists {
+                out.push(ResolvedSearchItem {
+                    uri: pl.uri.clone(),
+                    title: pl.name.clone(),
+                    subtitle: format!("Playlist · {} tracks", pl.total_tracks),
+                    right_meta: String::new(),
+                    image_url: pl.best_image_url().unwrap_or("").to_string(),
+                    kind: ContentKind::Playlist,
+                });
+            }
+        };
+        let push_albums = |out: &mut Vec<ResolvedSearchItem>| {
+            for al in &self.search_results.albums {
+                out.push(ResolvedSearchItem {
+                    uri: al.uri.clone(),
+                    title: al.name.clone(),
+                    subtitle: format!("Album · {}", al.year().unwrap_or("")),
+                    right_meta: String::new(),
+                    image_url: al.best_image_url().unwrap_or("").to_string(),
+                    kind: ContentKind::Album,
+                });
+            }
+        };
+        let push_artists = |out: &mut Vec<ResolvedSearchItem>| {
+            for ar in &self.search_results.artists {
+                out.push(ResolvedSearchItem {
+                    uri: ar.uri.clone(),
+                    title: ar.name.clone(),
+                    subtitle: String::from("Artist"),
+                    right_meta: String::new(),
+                    image_url: String::new(),
+                    kind: ContentKind::Artist,
+                });
+            }
+        };
+
+        match self.search_filter {
+            SearchFilter::All => {
+                push_tracks(&mut items);
+                push_playlists(&mut items);
+                push_albums(&mut items);
+                push_artists(&mut items);
+            }
+            SearchFilter::Tracks => push_tracks(&mut items),
+            SearchFilter::Playlists => push_playlists(&mut items),
+            SearchFilter::Albums => push_albums(&mut items),
+            SearchFilter::Artists => push_artists(&mut items),
+        }
+        items
+    }
+
+    pub fn library_item_count(&self) -> usize {
+        match self.library_tab {
+            LibraryTab::Playlists => self.playlists.len(),
+            LibraryTab::LikedSongs => self.liked_tracks.len(),
+            LibraryTab::Albums => self.albums.len(),
+            LibraryTab::Artists => self.artists.len(),
+        }
+    }
+
+    /// Keeps the currently focused item cleanly within the visible 10-foot viewport.
+    pub fn ensure_focus_visible(&mut self) {
+        match (self.screen, self.focus) {
+            (ScreenId::Home, FocusZone::HomeShortcut(_)) => {
+                self.target_scroll_y = 0.0;
+            }
+            (ScreenId::Home, FocusZone::HomeShelf(s_idx, _)) => {
+                let desired = match s_idx {
+                    0 => 0.0,
+                    1 => 290.0,
+                    _ => 590.0,
+                };
+                self.target_scroll_y = desired;
+            }
+            (ScreenId::CollectionDetail, FocusZone::CollectionTrack(idx)) => {
+                let row_h = 54.0;
+                let y = idx as f32 * row_h;
+                let visible_h = 444.0;
+                if y < self.target_scroll_y {
+                    self.target_scroll_y = y;
+                } else if y + row_h > self.target_scroll_y + visible_h {
+                    self.target_scroll_y = (y + row_h - visible_h).max(0.0);
+                }
+            }
+            (ScreenId::Library, FocusZone::LibraryTab(_)) => {
+                self.target_scroll_y = 0.0;
+            }
+            (ScreenId::Library, FocusZone::LibraryItem(idx)) => {
+                if self.library_tab == LibraryTab::LikedSongs {
+                    let row_h = 54.0;
+                    let y = idx as f32 * row_h;
+                    let visible_h = 474.0;
+                    if y < self.target_scroll_y {
+                        self.target_scroll_y = y;
+                    } else if y + row_h > self.target_scroll_y + visible_h {
+                        self.target_scroll_y = (y + row_h - visible_h).max(0.0);
+                    }
+                } else {
+                    let row = idx / 5;
+                    let row_h = 280.0;
+                    self.target_scroll_y = (row as f32 * row_h).max(0.0);
+                }
+            }
+            (ScreenId::Queue, FocusZone::QueueTrack(idx)) => {
+                let row_h = 64.0;
+                let y = idx as f32 * row_h;
+                let visible_h = 444.0;
+                if y < self.target_scroll_y {
+                    self.target_scroll_y = y;
+                } else if y + row_h > self.target_scroll_y + visible_h {
+                    self.target_scroll_y = (y + row_h - visible_h).max(0.0);
+                }
+            }
+            (ScreenId::Lyrics, FocusZone::LyricsLine(idx)) => {
+                self.target_scroll_y = (idx as f32 * 64.0 - 180.0).max(0.0);
+            }
+            (ScreenId::Search, FocusZone::SearchResult(idx)) => {
+                let row_h = 68.0;
+                let y = idx as f32 * row_h;
+                let visible_h = 494.0;
+                if y < self.target_scroll_y {
+                    self.target_scroll_y = y;
+                } else if y + row_h > self.target_scroll_y + visible_h {
+                    self.target_scroll_y = (y + row_h - visible_h).max(0.0);
+                }
+            }
+            (ScreenId::Radio, FocusZone::RadioAction(_)) => {
+                self.target_scroll_y = 0.0;
+            }
+            (ScreenId::Radio, FocusZone::RadioTrack(idx)) => {
+                let row_h = 56.0;
+                let y = idx as f32 * row_h;
+                let visible_h = 504.0; // list_top=210.0..limit_y=712.0 -> 9 visible rows
+                if y < self.target_scroll_y {
+                    self.target_scroll_y = y;
+                } else if y + row_h > self.target_scroll_y + visible_h {
+                    self.target_scroll_y = (y + row_h - visible_h).max(0.0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn focus_rail(&mut self) {
+        let idx = self.screen.rail_index().unwrap_or(0);
+        self.focus = FocusZone::Rail(idx);
+    }
+
+    /// Processes a remote/pointer/wheel event and returns zero or more `UiAction`s.
     pub fn handle_event(&mut self, event: PlatformEvent) -> Vec<UiAction> {
         let mut actions = Vec::new();
         match event {
             PlatformEvent::Quit => {
                 actions.push(UiAction::Quit);
             }
-            PlatformEvent::Wheel(dy) => {
-                self.target_scroll_y = (self.target_scroll_y - dy as f32 * 40.0).clamp(0.0, 900.0);
-                let key = if dy > 0 { RemoteKey::Up } else { RemoteKey::Down };
-                self.handle_key(key, &mut actions);
+            PlatformEvent::Wheel(delta) => {
+                let step = -delta as f32 * 48.0;
+                self.target_scroll_y = (self.target_scroll_y + step).clamp(0.0, 1200.0);
             }
             PlatformEvent::PointerClick { x, y } => {
-                self.handle_pointer_click(x, y, &mut actions);
+                self.handle_pointer_click(x as f32, y as f32, &mut actions);
             }
             PlatformEvent::Key(key) => {
                 self.handle_key(key, &mut actions);
             }
-            PlatformEvent::Background
-            | PlatformEvent::Foreground
-            | PlatformEvent::Resize(_, _)
-            | PlatformEvent::Tick => {}
+            _ => {}
         }
+        self.ensure_focus_visible();
         actions
     }
 
-    fn handle_pointer_click(&mut self, x: i32, y: i32, actions: &mut Vec<UiAction>) {
-        let fx = x as f32;
-        let fy = y as f32;
-        // Top navigation bar hit targets (1280x720 logical coordinates)
-        if fy >= 14.0 && fy <= 62.0 {
-            if fx >= 32.0 && fx <= 255.0 {
-                self.navigate(ScreenId::NowPlaying);
-                actions.push(UiAction::Navigate(ScreenId::NowPlaying));
+    fn handle_pointer_click(&mut self, x: f32, y: f32, actions: &mut Vec<UiAction>) {
+        // Click on Left Rail when visible (aligned with render.rs: y = 104.0 + i * 58.0, h = 46.0)
+        if self.screen.has_left_rail() && x <= self.rail_width && y >= 104.0 {
+            let rel_y = y - 104.0;
+            let idx = (rel_y / 58.0).floor() as usize;
+            let in_item_y = rel_y - (idx as f32 * 58.0);
+            if idx < RAIL_SCREENS.len() && in_item_y <= 46.0 {
+                let target = RAIL_SCREENS[idx];
+                self.navigate(target);
+                actions.push(UiAction::Navigate(target));
                 return;
             }
-            if fx >= 370.0 && fx <= 475.0 {
-                self.navigate(ScreenId::Home);
-                actions.push(UiAction::Navigate(ScreenId::Home));
+        }
+        // Click on Official Spotify TV Top-Right Now-Playing Pill
+        if self.screen.has_left_rail()
+            && self.playback.track.is_some()
+            && x >= crate::theme::TOP_NP_PILL_X
+            && x <= crate::theme::TOP_NP_PILL_X + crate::theme::TOP_NP_PILL_W
+            && y >= crate::theme::TOP_NP_PILL_Y
+            && y <= crate::theme::TOP_NP_PILL_Y + crate::theme::TOP_NP_PILL_H
+        {
+            self.navigate(ScreenId::NowPlaying);
+            actions.push(UiAction::Navigate(ScreenId::NowPlaying));
+        }
+    }
+
+    fn handle_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
+        // Global media & volume keys
+        match key {
+            RemoteKey::PlayPause => {
+                self.playback.is_playing = !self.playback.is_playing;
+                actions.push(UiAction::TogglePlayPause);
                 return;
             }
-            if fx >= 490.0 && fx <= 600.0 {
-                self.navigate(ScreenId::Search);
-                actions.push(UiAction::Navigate(ScreenId::Search));
+            RemoteKey::Play => {
+                if !self.playback.is_playing {
+                    self.playback.is_playing = true;
+                    actions.push(UiAction::TogglePlayPause);
+                }
                 return;
             }
-            if fx >= 615.0 && fx <= 775.0 {
-                self.navigate(ScreenId::Library);
-                actions.push(UiAction::Navigate(ScreenId::Library));
+            RemoteKey::Pause | RemoteKey::Stop => {
+                if self.playback.is_playing {
+                    self.playback.is_playing = false;
+                    actions.push(UiAction::TogglePlayPause);
+                }
                 return;
             }
-            if fx >= 1020.0 && fx <= 1248.0 {
+            RemoteKey::FastForward => {
+                actions.push(UiAction::SeekRelativeMs(10_000));
+                return;
+            }
+            RemoteKey::Rewind => {
+                actions.push(UiAction::SeekRelativeMs(-10_000));
+                return;
+            }
+            RemoteKey::VolumeUp => {
+                actions.push(UiAction::VolumeDelta(5));
+                return;
+            }
+            RemoteKey::VolumeDown => {
+                actions.push(UiAction::VolumeDelta(-5));
+                return;
+            }
+            RemoteKey::Mute => {
+                actions.push(UiAction::ToggleMute);
+                return;
+            }
+            // LG Magic Remote color shortcuts (when logged in)
+            RemoteKey::Red if self.screen != ScreenId::Login => {
+                actions.push(UiAction::ToggleLike);
+                return;
+            }
+            RemoteKey::Green if self.screen != ScreenId::Login => {
+                self.navigate(ScreenId::Queue);
+                actions.push(UiAction::Navigate(ScreenId::Queue));
+                return;
+            }
+            RemoteKey::Yellow if self.screen != ScreenId::Login => {
+                self.navigate(ScreenId::Lyrics);
+                actions.push(UiAction::Navigate(ScreenId::Lyrics));
+                return;
+            }
+            RemoteKey::Blue if self.screen != ScreenId::Login => {
                 self.navigate(ScreenId::Devices);
                 actions.push(UiAction::Navigate(ScreenId::Devices));
                 return;
             }
+            RemoteKey::Digit(d) if self.screen == ScreenId::Search => {
+                let ch = char::from(b'0' + (d % 10));
+                self.search_query.push(ch);
+                let gen = self.search_gen.next();
+                self.search_pending = true;
+                actions.push(UiAction::SearchQueryChanged {
+                    query: self.search_query.clone(),
+                    generation: gen,
+                });
+                return;
+            }
+            _ => {}
         }
-        // Fallback: activate currently focused item when clicking in body
-        self.activate_focused(actions);
-    }
 
-    fn handle_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
-        match key {
-            RemoteKey::Back => {
-                if let Some(act) = self.go_back() {
-                    actions.push(act);
+        // Back key: universal, predictable TV escape hatch
+        if key == RemoteKey::Back {
+            match self.screen {
+                ScreenId::Login => return,
+                ScreenId::CollectionDetail
+                | ScreenId::NowPlaying
+                | ScreenId::Lyrics
+                | ScreenId::Queue
+                | ScreenId::Radio
+                | ScreenId::Jam => {
+                    if let Some(prev) = self.go_back() {
+                        actions.push(UiAction::Navigate(prev));
+                    }
+                    return;
                 }
-            }
-            RemoteKey::Play => {
-                self.playback.is_playing = true;
-                actions.push(UiAction::TogglePlayPause);
-            }
-            RemoteKey::Pause => {
-                self.playback.is_playing = false;
-                actions.push(UiAction::TogglePlayPause);
-            }
-            RemoteKey::PlayPause => {
-                self.playback.is_playing = !self.playback.is_playing;
-                actions.push(UiAction::TogglePlayPause);
-            }
-            RemoteKey::NextTrack => actions.push(UiAction::NextTrack),
-            RemoteKey::PrevTrack => actions.push(UiAction::PrevTrack),
-            RemoteKey::Rewind => actions.push(UiAction::SeekRelativeMs(-10_000)),
-            RemoteKey::FastForward => actions.push(UiAction::SeekRelativeMs(10_000)),
-            RemoteKey::VolumeUp => actions.push(UiAction::VolumeDelta(5)),
-            RemoteKey::VolumeDown => actions.push(UiAction::VolumeDelta(-5)),
-            RemoteKey::Mute => actions.push(UiAction::ToggleMute),
-            RemoteKey::ChannelUp => {
-                self.target_scroll_y = (self.target_scroll_y - 120.0).max(0.0);
-            }
-            RemoteKey::ChannelDown => {
-                self.target_scroll_y = (self.target_scroll_y + 120.0).min(900.0);
-            }
-            // Color key shortcuts (Spotify TV quick shortcuts)
-            RemoteKey::Red => {
-                if let Some(ref mut tr) = self.playback.track {
-                    tr.liked = !tr.liked;
+                _ => {
+                    if matches!(self.focus, FocusZone::Rail(_)) {
+                        if self.screen != ScreenId::Home {
+                            self.navigate(ScreenId::Home);
+                            actions.push(UiAction::Navigate(ScreenId::Home));
+                        }
+                    } else {
+                        self.focus_rail();
+                    }
+                    return;
                 }
-                actions.push(UiAction::ToggleLike);
-            }
-            RemoteKey::Green => {
-                self.navigate(ScreenId::Queue);
-                actions.push(UiAction::Navigate(ScreenId::Queue));
-            }
-            RemoteKey::Yellow => {
-                self.navigate(ScreenId::Lyrics);
-                actions.push(UiAction::Navigate(ScreenId::Lyrics));
-            }
-            RemoteKey::Blue => {
-                let target = if self.screen == ScreenId::Jam {
-                    ScreenId::Devices
-                } else {
-                    ScreenId::Jam
-                };
-                self.navigate(target);
-                actions.push(UiAction::Navigate(target));
-            }
-            RemoteKey::Digit(d) => {
-                if self.screen == ScreenId::Search {
-                    let ch = char::from(b'0' + (d % 10));
-                    self.push_search_char(ch, actions);
-                }
-            }
-            RemoteKey::Up | RemoteKey::Down | RemoteKey::Left | RemoteKey::Right => {
-                self.move_focus(key);
-            }
-            RemoteKey::Enter => {
-                self.activate_focused(actions);
-            }
-            RemoteKey::Stop => {
-                self.playback.is_playing = false;
-                actions.push(UiAction::TogglePlayPause);
             }
         }
+
+        // Left Rail navigation (shared across all browsing screens)
+        if let FocusZone::Rail(idx) = self.focus {
+            match key {
+                RemoteKey::Up => {
+                    if idx > 0 {
+                        self.focus = FocusZone::Rail(idx - 1);
+                    }
+                }
+                RemoteKey::Down => {
+                    if idx + 1 < RAIL_SCREENS.len() {
+                        self.focus = FocusZone::Rail(idx + 1);
+                    }
+                }
+                RemoteKey::Right => {
+                    self.focus = Self::default_focus_for(self.screen);
+                }
+                RemoteKey::Enter => {
+                    let target = RAIL_SCREENS[idx.min(RAIL_SCREENS.len() - 1)];
+                    if target == self.screen {
+                        self.focus = Self::default_focus_for(self.screen);
+                    } else {
+                        self.navigate(target);
+                        actions.push(UiAction::Navigate(target));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Official Spotify TV Top-Right Now-Playing Pill navigation
+        if self.focus == FocusZone::TopNowPlaying {
+            match key {
+                RemoteKey::Enter => {
+                    self.navigate(ScreenId::NowPlaying);
+                    actions.push(UiAction::Navigate(ScreenId::NowPlaying));
+                }
+                RemoteKey::Down | RemoteKey::Left => {
+                    self.focus = Self::default_focus_for(self.screen);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Per-screen 4-way D-pad & Enter handling
+        match self.screen {
+            ScreenId::Home => self.handle_home_key(key, actions),
+            ScreenId::CollectionDetail => self.handle_collection_key(key, actions),
+            ScreenId::NowPlaying => self.handle_now_playing_key(key, actions),
+            ScreenId::Lyrics => self.handle_lyrics_key(key),
+            ScreenId::Queue => self.handle_queue_key(key, actions),
+            ScreenId::Library => self.handle_library_key(key, actions),
+            ScreenId::Search => self.handle_search_key(key, actions),
+            ScreenId::Devices => self.handle_devices_key(key, actions),
+            ScreenId::Login => self.handle_login_key(key, actions),
+            ScreenId::Radio => self.handle_radio_key(key, actions),
+            ScreenId::Jam => self.handle_jam_key(key, actions),
+        }
     }
 
-    fn move_focus(&mut self, dir: RemoteKey) {
-        match (self.screen, self.focus, dir) {
-            // Spotifast-style left sidebar navigation (`TopNav(0..=5)`) + MiniPlayer
-            (_, FocusZone::MiniPlayer, RemoteKey::Down) => {
-                self.focus = FocusZone::TopNav(0);
-            }
-            (_, FocusZone::MiniPlayer, RemoteKey::Right) => {
-                self.focus = self.body_focus_for_current_screen();
-            }
-            (_, FocusZone::TopNav(i), RemoteKey::Up) => {
-                self.focus = if i > 0 {
-                    FocusZone::TopNav(i - 1)
+    fn handle_home_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
+        let shortcuts = self.resolved_home_shortcuts();
+        let shelves = self.resolved_home_shelves();
+        match (self.focus, key) {
+            (FocusZone::HomeShortcut(idx), RemoteKey::Left) => {
+                if idx % 4 == 0 {
+                    self.focus_rail();
                 } else {
-                    FocusZone::MiniPlayer
-                };
-            }
-            (_, FocusZone::TopNav(i), RemoteKey::Down) => {
-                if i + 1 < SIDEBAR_SCREENS.len() {
-                    self.focus = FocusZone::TopNav(i + 1);
+                    self.focus = FocusZone::HomeShortcut(idx - 1);
                 }
             }
-            (_, FocusZone::TopNav(_), RemoteKey::Right) => {
-                self.focus = self.body_focus_for_current_screen();
-            }
-
-            // Home: 2x4 Shortcuts grid + horizontal Shelf
-            (ScreenId::Home, FocusZone::Shortcuts(idx), RemoteKey::Left) => {
-                if idx % 4 > 0 {
-                    self.focus = FocusZone::Shortcuts(idx - 1);
-                } else {
-                    self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Home));
+            (FocusZone::HomeShortcut(idx), RemoteKey::Right) => {
+                if idx % 4 < 3 && idx + 1 < shortcuts.len() {
+                    self.focus = FocusZone::HomeShortcut(idx + 1);
                 }
             }
-            (ScreenId::Home, FocusZone::Shortcuts(idx), RemoteKey::Right) => {
-                let max = self.home.shortcuts.len().min(8);
-                if idx % 4 < 3 && idx + 1 < max {
-                    self.focus = FocusZone::Shortcuts(idx + 1);
-                }
-            }
-            (ScreenId::Home, FocusZone::Shortcuts(idx), RemoteKey::Up) => {
+            (FocusZone::HomeShortcut(idx), RemoteKey::Up) => {
                 if idx >= 4 {
-                    self.focus = FocusZone::Shortcuts(idx - 4);
+                    self.focus = FocusZone::HomeShortcut(idx - 4);
+                } else if self.playback.track.is_some() {
+                    self.focus = FocusZone::TopNowPlaying;
+                }
+            }
+            (FocusZone::HomeShortcut(idx), RemoteKey::Down) => {
+                if idx < 4 && idx + 4 < shortcuts.len() {
+                    self.focus = FocusZone::HomeShortcut(idx + 4);
+                } else if !shelves.is_empty() {
+                    let col = (idx % 4).min(shelves[0].1.len().saturating_sub(1));
+                    self.focus = FocusZone::HomeShelf(0, col);
+                }
+            }
+            (FocusZone::HomeShortcut(idx), RemoteKey::Enter) => {
+                if let Some(card) = shortcuts.get(idx) {
+                    self.activate_card(card, actions);
+                }
+            }
+            (FocusZone::HomeShelf(s_idx, c_idx), RemoteKey::Left) => {
+                if c_idx > 0 {
+                    self.focus = FocusZone::HomeShelf(s_idx, c_idx - 1);
                 } else {
-                    self.focus = FocusZone::TopNav(0);
+                    self.focus_rail();
                 }
             }
-            (ScreenId::Home, FocusZone::Shortcuts(idx), RemoteKey::Down) => {
-                let max = self.home.shortcuts.len().min(8);
-                let shelf_len = self
-                    .home
-                    .shelves
-                    .first()
-                    .map(|s| s.items.len().min(6))
-                    .unwrap_or(0);
-                if idx + 4 < max {
-                    self.focus = FocusZone::Shortcuts(idx + 4);
-                } else if shelf_len > 0 {
-                    self.focus = FocusZone::Shelf((idx % 4).min(shelf_len - 1));
+            (FocusZone::HomeShelf(s_idx, c_idx), RemoteKey::Right) => {
+                let len = shelves.get(s_idx).map(|(_, it)| it.len()).unwrap_or(0);
+                if c_idx + 1 < len {
+                    self.focus = FocusZone::HomeShelf(s_idx, c_idx + 1);
                 }
             }
-            (ScreenId::Home, FocusZone::Shelf(idx), RemoteKey::Left) => {
-                if idx > 0 {
-                    self.focus = FocusZone::Shelf(idx - 1);
-                } else {
-                    self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Home));
-                }
-            }
-            (ScreenId::Home, FocusZone::Shelf(idx), RemoteKey::Right) => {
-                let shelf_len = self
-                    .home
-                    .shelves
-                    .first()
-                    .map(|s| s.items.len().min(6))
-                    .unwrap_or(0);
-                if idx + 1 < shelf_len {
-                    self.focus = FocusZone::Shelf(idx + 1);
-                }
-            }
-            (ScreenId::Home, FocusZone::Shelf(idx), RemoteKey::Up) => {
-                let row2 = 4 + idx.min(3);
-                let max = self.home.shortcuts.len().min(8);
-                if row2 < max {
-                    self.focus = FocusZone::Shortcuts(row2);
-                } else if max > 0 {
-                    self.focus = FocusZone::Shortcuts(max - 1);
-                } else {
-                    self.focus = FocusZone::TopNav(0);
-                }
-            }
-
-            // Now Playing: visual left-to-right order [5, 3, 0, 1, 2, 4, 6, 7, 8, 9]
-            (ScreenId::NowPlaying, FocusZone::NowPlayingControls(i), RemoteKey::Left) => {
-                if let Some(pos) = NOW_PLAYING_VISUAL_ORDER.iter().position(|&x| x == i) {
-                    if pos > 0 {
-                        self.focus = FocusZone::NowPlayingControls(NOW_PLAYING_VISUAL_ORDER[pos - 1]);
-                    }
-                }
-            }
-            (ScreenId::NowPlaying, FocusZone::NowPlayingControls(i), RemoteKey::Right) => {
-                if let Some(pos) = NOW_PLAYING_VISUAL_ORDER.iter().position(|&x| x == i) {
-                    if pos + 1 < NOW_PLAYING_VISUAL_ORDER.len() {
-                        self.focus = FocusZone::NowPlayingControls(NOW_PLAYING_VISUAL_ORDER[pos + 1]);
-                    }
-                }
-            }
-
-            // Lyrics (fullscreen without top bar)
-            (ScreenId::Lyrics, FocusZone::LyricsLine(i), RemoteKey::Up) => {
-                if i > 0 {
-                    self.focus = FocusZone::LyricsLine(i - 1);
-                    self.target_scroll_y = ((i - 1).saturating_sub(2) as f32 * 78.0).max(0.0);
-                }
-            }
-            (ScreenId::Lyrics, FocusZone::LyricsLine(i), RemoteKey::Down) => {
-                if i + 1 < self.lyrics.lines.len() {
-                    self.focus = FocusZone::LyricsLine(i + 1);
-                    self.target_scroll_y = ((i + 1).saturating_sub(2) as f32 * 78.0).min(900.0);
-                }
-            }
-
-            // Queue
-            (ScreenId::Queue, FocusZone::QueueList(_), RemoteKey::Left) => {
-                self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Queue));
-            }
-            (ScreenId::Queue, FocusZone::QueueList(i), RemoteKey::Up) => {
-                if i > 0 {
-                    self.focus = FocusZone::QueueList(i - 1);
-                }
-            }
-            (ScreenId::Queue, FocusZone::QueueList(i), RemoteKey::Down) => {
-                if i + 1 < self.queue_up_next.len() {
-                    self.focus = FocusZone::QueueList(i + 1);
-                }
-            }
-
-            // Library (4-column grid matching render.rs)
-            (ScreenId::Library, FocusZone::LibraryTabs(i), RemoteKey::Up) => {
-                if i > 0 {
-                    self.focus = FocusZone::LibraryTabs(i - 1);
-                    self.library_tab = LibraryTab::ALL[i - 1];
-                } else {
-                    self.focus = FocusZone::TopNav(2);
-                }
-            }
-            (ScreenId::Library, FocusZone::LibraryTabs(i), RemoteKey::Down) => {
-                if i + 1 < LibraryTab::ALL.len() {
-                    self.focus = FocusZone::LibraryTabs(i + 1);
-                    self.library_tab = LibraryTab::ALL[i + 1];
-                }
-            }
-            (ScreenId::Library, FocusZone::LibraryTabs(_), RemoteKey::Left) => {
-                self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Library));
-            }
-            (ScreenId::Library, FocusZone::LibraryTabs(_), RemoteKey::Right) => {
-                if self.library_item_count() > 0 {
-                    self.focus = FocusZone::LibraryGrid(0);
-                }
-            }
-            (ScreenId::Library, FocusZone::LibraryGrid(i), RemoteKey::Left) => {
-                if i % 4 == 0 {
-                    let tab_idx = LibraryTab::ALL
-                        .iter()
-                        .position(|t| *t == self.library_tab)
-                        .unwrap_or(0);
-                    self.focus = FocusZone::LibraryTabs(tab_idx);
-                } else {
-                    self.focus = FocusZone::LibraryGrid(i - 1);
-                }
-            }
-            (ScreenId::Library, FocusZone::LibraryGrid(i), RemoteKey::Right) => {
-                let max = self.library_item_count().min(8);
-                if i + 1 < max {
-                    self.focus = FocusZone::LibraryGrid(i + 1);
-                }
-            }
-            (ScreenId::Library, FocusZone::LibraryGrid(i), RemoteKey::Down) => {
-                let max = self.library_item_count().min(8);
-                if i + 4 < max {
-                    self.focus = FocusZone::LibraryGrid(i + 4);
-                }
-            }
-            (ScreenId::Library, FocusZone::LibraryGrid(i), RemoteKey::Up) => {
-                if i >= 4 {
-                    self.focus = FocusZone::LibraryGrid(i - 4);
-                } else {
-                    self.focus = FocusZone::TopNav(2);
-                }
-            }
-
-            // Search OSK: rows 0..=2 (7 keys), row 3 (5 keys + EN/RU), digits 0..=9, actions (SPACE/DEL/CLR/GO), filter pills, results
-            (ScreenId::Search, FocusZone::SearchKeyboard(r, c), RemoteKey::Left) => {
-                if c > 0 {
-                    self.focus = FocusZone::SearchKeyboard(r, c - 1);
-                } else {
-                    self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Search));
-                }
-            }
-            (ScreenId::Search, FocusZone::SearchKeyboard(r, c), RemoteKey::Right) => {
-                if r < 3 {
-                    if c + 1 < 7 {
-                        self.focus = FocusZone::SearchKeyboard(r, c + 1);
-                    } else {
-                        self.focus = self.search_right_pane_focus();
-                    }
-                } else if r == 3 {
-                    if c + 1 < 5 {
-                        self.focus = FocusZone::SearchKeyboard(3, c + 1);
-                    } else {
-                        self.focus = FocusZone::SearchLangToggle;
+            (FocusZone::HomeShelf(s_idx, c_idx), RemoteKey::Up) => {
+                if s_idx == 0 {
+                    if !shortcuts.is_empty() {
+                        let target = if shortcuts.len() > 4 {
+                            (4 + c_idx.min(3)).min(shortcuts.len() - 1)
+                        } else {
+                            c_idx.min(shortcuts.len() - 1)
+                        };
+                        self.focus = FocusZone::HomeShortcut(target);
                     }
                 } else {
-                    // Row 4: SPACE(0), DEL(1), CLR(2), GO(3)
-                    if c + 1 < 4 {
-                        self.focus = FocusZone::SearchKeyboard(4, c + 1);
-                    } else {
-                        self.focus = self.search_right_pane_focus();
+                    let prev_len = shelves
+                        .get(s_idx - 1)
+                        .map(|(_, it)| it.len())
+                        .unwrap_or(1)
+                        .max(1);
+                    self.focus = FocusZone::HomeShelf(s_idx - 1, c_idx.min(prev_len - 1));
+                }
+            }
+            (FocusZone::HomeShelf(s_idx, c_idx), RemoteKey::Down) => {
+                if s_idx + 1 < shelves.len() {
+                    let next_len = shelves[s_idx + 1].1.len().max(1);
+                    self.focus = FocusZone::HomeShelf(s_idx + 1, c_idx.min(next_len - 1));
+                }
+            }
+            (FocusZone::HomeShelf(s_idx, c_idx), RemoteKey::Enter) => {
+                if let Some((_, items)) = shelves.get(s_idx) {
+                    if let Some(card) = items.get(c_idx) {
+                        self.activate_card(card, actions);
                     }
                 }
-            }
-            (ScreenId::Search, FocusZone::SearchKeyboard(r, c), RemoteKey::Up) => {
-                if r == 0 {
-                    self.focus = FocusZone::TopNav(1);
-                } else if r == 4 {
-                    self.focus = FocusZone::SearchDigits((c * 2).min(9));
-                } else {
-                    self.focus = FocusZone::SearchKeyboard(r - 1, c.min(6));
-                }
-            }
-            (ScreenId::Search, FocusZone::SearchKeyboard(r, c), RemoteKey::Down) => {
-                if r < 2 {
-                    self.focus = FocusZone::SearchKeyboard(r + 1, c);
-                } else if r == 2 {
-                    if c < 5 {
-                        self.focus = FocusZone::SearchKeyboard(3, c);
-                    } else {
-                        self.focus = FocusZone::SearchLangToggle;
-                    }
-                } else if r == 3 {
-                    self.focus = FocusZone::SearchDigits(c.min(9));
-                }
-            }
-            (ScreenId::Search, FocusZone::SearchLangToggle, RemoteKey::Left) => {
-                self.focus = FocusZone::SearchKeyboard(3, 4);
-            }
-            (ScreenId::Search, FocusZone::SearchLangToggle, RemoteKey::Right) => {
-                self.focus = self.search_right_pane_focus();
-            }
-            (ScreenId::Search, FocusZone::SearchLangToggle, RemoteKey::Up) => {
-                self.focus = FocusZone::SearchKeyboard(2, 5);
-            }
-            (ScreenId::Search, FocusZone::SearchLangToggle, RemoteKey::Down) => {
-                self.focus = FocusZone::SearchDigits(7);
-            }
-            (ScreenId::Search, FocusZone::SearchDigits(d), RemoteKey::Left) => {
-                if d > 0 {
-                    self.focus = FocusZone::SearchDigits(d - 1);
-                } else {
-                    self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Search));
-                }
-            }
-            (ScreenId::Search, FocusZone::SearchDigits(d), RemoteKey::Right) => {
-                if d + 1 < SEARCH_KB_DIGITS.len() {
-                    self.focus = FocusZone::SearchDigits(d + 1);
-                } else {
-                    self.focus = self.search_right_pane_focus();
-                }
-            }
-            (ScreenId::Search, FocusZone::SearchDigits(d), RemoteKey::Up) => {
-                if d < 5 {
-                    self.focus = FocusZone::SearchKeyboard(3, d);
-                } else {
-                    self.focus = FocusZone::SearchLangToggle;
-                }
-            }
-            (ScreenId::Search, FocusZone::SearchDigits(d), RemoteKey::Down) => {
-                self.focus = FocusZone::SearchKeyboard(4, (d / 3).min(3));
-            }
-            (ScreenId::Search, FocusZone::SearchFilter(f), RemoteKey::Left) => {
-                if f > 0 {
-                    self.focus = FocusZone::SearchFilter(f - 1);
-                } else {
-                    self.focus = FocusZone::SearchKeyboard(0, 6);
-                }
-            }
-            (ScreenId::Search, FocusZone::SearchFilter(f), RemoteKey::Right) => {
-                if f + 1 < SearchFilter::ALL.len() {
-                    self.focus = FocusZone::SearchFilter(f + 1);
-                }
-            }
-            (ScreenId::Search, FocusZone::SearchFilter(_), RemoteKey::Up) => {
-                self.focus = FocusZone::TopNav(1);
-            }
-            (ScreenId::Search, FocusZone::SearchFilter(_), RemoteKey::Down) => {
-                if self.search_result_count() > 0 {
-                    self.focus = FocusZone::SearchResults(0);
-                }
-            }
-            (ScreenId::Search, FocusZone::SearchResults(_), RemoteKey::Left) => {
-                self.focus = FocusZone::SearchKeyboard(0, 6);
-            }
-            (ScreenId::Search, FocusZone::SearchResults(i), RemoteKey::Up) => {
-                if i > 0 {
-                    self.focus = FocusZone::SearchResults(i - 1);
-                } else {
-                    self.focus = FocusZone::SearchFilter(self.search_filter.index());
-                }
-            }
-            (ScreenId::Search, FocusZone::SearchResults(i), RemoteKey::Down) => {
-                if i + 1 < self.search_result_count() {
-                    self.focus = FocusZone::SearchResults(i + 1);
-                }
-            }
-
-            // Radio
-            (ScreenId::Radio, FocusZone::RadioActions(i), RemoteKey::Right) => {
-                if i == 0 {
-                    self.focus = FocusZone::RadioActions(1);
-                }
-            }
-            (ScreenId::Radio, FocusZone::RadioActions(i), RemoteKey::Left) => {
-                if i > 0 {
-                    self.focus = FocusZone::RadioActions(i - 1);
-                } else {
-                    self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Radio));
-                }
-            }
-            (ScreenId::Radio, FocusZone::RadioTracks(_), RemoteKey::Left) => {
-                self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Radio));
-            }
-            (ScreenId::Radio, FocusZone::RadioActions(_), RemoteKey::Up) => {
-                self.focus = FocusZone::TopNav(0);
-            }
-            (ScreenId::Radio, FocusZone::RadioActions(_), RemoteKey::Down) => {
-                if !self.radio.tracks.is_empty() {
-                    self.focus = FocusZone::RadioTracks(0);
-                }
-            }
-            (ScreenId::Radio, FocusZone::RadioTracks(i), RemoteKey::Up) => {
-                if i > 0 {
-                    self.focus = FocusZone::RadioTracks(i - 1);
-                } else {
-                    self.focus = FocusZone::RadioActions(0);
-                }
-            }
-            (ScreenId::Radio, FocusZone::RadioTracks(i), RemoteKey::Down) => {
-                if i + 1 < self.radio.tracks.len() {
-                    self.focus = FocusZone::RadioTracks(i + 1);
-                }
-            }
-
-            // Jam
-            (ScreenId::Jam, FocusZone::JamControls(i), RemoteKey::Right)
-            | (ScreenId::Jam, FocusZone::JamControls(i), RemoteKey::Down) => {
-                if i < 2 {
-                    self.focus = FocusZone::JamControls(i + 1);
-                }
-            }
-            (ScreenId::Jam, FocusZone::JamControls(i), RemoteKey::Left) => {
-                if i > 0 {
-                    self.focus = FocusZone::JamControls(i - 1);
-                } else {
-                    self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Jam));
-                }
-            }
-            (ScreenId::Jam, FocusZone::JamControls(i), RemoteKey::Up) => {
-                if i > 0 {
-                    self.focus = FocusZone::JamControls(i - 1);
-                }
-            }
-
-            // Devices (left sidebar + list)
-            (ScreenId::Devices, FocusZone::DevicesList(_), RemoteKey::Left) => {
-                self.focus = FocusZone::TopNav(Self::sidebar_index_for(ScreenId::Devices));
-            }
-            (ScreenId::Devices, FocusZone::DevicesList(i), RemoteKey::Up) => {
-                if i > 0 {
-                    self.focus = FocusZone::DevicesList(i - 1);
-                } else {
-                    self.focus = FocusZone::TopNav(0);
-                }
-            }
-            (ScreenId::Devices, FocusZone::DevicesList(i), RemoteKey::Down) => {
-                if i + 1 < self.devices.len() {
-                    self.focus = FocusZone::DevicesList(i + 1);
-                }
-            }
-
-            // Login
-            (ScreenId::Login, FocusZone::LoginActions(i), RemoteKey::Right | RemoteKey::Down) => {
-                if i == 0 {
-                    self.focus = FocusZone::LoginActions(1);
-                }
-            }
-            (ScreenId::Login, FocusZone::LoginActions(i), RemoteKey::Left | RemoteKey::Up) => {
-                if i > 0 {
-                    self.focus = FocusZone::LoginActions(i - 1);
-                }
-            }
-            (ScreenId::Login, _, RemoteKey::Left | RemoteKey::Right | RemoteKey::Up | RemoteKey::Down) => {
-                self.focus = FocusZone::LoginActions(0);
             }
             _ => {}
         }
     }
 
-    fn body_focus_for_current_screen(&self) -> FocusZone {
-        match self.screen {
-            ScreenId::Home => {
-                if !self.home.shortcuts.is_empty() {
-                    FocusZone::Shortcuts(0)
-                } else if self.home.shelves.first().map(|s| !s.items.is_empty()).unwrap_or(false) {
-                    FocusZone::Shelf(0)
+    fn activate_card(&mut self, card: &ShortcutCard, actions: &mut Vec<UiAction>) {
+        if card.uri.is_empty() {
+            return;
+        }
+        match card.kind {
+            ContentKind::Playlist | ContentKind::Album => {
+                let uri = card.uri.clone();
+                let title = card.title.clone();
+                let subtitle = card.subtitle.clone();
+                let image_url = card.image_url.clone();
+                let kind = card.kind;
+                self.open_collection(
+                    uri.clone(),
+                    title.clone(),
+                    subtitle.clone(),
+                    image_url.clone(),
+                    kind,
+                );
+                actions.push(UiAction::OpenCollection {
+                    uri,
+                    title,
+                    subtitle,
+                    image_url,
+                    kind,
+                });
+            }
+            ContentKind::LikedSongs => {
+                self.library_tab = LibraryTab::LikedSongs;
+                self.navigate(ScreenId::Library);
+                actions.push(UiAction::Navigate(ScreenId::Library));
+            }
+            _ => {
+                actions.push(UiAction::PlayUri(card.uri.clone()));
+            }
+        }
+    }
+
+    fn handle_collection_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
+        let track_count = self.collection_detail.tracks.len();
+        match (self.focus, key) {
+            (FocusZone::CollectionAction(idx), RemoteKey::Left) => {
+                if idx > 0 {
+                    self.focus = FocusZone::CollectionAction(idx - 1);
                 } else {
-                    self.focus
+                    self.focus_rail();
                 }
             }
-            ScreenId::Devices => {
-                if !self.devices.is_empty() {
-                    FocusZone::DevicesList(0)
+            (FocusZone::CollectionAction(idx), RemoteKey::Right) => {
+                if idx == 0 {
+                    self.focus = FocusZone::CollectionAction(1);
+                } else if track_count > 0 {
+                    self.focus = FocusZone::CollectionTrack(0);
+                }
+            }
+            (FocusZone::CollectionAction(_), RemoteKey::Up) => {
+                if self.playback.track.is_some() {
+                    self.focus = FocusZone::TopNowPlaying;
+                }
+            }
+            (FocusZone::CollectionAction(_), RemoteKey::Down) => {
+                if track_count > 0 {
+                    self.focus = FocusZone::CollectionTrack(0);
+                }
+            }
+            (FocusZone::CollectionAction(0), RemoteKey::Enter) => {
+                if !self.collection_detail.uri.is_empty() {
+                    actions.push(UiAction::PlayUri(self.collection_detail.uri.clone()));
+                } else if let Some(first) = self.collection_detail.tracks.first() {
+                    actions.push(UiAction::PlayUri(first.uri.clone()));
+                }
+            }
+            (FocusZone::CollectionAction(1), RemoteKey::Enter) => {
+                if !self.collection_detail.uri.is_empty() {
+                    actions.push(UiAction::PlayCollectionShuffled(
+                        self.collection_detail.uri.clone(),
+                    ));
+                }
+            }
+            (FocusZone::CollectionTrack(_idx), RemoteKey::Left) => {
+                self.focus_rail();
+            }
+            (FocusZone::CollectionTrack(idx), RemoteKey::Up) => {
+                if idx > 0 {
+                    self.focus = FocusZone::CollectionTrack(idx - 1);
                 } else {
-                    self.focus
+                    self.focus = FocusZone::CollectionAction(0);
                 }
             }
-            other => Self::default_focus_for(other),
-        }
-    }
-
-    fn search_right_pane_focus(&self) -> FocusZone {
-        if self.search_result_count() > 0 {
-            FocusZone::SearchResults(0)
-        } else {
-            FocusZone::SearchFilter(self.search_filter.index())
-        }
-    }
-
-    pub fn search_result_count(&self) -> usize {
-        match self.search_filter {
-            SearchFilter::All => {
-                self.search_results.tracks.len()
-                    + self.search_results.artists.len()
-                    + self.search_results.albums.len()
-                    + self.search_results.playlists.len()
-            }
-            SearchFilter::Tracks => self.search_results.tracks.len(),
-            SearchFilter::Artists => self.search_results.artists.len(),
-            SearchFilter::Albums => self.search_results.albums.len(),
-            SearchFilter::Playlists => self.search_results.playlists.len(),
-        }
-    }
-
-    fn search_result_uri_at(&self, i: usize) -> Option<String> {
-        match self.search_filter {
-            SearchFilter::Tracks => self.search_results.tracks.get(i).map(|t| t.uri.clone()),
-            SearchFilter::Artists => self.search_results.artists.get(i).map(|a| a.uri.clone()),
-            SearchFilter::Albums => self.search_results.albums.get(i).map(|a| a.uri.clone()),
-            SearchFilter::Playlists => self.search_results.playlists.get(i).map(|p| p.uri.clone()),
-            SearchFilter::All => {
-                let t_len = self.search_results.tracks.len();
-                if i < t_len {
-                    return Some(self.search_results.tracks[i].uri.clone());
-                }
-                let i = i - t_len;
-                let a_len = self.search_results.artists.len();
-                if i < a_len {
-                    return Some(self.search_results.artists[i].uri.clone());
-                }
-                let i = i - a_len;
-                let al_len = self.search_results.albums.len();
-                if i < al_len {
-                    return Some(self.search_results.albums[i].uri.clone());
-                }
-                let i = i - al_len;
-                self.search_results.playlists.get(i).map(|p| p.uri.clone())
-            }
-        }
-    }
-
-    fn activate_focused(&mut self, actions: &mut Vec<UiAction>) {
-        match self.focus {
-            FocusZone::MiniPlayer => {
-                self.navigate(ScreenId::NowPlaying);
-                actions.push(UiAction::Navigate(ScreenId::NowPlaying));
-            }
-            FocusZone::TopNav(idx) => {
-                if let Some(&target) = SIDEBAR_SCREENS.get(idx) {
-                    self.navigate(target);
-                    actions.push(UiAction::Navigate(target));
+            (FocusZone::CollectionTrack(idx), RemoteKey::Down) => {
+                if idx + 1 < track_count {
+                    self.focus = FocusZone::CollectionTrack(idx + 1);
                 }
             }
-            FocusZone::Shortcuts(i) => {
-                if let Some(card) = self.home.shortcuts.get(i) {
-                    actions.push(UiAction::PlayUri(card.uri.clone()));
-                }
-            }
-            FocusZone::Shelf(i) => {
-                if let Some(shelf) = self.home.shelves.first() {
-                    if let Some(card) = shelf.items.get(i) {
-                        actions.push(UiAction::PlayUri(card.uri.clone()));
-                    }
-                }
-            }
-            FocusZone::NowPlayingControls(idx) => match idx {
-                0 => actions.push(UiAction::PrevTrack),
-                1 => {
-                    self.playback.is_playing = !self.playback.is_playing;
-                    actions.push(UiAction::TogglePlayPause);
-                }
-                2 => actions.push(UiAction::NextTrack),
-                3 => {
-                    self.playback.shuffle = !self.playback.shuffle;
-                    actions.push(UiAction::ToggleShuffle);
-                }
-                4 => {
-                    self.playback.repeat = self.playback.repeat.cycle();
-                    actions.push(UiAction::CycleRepeat);
-                }
-                5 => {
-                    if let Some(ref mut tr) = self.playback.track {
-                        tr.liked = !tr.liked;
-                    }
-                    actions.push(UiAction::ToggleLike);
-                }
-                6 => {
-                    self.navigate(ScreenId::Lyrics);
-                    actions.push(UiAction::Navigate(ScreenId::Lyrics));
-                }
-                7 => {
-                    self.navigate(ScreenId::Queue);
-                    actions.push(UiAction::Navigate(ScreenId::Queue));
-                }
-                8 => {
-                    self.navigate(ScreenId::Radio);
-                    if let Some(ref tr) = self.playback.track {
-                        actions.push(UiAction::StartRadio(tr.uri.clone()));
-                    } else {
-                        actions.push(UiAction::Navigate(ScreenId::Radio));
-                    }
-                }
-                9 => {
-                    self.navigate(ScreenId::Devices);
-                    actions.push(UiAction::Navigate(ScreenId::Devices));
-                }
-                _ => {}
-            },
-            FocusZone::QueueList(i) => {
-                if let Some(tr) = self.queue_up_next.get(i) {
+            (FocusZone::CollectionTrack(idx), RemoteKey::Enter) => {
+                if let Some(tr) = self.collection_detail.tracks.get(idx) {
                     actions.push(UiAction::PlayUri(tr.uri.clone()));
                 }
             }
-            FocusZone::LibraryTabs(i) => {
-                if let Some(tab) = LibraryTab::ALL.get(i) {
-                    self.library_tab = *tab;
-                }
+            _ => {}
+        }
+    }
+
+    fn handle_now_playing_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
+        match (self.focus, key) {
+            (FocusZone::NowPlayingScrub, RemoteKey::Left) => {
+                self.playback.progress_ms = self.playback.progress_ms.saturating_sub(10_000);
+                actions.push(UiAction::SeekRelativeMs(-10_000));
             }
-            FocusZone::LibraryGrid(i) => {
-                if let Some(uri) = self.library_uri_at(i) {
-                    actions.push(UiAction::PlayUri(uri));
-                }
+            (FocusZone::NowPlayingScrub, RemoteKey::Right) => {
+                let dur = self
+                    .playback
+                    .track
+                    .as_ref()
+                    .map(|t| t.duration_ms)
+                    .unwrap_or(u32::MAX);
+                self.playback.progress_ms = self.playback.progress_ms.saturating_add(10_000).min(dur);
+                actions.push(UiAction::SeekRelativeMs(10_000));
             }
-            FocusZone::SearchKeyboard(r, c) => {
-                let key_opt = if r < 4 && self.search_kb_ru {
-                    SEARCH_KB_ROWS_RU.get(r).and_then(|row| row.get(c))
+            (FocusZone::NowPlayingScrub, RemoteKey::Down) => {
+                self.focus = FocusZone::NowPlayingTransport(2);
+            }
+            (FocusZone::NowPlayingScrub, RemoteKey::Enter) => {
+                self.playback.is_playing = !self.playback.is_playing;
+                actions.push(UiAction::TogglePlayPause);
+            }
+            (FocusZone::NowPlayingTransport(_), RemoteKey::Up)
+            | (FocusZone::NowPlayingAction(_), RemoteKey::Up) => {
+                self.focus = FocusZone::NowPlayingScrub;
+            }
+            (FocusZone::NowPlayingTransport(i), RemoteKey::Left) => {
+                if i > 0 {
+                    self.focus = FocusZone::NowPlayingTransport(i - 1);
                 } else {
-                    SEARCH_KB_ROWS.get(r).and_then(|row| row.get(c))
+                    self.focus = FocusZone::NowPlayingAction(0); // Like
+                }
+            }
+            (FocusZone::NowPlayingTransport(i), RemoteKey::Right) => {
+                if i < 4 {
+                    self.focus = FocusZone::NowPlayingTransport(i + 1);
+                } else {
+                    self.focus = FocusZone::NowPlayingAction(1); // Lyrics
+                }
+            }
+            (FocusZone::NowPlayingTransport(i), RemoteKey::Down) => {
+                self.focus = FocusZone::NowPlayingAction(i.min(3));
+            }
+            (FocusZone::NowPlayingTransport(0), RemoteKey::Enter) => {
+                self.playback.shuffle = !self.playback.shuffle;
+                actions.push(UiAction::ToggleShuffle);
+            }
+            (FocusZone::NowPlayingTransport(1), RemoteKey::Enter) => {
+                actions.push(UiAction::PrevTrack);
+            }
+            (FocusZone::NowPlayingTransport(2), RemoteKey::Enter) => {
+                self.playback.is_playing = !self.playback.is_playing;
+                actions.push(UiAction::TogglePlayPause);
+            }
+            (FocusZone::NowPlayingTransport(3), RemoteKey::Enter) => {
+                actions.push(UiAction::NextTrack);
+            }
+            (FocusZone::NowPlayingTransport(4), RemoteKey::Enter) => {
+                self.playback.repeat = match self.playback.repeat {
+                    RepeatMode::Off => RepeatMode::Context,
+                    RepeatMode::Context => RepeatMode::Track,
+                    RepeatMode::Track => RepeatMode::Off,
                 };
-                if let Some(key) = key_opt {
-                    match *key {
-                        "SPACE" => self.push_search_char(' ', actions),
-                        "DEL" => {
-                            if self.search_query.pop().is_some() {
-                                let g = self.search_gen.next();
-                                self.search_pending = true;
-                                actions.push(UiAction::SearchQueryChanged {
-                                    query: self.search_query.clone(),
-                                    generation: g,
-                                });
-                            }
-                        }
-                        "CLR" => {
-                            if !self.search_query.is_empty() {
-                                self.search_query.clear();
-                                let g = self.search_gen.next();
-                                self.search_pending = false;
-                                actions.push(UiAction::SearchQueryChanged {
-                                    query: String::new(),
-                                    generation: g,
-                                });
-                            }
-                        }
-                        "GO" => {
-                            let g = self.search_gen.next();
-                            self.search_pending = true;
-                            actions.push(UiAction::SearchQueryChanged {
-                                query: self.search_query.clone(),
-                                generation: g,
+                actions.push(UiAction::CycleRepeat);
+            }
+            (FocusZone::NowPlayingAction(0), RemoteKey::Right) => {
+                self.focus = FocusZone::NowPlayingTransport(0);
+            }
+            (FocusZone::NowPlayingAction(1), RemoteKey::Left) => {
+                self.focus = FocusZone::NowPlayingTransport(4);
+            }
+            (FocusZone::NowPlayingAction(i), RemoteKey::Left) => {
+                if i > 1 {
+                    self.focus = FocusZone::NowPlayingAction(i - 1);
+                }
+            }
+            (FocusZone::NowPlayingAction(i), RemoteKey::Right) => {
+                if i < 3 {
+                    self.focus = FocusZone::NowPlayingAction(i + 1);
+                }
+            }
+
+            (FocusZone::NowPlayingAction(0), RemoteKey::Enter) => {
+                if let Some(ref mut tr) = self.playback.track {
+                    tr.liked = !tr.liked;
+                }
+                actions.push(UiAction::ToggleLike);
+            }
+            (FocusZone::NowPlayingAction(1), RemoteKey::Enter) => {
+                self.navigate(ScreenId::Lyrics);
+                actions.push(UiAction::Navigate(ScreenId::Lyrics));
+            }
+            (FocusZone::NowPlayingAction(2), RemoteKey::Enter) => {
+                self.navigate(ScreenId::Queue);
+                actions.push(UiAction::Navigate(ScreenId::Queue));
+            }
+            (FocusZone::NowPlayingAction(3), RemoteKey::Enter) => {
+                self.navigate(ScreenId::Devices);
+                actions.push(UiAction::Navigate(ScreenId::Devices));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_lyrics_key(&mut self, key: RemoteKey) {
+        let len = self.lyrics.lines.len();
+        if len == 0 {
+            return;
+        }
+        let idx = match self.focus {
+            FocusZone::LyricsLine(i) => i,
+            _ => 0,
+        };
+        match key {
+            RemoteKey::Up if idx > 0 => self.focus = FocusZone::LyricsLine(idx - 1),
+            RemoteKey::Down if idx + 1 < len => self.focus = FocusZone::LyricsLine(idx + 1),
+            _ => {}
+        }
+    }
+
+    fn handle_queue_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
+        let len = self.queue_up_next.len();
+        let idx = match self.focus {
+            FocusZone::QueueTrack(i) => i,
+            _ => 0,
+        };
+        match key {
+            RemoteKey::Left => self.focus_rail(),
+            RemoteKey::Up if idx > 0 => self.focus = FocusZone::QueueTrack(idx - 1),
+            RemoteKey::Up if idx == 0 && self.playback.track.is_some() => {
+                self.focus = FocusZone::TopNowPlaying;
+            }
+            RemoteKey::Down if idx + 1 < len => self.focus = FocusZone::QueueTrack(idx + 1),
+            RemoteKey::Enter => {
+                if let Some(tr) = self.queue_up_next.get(idx) {
+                    actions.push(UiAction::PlayUri(tr.uri.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_library_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
+        let count = self.library_item_count();
+        let is_list = self.library_tab == LibraryTab::LikedSongs;
+        match (self.focus, key) {
+            (FocusZone::LibraryTab(t), RemoteKey::Left) => {
+                if t > 0 {
+                    let next = t - 1;
+                    self.library_tab = LibraryTab::ALL[next];
+                    self.focus = FocusZone::LibraryTab(next);
+                    self.target_scroll_y = 0.0;
+                } else {
+                    self.focus_rail();
+                }
+            }
+            (FocusZone::LibraryTab(t), RemoteKey::Right) => {
+                if t + 1 < LibraryTab::ALL.len() {
+                    let next = t + 1;
+                    self.library_tab = LibraryTab::ALL[next];
+                    self.focus = FocusZone::LibraryTab(next);
+                    self.target_scroll_y = 0.0;
+                }
+            }
+            (FocusZone::LibraryTab(_), RemoteKey::Up) => {
+                if self.playback.track.is_some() {
+                    self.focus = FocusZone::TopNowPlaying;
+                }
+            }
+            (FocusZone::LibraryTab(_), RemoteKey::Down)
+            | (FocusZone::LibraryTab(_), RemoteKey::Enter) => {
+                if count > 0 {
+                    self.focus = FocusZone::LibraryItem(0);
+                }
+            }
+            (FocusZone::LibraryItem(idx), RemoteKey::Left) => {
+                if is_list || idx % 5 == 0 {
+                    self.focus_rail();
+                } else {
+                    self.focus = FocusZone::LibraryItem(idx - 1);
+                }
+            }
+            (FocusZone::LibraryItem(idx), RemoteKey::Right) => {
+                if !is_list && idx + 1 < count {
+                    self.focus = FocusZone::LibraryItem(idx + 1);
+                }
+            }
+            (FocusZone::LibraryItem(idx), RemoteKey::Up) => {
+                if is_list {
+                    if idx > 0 {
+                        self.focus = FocusZone::LibraryItem(idx - 1);
+                    } else {
+                        self.focus = FocusZone::LibraryTab(self.library_tab.index());
+                    }
+                } else if idx >= 5 {
+                    self.focus = FocusZone::LibraryItem(idx - 5);
+                } else {
+                    self.focus = FocusZone::LibraryTab(self.library_tab.index());
+                }
+            }
+            (FocusZone::LibraryItem(idx), RemoteKey::Down) => {
+                if is_list {
+                    if idx + 1 < count {
+                        self.focus = FocusZone::LibraryItem(idx + 1);
+                    }
+                } else if idx + 5 < count {
+                    self.focus = FocusZone::LibraryItem(idx + 5);
+                }
+            }
+            (FocusZone::LibraryItem(idx), RemoteKey::Enter) => {
+                match self.library_tab {
+                    LibraryTab::Playlists => {
+                        if let Some(pl) = self.playlists.get(idx).cloned() {
+                            let img = pl.best_image_url().unwrap_or("").to_string();
+                            let sub = format!("{} tracks", pl.total_tracks);
+                            self.open_collection(
+                                pl.uri.clone(),
+                                pl.name.clone(),
+                                sub.clone(),
+                                img.clone(),
+                                ContentKind::Playlist,
+                            );
+                            actions.push(UiAction::OpenCollection {
+                                uri: pl.uri,
+                                title: pl.name,
+                                subtitle: sub,
+                                image_url: img,
+                                kind: ContentKind::Playlist,
                             });
                         }
-                        ch => {
-                            if let Some(c0) = ch.chars().next() {
-                                self.push_search_char(c0, actions);
-                            }
+                    }
+                    LibraryTab::LikedSongs => {
+                        if let Some(tr) = self.liked_tracks.get(idx) {
+                            actions.push(UiAction::PlayUri(tr.uri.clone()));
+                        }
+                    }
+                    LibraryTab::Albums => {
+                        if let Some(al) = self.albums.get(idx).cloned() {
+                            let img = al.best_image_url().unwrap_or("").to_string();
+                            let sub = al.year().unwrap_or("Album").to_string();
+                            self.open_collection(
+                                al.uri.clone(),
+                                al.name.clone(),
+                                sub.clone(),
+                                img.clone(),
+                                ContentKind::Album,
+                            );
+                            actions.push(UiAction::OpenCollection {
+                                uri: al.uri,
+                                title: al.name,
+                                subtitle: sub,
+                                image_url: img,
+                                kind: ContentKind::Album,
+                            });
+                        }
+                    }
+                    LibraryTab::Artists => {
+                        if let Some(ar) = self.artists.get(idx) {
+                            actions.push(UiAction::PlayUri(ar.uri.clone()));
                         }
                     }
                 }
             }
-            FocusZone::SearchLangToggle => {
-                self.search_kb_ru = !self.search_kb_ru;
+            _ => {}
+        }
+    }
+
+    fn search_row_cols(row: usize) -> usize {
+        match row {
+            0..=2 => 7,
+            3 => 6,  // 5 letters + col 5 EN/RU toggle
+            4 => 10, // digits 0..9
+            _ => 4,  // SPACE, DEL, CLR, GO
+        }
+    }
+
+    fn handle_search_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
+        let items = self.resolved_search_items();
+        match (self.focus, key) {
+            (FocusZone::SearchKey(r, c), RemoteKey::Left) => {
+                if c > 0 {
+                    self.focus = FocusZone::SearchKey(r, c - 1);
+                } else {
+                    self.focus_rail();
+                }
             }
-            FocusZone::SearchDigits(d) => {
-                if let Some(s) = SEARCH_KB_DIGITS.get(d) {
-                    if let Some(c0) = s.chars().next() {
-                        self.push_search_char(c0, actions);
+            (FocusZone::SearchKey(r, c), RemoteKey::Right) => {
+                let cols = Self::search_row_cols(r);
+                if c + 1 < cols {
+                    self.focus = FocusZone::SearchKey(r, c + 1);
+                } else if !items.is_empty() {
+                    self.focus = FocusZone::SearchResult(0);
+                } else {
+                    self.focus = FocusZone::SearchFilter(self.search_filter.index());
+                }
+            }
+            (FocusZone::SearchKey(r, c), RemoteKey::Up) => {
+                if r == 0 && self.playback.track.is_some() {
+                    self.focus = FocusZone::TopNowPlaying;
+                } else if r > 0 {
+                    let prev_r = r - 1;
+                    let max_c = Self::search_row_cols(prev_r) - 1;
+                    self.focus = FocusZone::SearchKey(prev_r, c.min(max_c));
+                }
+            }
+            (FocusZone::SearchKey(r, c), RemoteKey::Down) => {
+                if r < 5 {
+                    let next_r = r + 1;
+                    let max_c = Self::search_row_cols(next_r) - 1;
+                    self.focus = FocusZone::SearchKey(next_r, c.min(max_c));
+                }
+            }
+            (FocusZone::SearchKey(r, c), RemoteKey::Enter) => {
+                let mut changed = false;
+                match r {
+                    0..=2 => {
+                        let row = if self.search_kb_ru {
+                            KB_ROWS_RU[r]
+                        } else {
+                            KB_ROWS_EN[r]
+                        };
+                        if let Some(ch) = row.get(c) {
+                            self.search_query.push_str(ch);
+                            changed = true;
+                        }
+                    }
+                    3 => {
+                        if c == 5 {
+                            self.search_kb_ru = !self.search_kb_ru;
+                        } else {
+                            let row = if self.search_kb_ru {
+                                KB_ROWS_RU[3]
+                            } else {
+                                KB_ROWS_EN[3]
+                            };
+                            if let Some(ch) = row.get(c) {
+                                self.search_query.push_str(ch);
+                                changed = true;
+                            }
+                        }
+                    }
+                    4 => {
+                        if let Some(d) = KB_DIGITS.get(c) {
+                            self.search_query.push_str(d);
+                            changed = true;
+                        }
+                    }
+                    _ => match c {
+                        0 => {
+                            self.search_query.push(' ');
+                            changed = true;
+                        }
+                        1 => {
+                            self.search_query.pop();
+                            changed = true;
+                        }
+                        2 => {
+                            self.search_query.clear();
+                            changed = true;
+                        }
+                        _ => {
+                            changed = true;
+                            if !items.is_empty() {
+                                self.focus = FocusZone::SearchResult(0);
+                            }
+                        }
+                    },
+                }
+                if changed {
+                    let gen = self.search_gen.next();
+                    self.search_pending = true;
+                    actions.push(UiAction::SearchQueryChanged {
+                        query: self.search_query.clone(),
+                        generation: gen,
+                    });
+                }
+            }
+            (FocusZone::SearchFilter(i), RemoteKey::Left) => {
+                if i > 0 {
+                    let next = i - 1;
+                    self.search_filter = SearchFilter::ALL[next];
+                    self.focus = FocusZone::SearchFilter(next);
+                } else {
+                    self.focus = FocusZone::SearchKey(0, 6);
+                }
+            }
+            (FocusZone::SearchFilter(i), RemoteKey::Right) => {
+                if i + 1 < SearchFilter::ALL.len() {
+                    let next = i + 1;
+                    self.search_filter = SearchFilter::ALL[next];
+                    self.focus = FocusZone::SearchFilter(next);
+                }
+            }
+            (FocusZone::SearchFilter(_), RemoteKey::Up) => {
+                if self.playback.track.is_some() {
+                    self.focus = FocusZone::TopNowPlaying;
+                }
+            }
+            (FocusZone::SearchFilter(_), RemoteKey::Down)
+            | (FocusZone::SearchFilter(_), RemoteKey::Enter) => {
+                if !items.is_empty() {
+                    self.focus = FocusZone::SearchResult(0);
+                }
+            }
+            (FocusZone::SearchResult(_idx), RemoteKey::Left) => {
+                self.focus = FocusZone::SearchKey(0, 6);
+            }
+            (FocusZone::SearchResult(idx), RemoteKey::Up) => {
+                if idx > 0 {
+                    self.focus = FocusZone::SearchResult(idx - 1);
+                } else {
+                    self.focus = FocusZone::SearchFilter(self.search_filter.index());
+                }
+            }
+            (FocusZone::SearchResult(idx), RemoteKey::Down) => {
+                if idx + 1 < items.len() {
+                    self.focus = FocusZone::SearchResult(idx + 1);
+                }
+            }
+            (FocusZone::SearchResult(idx), RemoteKey::Enter) => {
+                if let Some(item) = items.get(idx) {
+                    match item.kind {
+                        ContentKind::Playlist | ContentKind::Album => {
+                            self.open_collection(
+                                item.uri.clone(),
+                                item.title.clone(),
+                                item.subtitle.clone(),
+                                item.image_url.clone(),
+                                item.kind,
+                            );
+                            actions.push(UiAction::OpenCollection {
+                                uri: item.uri.clone(),
+                                title: item.title.clone(),
+                                subtitle: item.subtitle.clone(),
+                                image_url: item.image_url.clone(),
+                                kind: item.kind,
+                            });
+                        }
+                        _ => {
+                            actions.push(UiAction::PlayUri(item.uri.clone()));
+                        }
                     }
                 }
             }
-            FocusZone::SearchFilter(f) => {
-                if let Some(filter) = SearchFilter::ALL.get(f) {
-                    self.search_filter = *filter;
+            _ => {}
+        }
+    }
+
+    fn handle_devices_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
+        // Row 0 = LG webOS TV (Native Player); Rows 1..=min(devices.len(), 4) = visible Connect devices
+        let total_rows = 1 + self.devices.len().min(4);
+        match (self.focus, key) {
+            (FocusZone::DeviceRow(_), RemoteKey::Left) => self.focus_rail(),
+            (FocusZone::DeviceRow(idx), RemoteKey::Up) => {
+                if idx > 0 {
+                    self.focus = FocusZone::DeviceRow(idx - 1);
+                } else if self.playback.track.is_some() {
+                    self.focus = FocusZone::TopNowPlaying;
                 }
             }
-            FocusZone::SearchResults(i) => {
-                if let Some(uri) = self.search_result_uri_at(i) {
-                    actions.push(UiAction::PlayUri(uri));
+            (FocusZone::DeviceRow(idx), RemoteKey::Down) => {
+                if idx + 1 < total_rows {
+                    self.focus = FocusZone::DeviceRow(idx + 1);
+                } else {
+                    self.focus = FocusZone::DeviceFooter(0);
                 }
             }
-            FocusZone::RadioActions(0) => {
-                if let Some(tr) = self.radio.tracks.first() {
-                    actions.push(UiAction::PlayUri(tr.uri.clone()));
+            (FocusZone::DeviceRow(0), RemoteKey::Enter) => {
+                // Transfer to native TV device if present in devices list
+                if let Some(native) = self
+                    .devices
+                    .iter()
+                    .find(|d| d.name.to_ascii_lowercase().contains("spotirust") || d.kind == "TV")
+                {
+                    actions.push(UiAction::TransferDevice(native.id.clone()));
+                } else {
+                    actions.push(UiAction::TransferDevice("spotirust-native-tv".to_string()));
                 }
             }
-            FocusZone::RadioActions(1) => {
-                for tr in &self.radio.tracks {
-                    actions.push(UiAction::QueueUri(tr.uri.clone()));
+            (FocusZone::DeviceRow(idx), RemoteKey::Enter) => {
+                if let Some(dev) = self.devices.get(idx - 1) {
+                    actions.push(UiAction::TransferDevice(dev.id.clone()));
                 }
             }
-            FocusZone::RadioTracks(i) => {
-                if let Some(tr) = self.radio.tracks.get(i) {
-                    actions.push(UiAction::PlayUri(tr.uri.clone()));
-                }
+            (FocusZone::DeviceFooter(0), RemoteKey::Left) => self.focus_rail(),
+            (FocusZone::DeviceFooter(1), RemoteKey::Left) => {
+                self.focus = FocusZone::DeviceFooter(0);
             }
-            FocusZone::JamControls(0) => {
-                if let Some(act) = self.go_back() {
-                    actions.push(act);
-                }
+            (FocusZone::DeviceFooter(0), RemoteKey::Right) => {
+                self.focus = FocusZone::DeviceFooter(1);
             }
-            FocusZone::JamControls(1) => {
-                self.jam.active = false;
-                actions.push(UiAction::EndJam);
+            (FocusZone::DeviceFooter(_), RemoteKey::Up) => {
+                self.focus = FocusZone::DeviceRow(total_rows.saturating_sub(1));
             }
-            FocusZone::JamControls(2) => {
-                self.show_jam_guests = !self.show_jam_guests;
-                actions.push(UiAction::ToggleJamGuests);
+            (FocusZone::DeviceFooter(0), RemoteKey::Enter) => {
+                actions.push(UiAction::ToggleLanguage);
             }
-            FocusZone::DevicesList(i) => {
-                if let Some(dev) = self.devices.get(i) {
-                    let id = dev.id.clone();
-                    for d in &mut self.devices {
-                        d.is_active = d.id == id;
-                    }
-                    actions.push(UiAction::TransferDevice(id));
-                }
+            (FocusZone::DeviceFooter(1), RemoteKey::Enter) => {
+                actions.push(UiAction::Logout);
             }
-            FocusZone::LoginActions(0) => {
+            _ => {}
+        }
+    }
+
+    fn handle_login_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
+        match (self.focus, key) {
+            (FocusZone::LoginAction(0), RemoteKey::Right) => {
+                self.focus = FocusZone::LoginAction(1);
+            }
+            (FocusZone::LoginAction(1), RemoteKey::Left) => {
+                self.focus = FocusZone::LoginAction(0);
+            }
+            (FocusZone::LoginAction(0), RemoteKey::Enter) => {
                 actions.push(UiAction::RefreshPairing);
             }
-            FocusZone::LoginActions(1) => {
+            (FocusZone::LoginAction(1), RemoteKey::Enter) => {
                 actions.push(UiAction::ToggleLanguage);
             }
             _ => {}
         }
     }
 
-    fn push_search_char(&mut self, ch: char, actions: &mut Vec<UiAction>) {
-        if self.search_query.chars().count() < 48 {
-            self.search_query.push(ch);
-            let g = self.search_gen.next();
-            self.search_pending = true;
-            actions.push(UiAction::SearchQueryChanged {
-                query: self.search_query.clone(),
-                generation: g,
-            });
+    fn handle_radio_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
+        let len = self.radio.tracks.len();
+        match (self.focus, key) {
+            (FocusZone::RadioAction(0), RemoteKey::Left) => self.focus_rail(),
+            (FocusZone::RadioAction(1), RemoteKey::Left) => {
+                self.focus = FocusZone::RadioAction(0);
+            }
+            (FocusZone::RadioAction(0), RemoteKey::Right) => {
+                self.focus = FocusZone::RadioAction(1);
+            }
+            (FocusZone::RadioAction(_), RemoteKey::Up) => {
+                if self.playback.track.is_some() {
+                    self.focus = FocusZone::TopNowPlaying;
+                }
+            }
+            (FocusZone::RadioAction(_), RemoteKey::Down) if len > 0 => {
+                self.focus = FocusZone::RadioTrack(0);
+            }
+            (FocusZone::RadioAction(0), RemoteKey::Enter) => {
+                if let Some(tr) = self.radio.tracks.first() {
+                    actions.push(UiAction::PlayUri(tr.uri.clone()));
+                }
+            }
+            (FocusZone::RadioAction(1), RemoteKey::Enter) => {
+                for tr in self.radio.tracks.iter().take(6) {
+                    actions.push(UiAction::QueueUri(tr.uri.clone()));
+                }
+            }
+            (FocusZone::RadioTrack(_), RemoteKey::Left) => self.focus_rail(),
+            (FocusZone::RadioTrack(idx), RemoteKey::Up) => {
+                if idx > 0 {
+                    self.focus = FocusZone::RadioTrack(idx - 1);
+                } else {
+                    self.focus = FocusZone::RadioAction(0);
+                }
+            }
+            (FocusZone::RadioTrack(idx), RemoteKey::Down) if idx + 1 < len => {
+                self.focus = FocusZone::RadioTrack(idx + 1);
+            }
+            (FocusZone::RadioTrack(idx), RemoteKey::Enter) => {
+                if let Some(tr) = self.radio.tracks.get(idx) {
+                    actions.push(UiAction::PlayUri(tr.uri.clone()));
+                }
+            }
+            _ => {}
         }
     }
 
-    pub fn library_item_count(&self) -> usize {
-        match self.library_tab {
-            LibraryTab::LikedSongs => self.liked_tracks.len(),
-            LibraryTab::Playlists => self.playlists.len(),
-            LibraryTab::Albums => self.albums.len(),
-            LibraryTab::Artists => self.artists.len(),
-            LibraryTab::Shows => self.shows.len(),
+    fn handle_jam_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
+        match (self.focus, key) {
+            (FocusZone::JamAction(0), RemoteKey::Left) => self.focus_rail(),
+            (FocusZone::JamAction(i), RemoteKey::Left) if i > 0 => {
+                self.focus = FocusZone::JamAction(i - 1);
+            }
+            (FocusZone::JamAction(i), RemoteKey::Right) if i < 2 => {
+                self.focus = FocusZone::JamAction(i + 1);
+            }
+            (FocusZone::JamAction(_), RemoteKey::Up) => {
+                if self.playback.track.is_some() {
+                    self.focus = FocusZone::TopNowPlaying;
+                }
+            }
+            (FocusZone::JamAction(0), RemoteKey::Enter) => {
+                if let Some(prev) = self.go_back() {
+                    actions.push(UiAction::Navigate(prev));
+                }
+            }
+            (FocusZone::JamAction(1), RemoteKey::Enter) => {
+                actions.push(UiAction::EndJam);
+            }
+            (FocusZone::JamAction(2), RemoteKey::Enter) => {
+                self.show_jam_guests = !self.show_jam_guests;
+                actions.push(UiAction::ToggleJamGuests);
+            }
+            _ => {}
         }
     }
 
-    fn library_uri_at(&self, i: usize) -> Option<String> {
-        match self.library_tab {
-            LibraryTab::LikedSongs => self.liked_tracks.get(i).map(|t| t.uri.clone()),
-            LibraryTab::Playlists => self.playlists.get(i).map(|p| p.uri.clone()),
-            LibraryTab::Albums => self.albums.get(i).map(|a| a.uri.clone()),
-            LibraryTab::Artists => self.artists.get(i).map(|a| a.uri.clone()),
-            LibraryTab::Shows => self.shows.get(i).map(|s| s.uri.clone()),
-        }
-    }
-
-    /// Populates a complete, realistic Spotify TV state for any of the 10 screens.
+    /// Rich deterministic demo state for offline 1080p PNG rendering & unit tests.
     pub fn demo_for_screen(screen: ScreenId) -> Self {
-        let track1 = sample_track("t1", "Duality", "Luna Li", "Duality", 218_000, true);
-        let track2 = sample_track("t2", "Afterglow", "Luna Li", "Duality", 194_000, false);
-        let track3 = sample_track(
-            "t3",
-            "American Teenager",
-            "Ethel Cain",
-            "Preacher's Daughter",
-            258_000,
-            true,
-        );
-        let track4 = sample_track(
-            "t4",
-            "grapejuice",
-            "Oscar Anton",
-            "Home of Sanity",
-            175_000,
-            false,
-        );
-        let track5 = sample_track("t5", "Too Young", "Alive City", "Too Young", 182_000, false);
-        let track6 = sample_track(
-            "t6",
-            "Going Nowhere",
-            "The Altons",
-            "Heartache in Room 14",
-            205_000,
-            true,
-        );
+        let make_track = |id: &str, name: &str, artist: &str, album: &str, ms: u32, liked: bool| Track {
+            id: id.into(),
+            uri: format!("spotify:track:{}", id),
+            name: name.into(),
+            artists: vec![ArtistSummary {
+                id: format!("ar_{}", id),
+                uri: format!("spotify:artist:ar_{}", id),
+                name: artist.into(),
+            }],
+            album: AlbumSummary {
+                id: format!("al_{}", id),
+                uri: format!("spotify:album:al_{}", id),
+                name: album.into(),
+                release_date: "2024-05-12".into(),
+                total_tracks: 12,
+                images: vec![ImageRef {
+                    url: format!("https://i.scdn.co/image/demo_{}", id),
+                    width: 640,
+                    height: 640,
+                }],
+                artists: Vec::new(),
+            },
+            duration_ms: ms,
+            explicit: false,
+            is_playable: true,
+            preview_url: None,
+            track_number: 1,
+            liked,
+        };
 
-        let shortcuts = vec![
-            ShortcutCard {
-                id: "s1".into(),
-                uri: "spotify:album:duality".into(),
-                title: "Duality".into(),
-                subtitle: "Album".into(),
-                kind: ContentKind::Album,
-                image_url: String::new(),
-                accent_rgb: [214, 120, 72],
-            },
-            ShortcutCard {
-                id: "s2".into(),
-                uri: "spotify:playlist:goodvibes".into(),
-                title: "Good Vibes".into(),
-                subtitle: "Playlist".into(),
-                kind: ContentKind::Playlist,
-                image_url: String::new(),
-                accent_rgb: [88, 164, 176],
-            },
-            ShortcutCard {
-                id: "s3".into(),
-                uri: "spotify:collection:tracks".into(),
-                title: "Liked Songs".into(),
-                subtitle: "328 songs".into(),
-                kind: ContentKind::LikedSongs,
-                image_url: String::new(),
-                accent_rgb: [95, 75, 220],
-            },
-            ShortcutCard {
-                id: "s4".into(),
-                uri: "spotify:playlist:deepfocus".into(),
-                title: "Deep Focus".into(),
-                subtitle: "Playlist".into(),
-                kind: ContentKind::Playlist,
-                image_url: String::new(),
-                accent_rgb: [72, 92, 118],
-            },
-            ShortcutCard {
-                id: "s5".into(),
-                uri: "spotify:show:todayexplained".into(),
-                title: "Today, Explained".into(),
-                subtitle: "Podcast".into(),
-                kind: ContentKind::Show,
-                image_url: String::new(),
-                accent_rgb: [228, 198, 42],
-            },
-            ShortcutCard {
-                id: "s6".into(),
-                uri: "spotify:playlist:biginternet".into(),
-                title: "Big on the internet".into(),
-                subtitle: "Playlist".into(),
-                kind: ContentKind::Playlist,
-                image_url: String::new(),
-                accent_rgb: [96, 152, 210],
-            },
-            ShortcutCard {
-                id: "s7".into(),
-                uri: "spotify:episode:ep17".into(),
-                title: "Ep. 17 | RapCaviar".into(),
-                subtitle: "Podcast".into(),
-                kind: ContentKind::Episode,
-                image_url: String::new(),
-                accent_rgb: [204, 52, 68],
-            },
-            ShortcutCard {
-                id: "s8".into(),
-                uri: "spotify:playlist:throwback".into(),
-                title: "Throwback Mix".into(),
-                subtitle: "Mix".into(),
-                kind: ContentKind::Playlist,
-                image_url: String::new(),
-                accent_rgb: [190, 48, 148],
-            },
+        let tracks = vec![
+            make_track("t1", "American Teenager", "Ethel Cain", "Preacher's Daughter", 258_000, true),
+            make_track("t2", "Duality", "Luna Li", "Duality", 218_000, true),
+            make_track("t3", "Afterglow", "Luna Li", "Duality", 194_000, false),
+            make_track("t4", "Midnight City", "M83", "Hurry Up, We're Dreaming", 243_000, true),
+            make_track("t5", "Resonance", "HOME", "Odyssey", 212_000, false),
+            make_track("t6", "Nightcall", "Kavinsky", "OutRun", 258_000, true),
         ];
-
-        let made_for_you = HomeShelf {
-            id: "made_for_you".into(),
-            title: "Made for you".into(),
-            items: vec![
-                ShortcutCard {
-                    id: "m1".into(),
-                    uri: "spotify:playlist:daylist".into(),
-                    title: "daylist".into(),
-                    subtitle: "dreamy indie afternoon".into(),
-                    kind: ContentKind::Playlist,
-                    image_url: String::new(),
-                    accent_rgb: [240, 146, 108],
-                },
-                ShortcutCard {
-                    id: "m2".into(),
-                    uri: "spotify:playlist:releaseradar".into(),
-                    title: "Release Radar".into(),
-                    subtitle: "Catch all the latest music".into(),
-                    kind: ContentKind::Playlist,
-                    image_url: String::new(),
-                    accent_rgb: [212, 168, 134],
-                },
-                ShortcutCard {
-                    id: "m3".into(),
-                    uri: "spotify:playlist:indiemix".into(),
-                    title: "Indie Mix".into(),
-                    subtitle: "Luna Li, Alvvays and more".into(),
-                    kind: ContentKind::Playlist,
-                    image_url: String::new(),
-                    accent_rgb: [84, 154, 198],
-                },
-                ShortcutCard {
-                    id: "m4".into(),
-                    uri: "spotify:playlist:funkmix".into(),
-                    title: "Funk Mix".into(),
-                    subtitle: "Vulfpeck, Silk Sonic".into(),
-                    kind: ContentKind::Playlist,
-                    image_url: String::new(),
-                    accent_rgb: [148, 206, 98],
-                },
-                ShortcutCard {
-                    id: "m5".into(),
-                    uri: "spotify:playlist:discoverweekly".into(),
-                    title: "Discover Weekly".into(),
-                    subtitle: "Your weekly mixtape".into(),
-                    kind: ContentKind::Playlist,
-                    image_url: String::new(),
-                    accent_rgb: [210, 96, 152],
-                },
-            ],
-        };
-
-        let home = HomeFeed {
-            hero: Some(ShortcutCard {
-                id: "hero".into(),
-                uri: "spotify:album:duality".into(),
-                title: "Duality".into(),
-                subtitle: "Luna Li - Album - 13 songs".into(),
-                kind: ContentKind::Album,
-                image_url: String::new(),
-                accent_rgb: [198, 92, 68],
-            }),
-            shortcuts,
-            shelves: vec![made_for_you],
-            fetched_epoch_secs: 0,
-        };
-
-        let devices = vec![
-            ConnectDevice {
-                id: "tv-lg-webos".into(),
-                name: "LG webOS TV (SpotiRust)".into(),
-                kind: "TV".into(),
-                is_active: true,
-                is_restricted: false,
-                volume_percent: 65,
-                is_local_tv: true,
-            },
-            ConnectDevice {
-                id: "living-room-bar".into(),
-                name: "Living Room Soundbar".into(),
-                kind: "Speaker".into(),
-                is_active: false,
-                is_restricted: false,
-                volume_percent: 50,
-                is_local_tv: false,
-            },
-            ConnectDevice {
-                id: "pixel-phone".into(),
-                name: "Alex's Phone".into(),
-                kind: "Smartphone".into(),
-                is_active: false,
-                is_restricted: false,
-                volume_percent: 80,
-                is_local_tv: false,
-            },
-        ];
-
-        let playback = PlaybackState {
-            is_playing: true,
-            progress_ms: 86_000,
-            track: Some(track3.clone()),
-            device: Some(devices[0].clone()),
-            shuffle: false,
-            repeat: RepeatMode::Context,
-            volume_percent: 65,
-            context: Some(PlaybackContext {
-                uri: "spotify:album:preachersdaughter".into(),
-                kind: ContentKind::Album,
-                title: "Preacher's Daughter".into(),
-            }),
-            timestamp_ms: 0,
-        };
-
-        let lyrics = Lyrics {
-            track_id: "t3".into(),
-            synced: true,
-            instrumental: false,
-            source: "LRCLIB".into(),
-            lines: vec![
-                LyricLine { start_ms: Some(30_000), text: "Give me a moment, let me catch my breath".into() },
-                LyricLine { start_ms: Some(55_000), text: "Neon lights reflecting on the wet asphalt".into() },
-                LyricLine { start_ms: Some(82_000), text: "The neighbors beating on the walls".into() },
-                LyricLine { start_ms: Some(105_000), text: "I do it for my daddy and I do it for Dale".into() },
-                LyricLine { start_ms: Some(130_000), text: "Jesus if you're listening let me handle my liquor".into() },
-                LyricLine { start_ms: Some(158_000), text: "And Jesus if you're there, why do I feel alone in this room?".into() },
-            ],
-        };
 
         let playlists = vec![
             PlaylistSummary {
-                id: "p1".into(),
-                uri: "spotify:playlist:p1".into(),
+                id: "pl1".into(),
+                uri: "spotify:playlist:pl1".into(),
                 name: "Late Night Drive".into(),
-                description: "Synthwave & indie night tracks".into(),
+                description: "Synthwave and midnight cinema vibes".into(),
                 owner_name: "Alex".into(),
                 total_tracks: 42,
-                images: Vec::new(),
+                images: vec![ImageRef {
+                    url: "https://i.scdn.co/image/demo_pl1".into(),
+                    width: 300,
+                    height: 300,
+                }],
                 collaborative: false,
             },
             PlaylistSummary {
-                id: "p2".into(),
-                uri: "spotify:playlist:p2".into(),
+                id: "pl2".into(),
+                uri: "spotify:playlist:pl2".into(),
                 name: "Morning Coffee".into(),
-                description: "Acoustic & lo-fi".into(),
+                description: "Acoustic indie & warm lo-fi".into(),
                 owner_name: "Alex".into(),
                 total_tracks: 28,
-                images: Vec::new(),
+                images: vec![ImageRef {
+                    url: "https://i.scdn.co/image/demo_pl2".into(),
+                    width: 300,
+                    height: 300,
+                }],
                 collaborative: false,
             },
             PlaylistSummary {
-                id: "p3".into(),
-                uri: "spotify:playlist:p3".into(),
-                name: "Gym Energy".into(),
-                description: "High BPM".into(),
+                id: "pl3".into(),
+                uri: "spotify:playlist:pl3".into(),
+                name: "Deep Focus".into(),
+                description: "Ambient electronic for flow".into(),
                 owner_name: "Spotify".into(),
-                total_tracks: 60,
-                images: Vec::new(),
+                total_tracks: 64,
+                images: vec![ImageRef {
+                    url: "https://i.scdn.co/image/demo_pl3".into(),
+                    width: 300,
+                    height: 300,
+                }],
                 collaborative: false,
             },
             PlaylistSummary {
-                id: "p4".into(),
-                uri: "spotify:playlist:p4".into(),
+                id: "pl4".into(),
+                uri: "spotify:playlist:pl4".into(),
                 name: "Indie Essentials".into(),
-                description: "Fresh indie picks".into(),
+                description: "Best indie tracks of the decade".into(),
                 owner_name: "Spotify".into(),
                 total_tracks: 50,
-                images: Vec::new(),
-                collaborative: false,
-            },
-            PlaylistSummary {
-                id: "p5".into(),
-                uri: "spotify:playlist:p5".into(),
-                name: "Chillwave Sunset".into(),
-                description: "Warm analog synths".into(),
-                owner_name: "Alex".into(),
-                total_tracks: 34,
-                images: Vec::new(),
-                collaborative: false,
-            },
-            PlaylistSummary {
-                id: "p6".into(),
-                uri: "spotify:playlist:p6".into(),
-                name: "Focus Flow".into(),
-                description: "Instrumental beats".into(),
-                owner_name: "Spotify".into(),
-                total_tracks: 75,
-                images: Vec::new(),
+                images: vec![ImageRef {
+                    url: "https://i.scdn.co/image/demo_pl4".into(),
+                    width: 300,
+                    height: 300,
+                }],
                 collaborative: false,
             },
         ];
 
         let albums = vec![
             AlbumSummary {
-                id: "a1".into(),
-                uri: "spotify:album:a1".into(),
-                name: "Duality".into(),
+                id: "al1".into(),
+                uri: "spotify:album:al1".into(),
+                name: "Preacher's Daughter".into(),
+                release_date: "2022-05-12".into(),
+                total_tracks: 13,
+                images: vec![ImageRef {
+                    url: "https://i.scdn.co/image/demo_al1".into(),
+                    width: 640,
+                    height: 640,
+                }],
                 artists: vec![ArtistSummary {
                     id: "ar1".into(),
                     uri: "spotify:artist:ar1".into(),
-                    name: "Luna Li".into(),
-                    }],
-                release_date: "2022".into(),
-                total_tracks: 13,
-                images: Vec::new(),
+                    name: "Ethel Cain".into(),
+                }],
             },
             AlbumSummary {
-                id: "a2".into(),
-                uri: "spotify:album:a2".into(),
-                name: "Preacher's Daughter".into(),
+                id: "al2".into(),
+                uri: "spotify:album:al2".into(),
+                name: "Duality".into(),
+                release_date: "2022-03-04".into(),
+                total_tracks: 13,
+                images: vec![ImageRef {
+                    url: "https://i.scdn.co/image/demo_al2".into(),
+                    width: 640,
+                    height: 640,
+                }],
                 artists: vec![ArtistSummary {
                     id: "ar2".into(),
                     uri: "spotify:artist:ar2".into(),
-                    name: "Ethel Cain".into(),
-                    }],
-                release_date: "2022".into(),
+                    name: "Luna Li".into(),
+                }],
+            },
+            AlbumSummary {
+                id: "al3".into(),
+                uri: "spotify:album:al3".into(),
+                name: "Odyssey".into(),
+                release_date: "2014-07-01".into(),
+                total_tracks: 12,
+                images: vec![ImageRef {
+                    url: "https://i.scdn.co/image/demo_al3".into(),
+                    width: 640,
+                    height: 640,
+                }],
+                artists: vec![ArtistSummary {
+                    id: "ar3".into(),
+                    uri: "spotify:artist:ar3".into(),
+                    name: "HOME".into(),
+                }],
+            },
+            AlbumSummary {
+                id: "al4".into(),
+                uri: "spotify:album:al4".into(),
+                name: "OutRun".into(),
+                release_date: "2013-02-22".into(),
                 total_tracks: 13,
-                images: Vec::new(),
+                images: vec![ImageRef {
+                    url: "https://i.scdn.co/image/demo_al4".into(),
+                    width: 640,
+                    height: 640,
+                }],
+                artists: vec![ArtistSummary {
+                    id: "ar4".into(),
+                    uri: "spotify:artist:ar4".into(),
+                    name: "Kavinsky".into(),
+                }],
             },
         ];
 
         let artists = vec![
-            ArtistSummary {
-                id: "ar1".into(),
-                uri: "spotify:artist:ar1".into(),
-                name: "Luna Li".into(),
+            ArtistSummary { id: "ar1".into(), uri: "spotify:artist:ar1".into(), name: "Ethel Cain".into() },
+            ArtistSummary { id: "ar2".into(), uri: "spotify:artist:ar2".into(), name: "Luna Li".into() },
+            ArtistSummary { id: "ar3".into(), uri: "spotify:artist:ar3".into(), name: "M83".into() },
+            ArtistSummary { id: "ar4".into(), uri: "spotify:artist:ar4".into(), name: "Kavinsky".into() },
+        ];
+
+        let home_shelf_items = vec![
+            ShortcutCard {
+                id: "s1".into(),
+                uri: "spotify:playlist:pl1".into(),
+                title: "Late Night Drive".into(),
+                subtitle: "42 tracks".into(),
+                kind: ContentKind::Playlist,
+                image_url: "https://i.scdn.co/image/demo_pl1".into(),
+                accent_rgb: [192, 96, 72],
             },
-            ArtistSummary {
-                id: "ar2".into(),
-                uri: "spotify:artist:ar2".into(),
-                name: "Ethel Cain".into(),
+            ShortcutCard {
+                id: "s2".into(),
+                uri: "spotify:album:al2".into(),
+                title: "Duality".into(),
+                subtitle: "Luna Li · Album".into(),
+                kind: ContentKind::Album,
+                image_url: "https://i.scdn.co/image/demo_al2".into(),
+                accent_rgb: [88, 156, 212],
+            },
+            ShortcutCard {
+                id: "s3".into(),
+                uri: "spotify:playlist:pl3".into(),
+                title: "Deep Focus".into(),
+                subtitle: "64 tracks".into(),
+                kind: ContentKind::Playlist,
+                image_url: "https://i.scdn.co/image/demo_pl3".into(),
+                accent_rgb: [82, 184, 132],
+            },
+            ShortcutCard {
+                id: "s4".into(),
+                uri: "spotify:album:al4".into(),
+                title: "OutRun".into(),
+                subtitle: "Kavinsky · Album".into(),
+                kind: ContentKind::Album,
+                image_url: "https://i.scdn.co/image/demo_al4".into(),
+                accent_rgb: [176, 92, 188],
+            },
+            ShortcutCard {
+                id: "s5".into(),
+                uri: "spotify:album:al3".into(),
+                title: "Odyssey".into(),
+                subtitle: "HOME · Album".into(),
+                kind: ContentKind::Album,
+                image_url: "https://i.scdn.co/image/demo_al3".into(),
+                accent_rgb: [192, 144, 62],
             },
         ];
 
-        let shows = vec![ShowSummary {
-            id: "sh1".into(),
-            uri: "spotify:show:sh1".into(),
-            name: "Today, Explained".into(),
-            publisher: "Vox".into(),
-            description: "Daily news explainer".into(),
-            total_episodes: 420,
-            images: Vec::new(),
-        }];
+        let devices = vec![
+            ConnectDevice {
+                id: "dev_tv".into(),
+                name: "LG webOS TV (SpotiRust)".into(),
+                kind: "TV".into(),
+                is_active: true,
+                volume_percent: 72,
+                is_restricted: false,
+                is_local_tv: false,
+            },
+            ConnectDevice {
+                id: "dev_phone".into(),
+                name: "Pixel 9 Pro".into(),
+                kind: "Smartphone".into(),
+                is_active: false,
+                volume_percent: 55,
+                is_restricted: false,
+                is_local_tv: false,
+            },
+            ConnectDevice {
+                id: "dev_pc".into(),
+                name: "Living Room Speaker".into(),
+                kind: "Speaker".into(),
+                is_active: false,
+                volume_percent: 64,
+                is_restricted: false,
+                is_local_tv: false,
+            },
+        ];
 
-        let search_results = SearchResults {
+        let mut st = Self::new();
+        st.screen = screen;
+        st.focus = Self::default_focus_for(screen);
+        st.user = UserProfile {
+            id: "alex".into(),
+            display_name: "Alex".into(),
+            country: "MD".into(),
+            product: "premium".into(),
+            avatar_url: String::new(),
+        };
+        st.home = HomeFeed {
+            hero: Some(home_shelf_items[0].clone()),
+            shortcuts: home_shelf_items.clone(),
+            shelves: vec![HomeShelf {
+                id: "recent".into(),
+                title: "Recently Played".into(),
+                items: home_shelf_items,
+            }],
+            fetched_epoch_secs: 1,
+        };
+        st.playback = PlaybackState {
+            is_playing: true,
+            progress_ms: 86_000,
+            shuffle: false,
+            repeat: RepeatMode::Context,
+            track: Some(tracks[0].clone()),
+            device: Some(devices[0].clone()),
+            context: None,
+                    volume_percent: 65,
+            timestamp_ms: 0,
+        };
+        st.collection_detail = CollectionDetailState {
+            uri: playlists[0].uri.clone(),
+            title: playlists[0].name.clone(),
+            subtitle: "42 tracks · By Alex".into(),
+            image_url: playlists[0].best_image_url().unwrap_or("").to_string(),
+            kind: ContentKind::Playlist,
+            tracks: tracks.clone(),
+            loading: false,
+        };
+        st.lyrics = Lyrics {
+            track_id: tracks[0].id.clone(),
+            source: "LRCLIB".into(),
+            synced: true,
+            instrumental: false,
+            lines: vec![
+                LyricLine { start_ms: Some(40_000), text: "Say what you want, but say it like you mean it".into() },
+                LyricLine { start_ms: Some(68_000), text: "With your fists for once, a long cold war".into() },
+                LyricLine { start_ms: Some(82_000), text: "Jesus, if you're there, why do I feel alone in this room with you?".into() },
+                LyricLine { start_ms: Some(106_000), text: "I do it for my daddy and I do it for Dale".into() },
+                LyricLine { start_ms: Some(132_000), text: "The neighbor's brother came home in a box".into() },
+            ],
+        };
+        st.queue_up_next = tracks[1..].to_vec();
+        st.liked_tracks = tracks.clone();
+        st.playlists = playlists.clone();
+        st.albums = albums.clone();
+        st.artists = artists.clone();
+        st.search_query = "LUNA".into();
+        st.search_results = SearchResults {
             query: "LUNA".into(),
-            tracks: vec![track1.clone(), track2.clone(), track3.clone(), track4.clone(), track5.clone(), track6.clone()],
-            artists: artists.clone(),
-            albums: albums.clone(),
-            playlists: playlists.clone(),
+            tracks: tracks.clone(),
+            artists,
+            albums,
+            playlists,
             shows: Vec::new(),
-            total_tracks: 3,
+            total_tracks: 6,
         };
-
-        let radio = RadioStation {
-            seed_uri: track3.uri.clone(),
+        st.radio = RadioStation {
+            seed_uri: tracks[0].uri.clone(),
             title: "American Teenager Radio".into(),
-            subtitle: "With Ethel Cain, Luna Li, Alvvays and more".into(),
-            image_url: String::new(),
-            tracks: vec![track3.clone(), track1.clone(), track4.clone(), track5.clone(), track6.clone()],
+            subtitle: "Based on Ethel Cain".into(),
+            image_url: tracks[0].album.best_image_url().unwrap_or("").to_string(),
+            tracks,
         };
-
-        let jam = JamSession {
-            session_id: "jam-tv-8821".into(),
+        st.jam = JamSession {
+            session_id: "jam-1".into(),
             host_name: "Alex".into(),
-            join_url: "https://spotify.link/jam/tv-spotirust-8821".into(),
+            join_url: "https://spotify.link/jam-spotirust".into(),
             guests: vec![
-                JamGuest { id: "g1".into(), display_name: "Alex (Host)".into(), is_host: true },
+                JamGuest { id: "g1".into(), display_name: "Alex".into(), is_host: true },
                 JamGuest { id: "g2".into(), display_name: "Maya".into(), is_host: false },
-                JamGuest { id: "g3".into(), display_name: "Daniel".into(), is_host: false },
             ],
             allow_guest_volume: true,
             active: true,
         };
-
-        let mut st = Self {
-            screen,
-            history: Vec::new(),
-            focus: Self::default_focus_for(screen),
-            user: UserProfile {
-                id: "alex".into(),
-                display_name: "Alex".into(),
-                country: "MD".into(),
-                product: "premium".into(),
-                avatar_url: String::new(),
-            },
-            home,
-            playback,
-            lyrics,
-            queue_up_next: vec![track4, track5, track6, track1.clone(), track2.clone()],
-            library_tab: LibraryTab::Playlists,
-            liked_tracks: vec![track1, track2, track3],
-            playlists,
-            albums,
-            artists,
-            shows,
-            search_query: "LUNA".into(),
-            search_results,
-            search_gen: SearchGeneration::new(),
-            search_pending: false,
-            search_kb_ru: false,
-            search_filter: SearchFilter::All,
-            radio,
-            jam,
-            show_jam_guests: false,
-            devices,
-            login_auth_url: "https://accounts.spotify.com/authorize?client_id=spotirust_tv&response_type=code".into(),
-            login_pairing_url: "http://192.168.1.42:8989/".into(),
-            client_id_status: "Client ID Verified (PKCE Ready)".into(),
-            audio_quality_badge: "AAC 320 kbps | ReplayGain -2.4 dB".into(),
-            status_message: None,
-            status_expires_ms: 0,
-            offline: false,
-            rate_limit_until_ms: 0,
-            scroll_y: 0.0,
-            target_scroll_y: 0.0,
-        };
-        if screen == ScreenId::Lyrics {
-            st.focus = FocusZone::LyricsLine(2);
-        }
+        st.devices = devices;
+        st.login_auth_url = "https://accounts.spotify.com/authorize?client_id=spotirust".into();
+        st.login_pairing_url = "http://192.168.1.42:8888/pair".into();
+        st.client_id_status = "PKCE Ready · Loopback OK".into();
+        st.audio_quality_badge = "Ogg Vorbis 320 kbps · LG TV".into();
+        st.connection_status = "LG TV Ready".into();
         st
-    }
-}
-
-impl Default for UiState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn sample_track(
-    id: &str,
-    name: &str,
-    artist: &str,
-    album: &str,
-    duration_ms: u32,
-    liked: bool,
-) -> Track {
-    Track {
-        id: id.into(),
-        uri: format!("spotify:track:{}", id),
-        name: name.into(),
-        artists: vec![ArtistSummary {
-            id: format!("ar_{}", id),
-            uri: format!("spotify:artist:ar_{}", id),
-            name: artist.into(),
-        }],
-        album: AlbumSummary {
-            id: format!("al_{}", id),
-            uri: format!("spotify:album:al_{}", id),
-            name: album.into(),
-            artists: Vec::new(),
-            release_date: "2024".into(),
-            total_tracks: 12,
-            images: Vec::new(),
-        },
-        duration_ms,
-        explicit: false,
-        is_playable: true,
-        preview_url: None,
-        track_number: 1,
-        liked,
     }
 }
 
@@ -1683,172 +2142,263 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_production_ui_state_new_is_clean_without_demo_stubs() {
+    fn test_production_state_is_clean() {
         let st = UiState::new();
         assert_eq!(st.screen, ScreenId::Login);
-        assert_eq!(st.focus, FocusZone::LoginActions(0));
-        assert!(st.user.display_name.is_empty());
         assert!(st.playback.track.is_none());
-        assert!(st.home.shortcuts.is_empty());
-        assert!(st.home.shelves.is_empty());
-        assert!(st.devices.is_empty());
-        assert!(st.queue_up_next.is_empty());
-        assert!(st.liked_tracks.is_empty());
         assert!(st.playlists.is_empty());
-        assert!(st.search_query.is_empty());
+        assert!(st.home.shelves.is_empty());
+        assert!(!st.is_rail_expanded());
     }
 
     #[test]
-    fn test_search_keyboard_digits_ru_layout_and_filters() {
+    fn test_collapsible_left_rail_and_return_to_content() {
+        let mut st = UiState::demo_for_screen(ScreenId::Home);
+        assert_eq!(st.focus, FocusZone::HomeShortcut(0));
+        assert!(!st.is_rail_expanded());
+
+        // Left from HomeShortcut(0) opens the Left Rail
+        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(st.focus, FocusZone::Rail(0));
+        assert!(st.is_rail_expanded());
+
+        // Down moves through 5 clean rail items (Home -> Search -> Library -> NowPlaying -> Devices)
+        for expected in 1..5 {
+            st.handle_event(PlatformEvent::Key(RemoteKey::Down));
+            assert_eq!(st.focus, FocusZone::Rail(expected));
+        }
+        // Clamped at bottom
+        st.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        assert_eq!(st.focus, FocusZone::Rail(4));
+
+        // Enter navigates to Devices
+        let acts = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.screen, ScreenId::Devices);
+        assert_eq!(acts, vec![UiAction::Navigate(ScreenId::Devices)]);
+        assert!(!st.is_rail_expanded());
+
+        // Left opens rail at index 4 (Devices), Right returns to DeviceRow(0)
+        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(st.focus, FocusZone::Rail(4));
+        st.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(st.focus, FocusZone::DeviceRow(0));
+    }
+
+    #[test]
+    fn test_collection_detail_open_play_shuffle_and_back() {
+        let mut st = UiState::demo_for_screen(ScreenId::Home);
+        // Move down through 2x4 grid to Shelf(0, 0) ("Late Night Drive")
+        st.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        assert_eq!(st.focus, FocusZone::HomeShortcut(4));
+        st.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        assert_eq!(st.focus, FocusZone::HomeShelf(0, 0));
+
+        let acts = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.screen, ScreenId::CollectionDetail);
+        assert_eq!(st.focus, FocusZone::CollectionAction(0));
+        assert!(matches!(
+            acts.first(),
+            Some(UiAction::OpenCollection { uri, kind: ContentKind::Playlist, .. })
+                if uri == "spotify:playlist:pl1"
+        ));
+
+        // Populate tracks and verify Play All, Shuffle, Track Play, and Back
+        let demo_tracks = UiState::demo_for_screen(ScreenId::Home).liked_tracks;
+        st.set_collection_tracks("spotify:playlist:pl1", demo_tracks);
+        assert!(!st.collection_detail.loading);
+
+        let play_all = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(play_all, vec![UiAction::PlayUri("spotify:playlist:pl1".into())]);
+
+        st.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(st.focus, FocusZone::CollectionAction(1));
+        let shuf = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(shuf, vec![UiAction::PlayCollectionShuffled("spotify:playlist:pl1".into())]);
+
+        // Down enters track list
+        st.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        assert_eq!(st.focus, FocusZone::CollectionTrack(0));
+        let play_tr = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(play_tr, vec![UiAction::PlayUri("spotify:track:t1".into())]);
+
+        // Back pops cleanly to Home
+        let back = st.handle_event(PlatformEvent::Key(RemoteKey::Back));
+        assert_eq!(st.screen, ScreenId::Home);
+        assert_eq!(back, vec![UiAction::Navigate(ScreenId::Home)]);
+    }
+
+    #[test]
+    fn test_now_playing_5_transport_and_4_action_pills() {
+        let mut st = UiState::demo_for_screen(ScreenId::NowPlaying);
+        assert_eq!(st.focus, FocusZone::NowPlayingTransport(2)); // Play/Pause
+
+        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(st.focus, FocusZone::NowPlayingTransport(1));
+        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(st.focus, FocusZone::NowPlayingTransport(0)); // Shuffle
+        let a_shuf = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(a_shuf, vec![UiAction::ToggleShuffle]);
+
+        // Left from Shuffle reaches Like; Right from Repeat reaches Lyrics
+        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(st.focus, FocusZone::NowPlayingAction(0)); // Like
+        st.focus = FocusZone::NowPlayingTransport(4);
+        st.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(st.focus, FocusZone::NowPlayingAction(1)); // Lyrics
+        let a_lyr = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.screen, ScreenId::Lyrics);
+        assert_eq!(a_lyr, vec![UiAction::Navigate(ScreenId::Lyrics)]);
+    }
+
+    #[test]
+    fn test_search_keyboard_en_ru_digits_and_filters() {
         let mut st = UiState::demo_for_screen(ScreenId::Search);
         st.search_query.clear();
-        st.focus = FocusZone::SearchKeyboard(3, 4); // 'Z'
-        st.handle_event(PlatformEvent::Key(RemoteKey::Right));
-        assert_eq!(st.focus, FocusZone::SearchLangToggle);
+        // Type 'A'
+        let acts = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.search_query, "A");
+        assert!(matches!(acts.first(), Some(UiAction::SearchQueryChanged { .. })));
 
-        // Toggle to Russian layout
+        // Toggle EN/RU at row 3, col 5
+        st.focus = FocusZone::SearchKey(3, 5);
         st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
         assert!(st.search_kb_ru);
 
-        // Type Cyrillic 'А' at (0, 0)
-        st.focus = FocusZone::SearchKeyboard(0, 0);
+        // Type Russian 'А' at (0, 0)
+        st.focus = FocusZone::SearchKey(0, 0);
         st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
-        assert_eq!(st.search_query, "А");
+        assert_eq!(st.search_query, "AА");
 
-        // Navigate down to digits 0..9 and type '9'
-        st.focus = FocusZone::SearchDigits(0);
-        for _ in 0..9 {
-            st.handle_event(PlatformEvent::Key(RemoteKey::Right));
-        }
-        assert_eq!(st.focus, FocusZone::SearchDigits(9));
+        // Digit row (row 4, col 7 -> '7')
+        st.focus = FocusZone::SearchKey(4, 7);
         st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
-        assert_eq!(st.search_query, "А9");
-
-        // Direct hardware digit key on Search screen
-        st.handle_event(PlatformEvent::Key(RemoteKey::Digit(5)));
-        assert_eq!(st.search_query, "А95");
-
-        // Navigate across search filters
-        st.focus = FocusZone::SearchFilter(0);
-        st.handle_event(PlatformEvent::Key(RemoteKey::Right));
-        assert_eq!(st.focus, FocusZone::SearchFilter(1));
-        st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
-        assert_eq!(st.search_filter, SearchFilter::Tracks);
+        assert_eq!(st.search_query, "AА7");
     }
 
     #[test]
-    fn test_library_4_column_grid_and_now_playing_visual_order() {
-        let mut st = UiState::demo_for_screen(ScreenId::Library);
-        st.focus = FocusZone::LibraryGrid(0);
-        st.handle_event(PlatformEvent::Key(RemoteKey::Down));
-        assert_eq!(st.focus, FocusZone::LibraryGrid(4));
-        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
-        assert_eq!(st.focus, FocusZone::LibraryTabs(1));
-
-        let mut np = UiState::demo_for_screen(ScreenId::NowPlaying);
-        assert_eq!(np.focus, FocusZone::NowPlayingControls(1)); // Play/Pause
-        np.handle_event(PlatformEvent::Key(RemoteKey::Left));
-        assert_eq!(np.focus, FocusZone::NowPlayingControls(0)); // Prev
-        np.handle_event(PlatformEvent::Key(RemoteKey::Left));
-        assert_eq!(np.focus, FocusZone::NowPlayingControls(3)); // Shuffle
-        np.handle_event(PlatformEvent::Key(RemoteKey::Left));
-        assert_eq!(np.focus, FocusZone::NowPlayingControls(5)); // Like
-    }
-
-    #[test]
-    fn test_all_10_screens_dpad_no_panic_or_oob() {
+    fn test_all_11_screens_4way_dpad_stress_no_panic() {
+        let keys = [
+            RemoteKey::Left,
+            RemoteKey::Right,
+            RemoteKey::Up,
+            RemoteKey::Down,
+            RemoteKey::Right,
+            RemoteKey::Down,
+            RemoteKey::Down,
+            RemoteKey::Left,
+            RemoteKey::Left,
+            RemoteKey::Up,
+            RemoteKey::Enter,
+            RemoteKey::Back,
+        ];
         for &screen in &ScreenId::ALL {
             let mut st = UiState::demo_for_screen(screen);
-            for key in [
-                RemoteKey::Up,
-                RemoteKey::Down,
-                RemoteKey::Left,
-                RemoteKey::Right,
-                RemoteKey::Right,
-                RemoteKey::Down,
-                RemoteKey::Up,
-                RemoteKey::Left,
-            ] {
-                let _ = st.handle_event(PlatformEvent::Key(key));
+            for &k in &keys {
+                let _ = st.handle_event(PlatformEvent::Key(k));
+                st.tick(0.05);
             }
         }
     }
 
     #[test]
-    fn test_status_rate_limit_and_offline_helpers() {
-        let mut st = UiState::new();
-        st.set_rate_limited(10, 1000);
-        assert!(st.is_rate_limited(5000));
-        assert!(!st.is_rate_limited(11_000));
-        st.clear_expired_status(12_000);
-        assert!(st.status_message.is_none());
-
-        st.set_offline(true, 12_000);
-        assert!(st.offline);
-        assert!(st.status_message.is_some());
-        st.set_offline(false, 15_000);
-        assert!(!st.offline);
-        assert_eq!(st.status_message.as_deref(), Some("Connection restored"));
-    }
-
-    #[test]
-    fn test_now_playing_radio_emits_single_start_radio_without_duplicate_navigate() {
-        let mut st = UiState::demo_for_screen(ScreenId::NowPlaying);
-        st.focus = FocusZone::NowPlayingControls(8);
-        let actions = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
-        assert_eq!(st.screen, ScreenId::Radio);
-        assert_eq!(actions.len(), 1);
-        assert!(matches!(actions[0], UiAction::StartRadio(_)));
-    }
-
-    #[test]
-    fn test_login_secondary_action_stays_on_login_and_toggles_language() {
-        let mut st = UiState::new();
-        assert_eq!(st.screen, ScreenId::Login);
-        st.focus = FocusZone::LoginActions(1);
-        let actions = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
-        assert_eq!(st.screen, ScreenId::Login);
-        assert_eq!(actions, vec![UiAction::ToggleLanguage]);
-    }
-
-    #[test]
-    fn test_spotifast_left_sidebar_6_items_navigation() {
+    fn test_top_now_playing_pill_up_enter_and_scrub() {
         let mut st = UiState::demo_for_screen(ScreenId::Home);
-        assert_eq!(st.focus, FocusZone::Shortcuts(0));
+        assert_eq!(st.focus, FocusZone::HomeShortcut(0));
 
-        // Left from leftmost column of Home enters sidebar item 0 (Home)
-        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
-        assert_eq!(st.focus, FocusZone::TopNav(0));
+        // Up from top row focuses TopNowPlaying pill
+        st.handle_event(PlatformEvent::Key(RemoteKey::Up));
+        assert_eq!(st.focus, FocusZone::TopNowPlaying);
 
-        // Down steps through all 6 sidebar items (0..=5)
-        for expected in 1..=5 {
-            st.handle_event(PlatformEvent::Key(RemoteKey::Down));
-            assert_eq!(st.focus, FocusZone::TopNav(expected));
-        }
-        // Clamped at item 5 (Devices)
+        // Down returns to HomeShortcut(0)
         st.handle_event(PlatformEvent::Key(RemoteKey::Down));
-        assert_eq!(st.focus, FocusZone::TopNav(5));
+        assert_eq!(st.focus, FocusZone::HomeShortcut(0));
 
-        // Enter on TopNav(5) navigates to Devices
+        // Up -> Enter opens full-screen NowPlaying
+        st.handle_event(PlatformEvent::Key(RemoteKey::Up));
         let acts = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.screen, ScreenId::NowPlaying);
+        assert_eq!(acts, vec![UiAction::Navigate(ScreenId::NowPlaying)]);
+        assert_eq!(st.focus, FocusZone::NowPlayingTransport(2));
+
+        // Up enters interactive timeline scrub bar
+        st.handle_event(PlatformEvent::Key(RemoteKey::Up));
+        assert_eq!(st.focus, FocusZone::NowPlayingScrub);
+        let seek_fwd = st.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(seek_fwd, vec![UiAction::SeekRelativeMs(10_000)]);
+        let seek_back = st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(seek_back, vec![UiAction::SeekRelativeMs(-10_000)]);
+        st.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        assert_eq!(st.focus, FocusZone::NowPlayingTransport(2));
+    }
+
+    #[test]
+    fn test_audit_fixes_blue_key_top_np_devices_cap_radio_scroll_and_rail_clicks() {
+        // 1. RemoteKey::Blue navigates to ScreenId::Devices
+        let mut st = UiState::demo_for_screen(ScreenId::NowPlaying);
+        let acts = st.handle_event(PlatformEvent::Key(RemoteKey::Blue));
         assert_eq!(st.screen, ScreenId::Devices);
         assert_eq!(acts, vec![UiAction::Navigate(ScreenId::Devices)]);
 
-        // Left from Devices list returns to sidebar index 5
-        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
-        assert_eq!(st.focus, FocusZone::TopNav(5));
+        // 2. TopNowPlaying reachable via Up from RadioAction, JamAction, and SearchFilter
+        let mut st_radio = UiState::demo_for_screen(ScreenId::Radio);
+        assert_eq!(st_radio.focus, FocusZone::RadioAction(0));
+        st_radio.handle_event(PlatformEvent::Key(RemoteKey::Up));
+        assert_eq!(st_radio.focus, FocusZone::TopNowPlaying);
 
-        // Up to TopNav(3) (Radio) and Enter
-        st.handle_event(PlatformEvent::Key(RemoteKey::Up));
-        st.handle_event(PlatformEvent::Key(RemoteKey::Up));
-        assert_eq!(st.focus, FocusZone::TopNav(3));
-        st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
-        assert_eq!(st.screen, ScreenId::Radio);
+        let mut st_jam = UiState::demo_for_screen(ScreenId::Jam);
+        assert_eq!(st_jam.focus, FocusZone::JamAction(0));
+        st_jam.handle_event(PlatformEvent::Key(RemoteKey::Up));
+        assert_eq!(st_jam.focus, FocusZone::TopNowPlaying);
 
-        // Left from RadioActions(0) enters sidebar index 3, Right returns to Radio body
-        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
-        assert_eq!(st.focus, FocusZone::TopNav(3));
-        st.handle_event(PlatformEvent::Key(RemoteKey::Right));
-        assert_eq!(st.focus, FocusZone::RadioActions(0));
+        let mut st_search = UiState::demo_for_screen(ScreenId::Search);
+        st_search.focus = FocusZone::SearchFilter(2);
+        st_search.handle_event(PlatformEvent::Key(RemoteKey::Up));
+        assert_eq!(st_search.focus, FocusZone::TopNowPlaying);
+
+        // 3. Devices focus capped to 1 + min(devices.len(), 4) = 5 rows (0..=4)
+        let mut st_dev = UiState::demo_for_screen(ScreenId::Devices);
+        for i in 0..7 {
+            st_dev.devices.push(ConnectDevice {
+                id: format!("extra_{}", i),
+                name: format!("Speaker {}", i),
+                kind: "Speaker".into(),
+                is_active: false,
+                volume_percent: 50,
+                is_restricted: false,
+                is_local_tv: false,
+            });
+        }
+        st_dev.focus = FocusZone::DeviceRow(4);
+        st_dev.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        assert_eq!(st_dev.focus, FocusZone::DeviceFooter(0));
+        st_dev.handle_event(PlatformEvent::Key(RemoteKey::Up));
+        assert_eq!(st_dev.focus, FocusZone::DeviceRow(4));
+
+        // 4. RadioTrack viewport scrolling keeps track index >= 9 scrolled into view
+        let mut st_r = UiState::demo_for_screen(ScreenId::Radio);
+        let template = st_r.radio.tracks[0].clone();
+        while st_r.radio.tracks.len() < 14 {
+            st_r.radio.tracks.push(template.clone());
+        }
+        st_r.focus = FocusZone::RadioTrack(8);
+        st_r.ensure_focus_visible();
+        assert_eq!(st_r.target_scroll_y, 0.0);
+        st_r.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        assert_eq!(st_r.focus, FocusZone::RadioTrack(9));
+        assert_eq!(st_r.target_scroll_y, 56.0);
+        st_r.focus = FocusZone::RadioAction(0);
+        st_r.ensure_focus_visible();
+        assert_eq!(st_r.target_scroll_y, 0.0);
+
+        // 5. Left rail pointer click hit-testing aligned to y = 104 + i * 58, h = 46
+        let mut st_ptr = UiState::demo_for_screen(ScreenId::Home);
+        // Click on item 4 (Devices): y = 104 + 4 * 58 = 336..=382
+        let nav_dev = st_ptr.handle_event(PlatformEvent::PointerClick { x: 38, y: 350 });
+        assert_eq!(st_ptr.screen, ScreenId::Devices);
+        assert_eq!(nav_dev, vec![UiAction::Navigate(ScreenId::Devices)]);
+        // Click in the 12px gap between item 0 (104..=150) and item 1 (162..=208): y = 156 -> no nav
+        let no_nav = st_ptr.handle_event(PlatformEvent::PointerClick { x: 38, y: 156 });
+        assert!(no_nav.is_empty());
+        assert_eq!(st_ptr.screen, ScreenId::Devices);
     }
 }

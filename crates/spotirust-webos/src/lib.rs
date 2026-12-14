@@ -1931,16 +1931,6 @@ impl WebOsSurface {
                                 *tint,
                             );
                         }
-                    } else {
-                        self.push_9slice_rounded_rect(
-                            *x,
-                            *y,
-                            *w,
-                            *h,
-                            *radius,
-                            [0x2A, 0x2A, 0x30, 0xFF],
-                            [0x1A, 0x1A, 0x1E, 0xFF],
-                        );
                     }
                 }
                 DrawCmd::QrMatrix {

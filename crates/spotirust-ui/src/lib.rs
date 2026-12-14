@@ -1,4 +1,4 @@
-//! `spotirust-ui`: Spotify TV 10-screen UI, LG Magic Remote navigation state machine,
+//! `spotirust-ui`: SpotiRust TV 10-foot living-room UI, LG Magic Remote navigation state machine,
 //! GLES2 `DrawCmd` emitter, and 1920×1080 software PNG renderer.
 
 pub mod font_atlas;
@@ -8,9 +8,17 @@ pub mod software;
 pub mod state;
 pub mod theme;
 
-pub use render::{build_ui_draw_list, build_ui_draw_list_into};
-pub use software::{encode_png_rgba, render_all_demo_screens, SoftwareRenderer, RENDER_1080P_H, RENDER_1080P_W};
-pub use state::{FocusZone, LibraryTab, ScreenId, UiAction, UiState};
+pub use render::{
+    artwork_texture_id, build_ui_draw_list, build_ui_draw_list_into,
+    build_ui_draw_list_into_with_lang,
+};
+pub use software::{
+    encode_png_rgba, render_all_demo_screens, SoftwareRenderer, RENDER_1080P_H, RENDER_1080P_W,
+};
+pub use state::{
+    CollectionDetailState, FocusZone, LibraryTab, ResolvedSearchItem, ScreenId, SearchFilter,
+    UiAction, UiState, RAIL_SCREENS,
+};
 
 #[cfg(test)]
 mod tests {
@@ -18,7 +26,7 @@ mod tests {
     use spotirust_webos::{DrawCmd, PlatformEvent, RemoteKey};
 
     #[test]
-    fn test_all_10_screens_emit_valid_draw_cmds() {
+    fn test_all_11_screens_emit_valid_draw_cmds() {
         for &screen in &ScreenId::ALL {
             let st = UiState::demo_for_screen(screen);
             let cmds = build_ui_draw_list(&st);
@@ -41,14 +49,20 @@ mod tests {
     #[test]
     fn test_magic_remote_dpad_color_keys_and_back() {
         let mut st = UiState::demo_for_screen(ScreenId::Home);
-        assert_eq!(st.focus, FocusZone::Shortcuts(0));
+        assert_eq!(st.focus, FocusZone::HomeShortcut(0));
 
         st.handle_event(PlatformEvent::Key(RemoteKey::Right));
-        assert_eq!(st.focus, FocusZone::Shortcuts(1));
+        assert_eq!(st.focus, FocusZone::HomeShortcut(1));
         st.handle_event(PlatformEvent::Key(RemoteKey::Down));
-        assert_eq!(st.focus, FocusZone::Shortcuts(5));
+        assert_eq!(st.focus, FocusZone::HomeShortcut(5));
+        st.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        assert_eq!(st.focus, FocusZone::HomeShelf(0, 1));
+        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(st.focus, FocusZone::HomeShelf(0, 0));
+        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(st.focus, FocusZone::Rail(0));
 
-        // Color keys: Red=Like, Green=Queue, Yellow=Lyrics, Blue=Jam
+        // Color keys: Red=Like, Green=Queue, Yellow=Lyrics, Blue=Devices
         let a_red = st.handle_event(PlatformEvent::Key(RemoteKey::Red));
         assert_eq!(a_red, vec![UiAction::ToggleLike]);
 
@@ -60,19 +74,19 @@ mod tests {
         assert_eq!(st.screen, ScreenId::Lyrics);
         assert_eq!(a_yellow, vec![UiAction::Navigate(ScreenId::Lyrics)]);
 
-        let a_blue = st.handle_event(PlatformEvent::Key(RemoteKey::Blue));
-        assert_eq!(st.screen, ScreenId::Jam);
-        assert_eq!(a_blue, vec![UiAction::Navigate(ScreenId::Jam)]);
-
-        // Back pops navigation history
+        // Back from Lyrics pops navigation history to Queue
         st.handle_event(PlatformEvent::Key(RemoteKey::Back));
-        assert_eq!(st.screen, ScreenId::Lyrics);
+        assert_eq!(st.screen, ScreenId::Queue);
+
+        let a_blue = st.handle_event(PlatformEvent::Key(RemoteKey::Blue));
+        assert_eq!(st.screen, ScreenId::Devices);
+        assert_eq!(a_blue, vec![UiAction::Navigate(ScreenId::Devices)]);
     }
 
     #[test]
     fn test_air_mouse_pointer_wheel_and_search_generation() {
         let mut st = UiState::demo_for_screen(ScreenId::Search);
-        st.focus = FocusZone::SearchKeyboard(0, 0); // 'A'
+        st.focus = FocusZone::SearchKey(0, 0); // 'A'
         let prev_gen = st.search_gen.current();
         let actions = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
         assert!(matches!(
@@ -85,8 +99,8 @@ mod tests {
         st.tick(0.1);
         assert!(st.scroll_y > 0.0);
 
-        // Air-mouse click on Home nav link (x=410, y=32 in 720p)
-        let nav_actions = st.handle_event(PlatformEvent::PointerClick { x: 410, y: 32 });
+        // Air-mouse click on Home item in Left Navigation Rail (x=40, y=110)
+        let nav_actions = st.handle_event(PlatformEvent::PointerClick { x: 40, y: 110 });
         assert_eq!(st.screen, ScreenId::Home);
         assert_eq!(nav_actions, vec![UiAction::Navigate(ScreenId::Home)]);
     }
@@ -118,5 +132,19 @@ mod tests {
             icons.len(),
             (icon_atlas::ICON_ATLAS_W * icon_atlas::ICON_ATLAS_H) as usize
         );
+    }
+
+    #[test]
+    fn test_render_all_11_demo_screens_to_png() {
+        let out_dir = match std::env::var("SPOTIRUST_DUMP_SCREENS") {
+            Ok(v) if !v.trim().is_empty() => std::path::PathBuf::from(v),
+            _ => std::env::temp_dir().join("spotirust_ui_v4_test_screens"),
+        };
+        let files = render_all_demo_screens(&out_dir).expect("render_all_demo_screens");
+        assert_eq!(files.len(), ScreenId::ALL.len());
+        for path in files {
+            let data = std::fs::read(&path).expect("read rendered png");
+            assert!(data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        }
     }
 }

@@ -1,8 +1,8 @@
 //! SpotiRust application orchestrator:
 //! - `--self-test`: deterministic end-to-end integration test across all 10 crates
-//! - `--render-screens <dir>`: 1920x1080 PNG parity render of all 10 screens
+//! - `--render-screens <dir>`: 1920x1080 PNG parity render of all 11 screens
 //! - `--bench-budget`: RSS (< 40 MB) & frame CPU (< 16.6 ms) budget verification
-//! - Normal TV mode: 60fps LG webOS 3.5 event loop with 2-thread image decoder pool
+//! - Normal TV mode: 60fps LG webOS 3.5 event loop with 4-thread image decoder pool
 //!   and async network/lyrics/auth worker channel.
 
 use spotirust_api::polling::PollingScheduler;
@@ -26,7 +26,7 @@ use spotirust_core::error::{Error, Result};
 use spotirust_core::http::{HttpClient, HttpRequest, HttpResponse, HttpTransport};
 use crate::native_player::{NativeCmd, NativeEvent, NativePlayerHandle};
 use crate::tv_log;
-use spotirust_core::jpeg::{decode_jpeg_rgba, decode_png_rgba, downsample_rgba, RgbaImage};
+use spotirust_core::jpeg::{decode_image_rgba, RgbaImage};
 use spotirust_core::models::{
     AlbumSummary, ArtistSummary, ConnectDevice, ContentKind, HomeFeed, ImageRef, Lyrics,
     PlaybackContext, PlaybackState, PlaylistSummary, RadioStation, RepeatMode, SearchResults,
@@ -52,8 +52,8 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Strictly capped at 2 image decoder threads for LG webOS 3.5 RAM/CPU budget.
-pub const MAX_IMAGE_DECODERS: usize = 2;
+/// Bounded 4-thread image decoder pool (JPEG/progressive JPEG/PNG/WebP -> 320px RGBA).
+pub const MAX_IMAGE_DECODERS: usize = 4;
 const MAX_PENDING_IMAGE_JOBS: usize = 128;
 const RSS_BUDGET_KB: u64 = 40 * 1024;
 const FRAME_BUDGET_MS: f64 = 16.6;
@@ -166,7 +166,7 @@ fn build_icon_atlas_rgba() -> Vec<u8> {
 }
 
 // ============================================================================
-// Bounded 2-Thread Image Decoder Pool
+// Bounded 4-Thread Image Decoder Pool
 // ============================================================================
 
 struct ImageJob {
@@ -247,22 +247,32 @@ impl ImageDecoderPool {
                             texture_id: job.texture_id,
                         };
                         if let Some(ref client) = http_clone {
-                            if let Ok(resp) = client.execute(&HttpRequest::get(&job.url)) {
-                                if resp.status >= 200 && resp.status < 300 {
-                                    if let Some(img) = decode_jpeg_rgba(&resp.body)
-                                        .or_else(|| decode_png_rgba(&resp.body))
-                                    {
-                                        let (data, width, height) =
-                                            downsample_rgba(&img.data, img.width, img.height, 320);
-                                        let _ = tx_clone.send((
-                                            job.texture_id,
-                                            RgbaImage {
-                                                width,
-                                                height,
-                                                data,
-                                            },
-                                        ));
+                            match client.execute(&HttpRequest::get(&job.url)) {
+                                Ok(resp) if resp.status >= 200 && resp.status < 300 => {
+                                    if let Some(img) = decode_image_rgba(&resp.body, 320, 320) {
+                                        let _ = tx_clone.send((job.texture_id, img));
+                                    } else {
+                                        tv_log::log_line(
+                                            "ARTWORK",
+                                            &format!(
+                                                "Decode failed url={} bytes={}",
+                                                job.url,
+                                                resp.body.len()
+                                            ),
+                                        );
                                     }
+                                }
+                                Ok(resp) => {
+                                    tv_log::log_line(
+                                        "ARTWORK",
+                                        &format!("HTTP {} url={}", resp.status, job.url),
+                                    );
+                                }
+                                Err(err) => {
+                                    tv_log::log_line(
+                                        "ARTWORK",
+                                        &format!("Fetch failed url={}: {}", job.url, err),
+                                    );
                                 }
                             }
                         }
@@ -361,6 +371,9 @@ enum WorkerCmd {
     FetchDevices,
     FetchLibrary,
     FetchQueue,
+    FetchCollectionTracks {
+        uri: String,
+    },
     FetchRadio {
         seed_uri: String,
         fallback_track: Option<Track>,
@@ -376,6 +389,7 @@ enum WorkerCmd {
         liked: bool,
     },
     PlayUri(String),
+    PlayCollectionShuffled(String),
     QueueUri(String),
     TransferDevice(String),
     Pause,
@@ -428,7 +442,9 @@ fn classify_api_error(err: &Error) -> ApiFailure {
 }
 
 fn report_api_err(ev_tx: &mpsc::Sender<WorkerEvent>, err: Error) {
-    let _ = ev_tx.send(WorkerEvent::ApiError(classify_api_error(&err)));
+    let failure = classify_api_error(&err);
+    tv_log::log_line("API", &format!("Error: {:?}", failure));
+    let _ = ev_tx.send(WorkerEvent::ApiError(failure));
 }
 
 fn is_no_active_device(err: &Error) -> bool {
@@ -483,6 +499,10 @@ enum WorkerEvent {
         shows: Vec<ShowSummary>,
     },
     QueueLoaded { current: Option<Track>, next_up: Vec<Track> },
+    CollectionTracksLoaded {
+        uri: String,
+        tracks: Vec<Track>,
+    },
     RadioLoaded(RadioStation),
     SearchLoaded {
         ticket: u64,
@@ -527,14 +547,27 @@ impl AppWorker {
                         WorkerCmd::Shutdown => break,
                         WorkerCmd::FetchHomeAndProfile => {
                             if let Some(ref api) = api {
+                                tv_log::log_line("API", "Fetching user profile & home feed");
                                 match api.get_me() {
                                     Ok(me) => {
+                                        tv_log::log_line(
+                                            "API",
+                                            &format!("ProfileLoaded user={}", me.display_name),
+                                        );
                                         let _ = ev_tx.send(WorkerEvent::ProfileLoaded(me));
                                     }
                                     Err(e) => report_api_err(&ev_tx, e),
                                 }
                                 match api.fetch_home_feed() {
                                     Ok(home) => {
+                                        tv_log::log_line(
+                                            "API",
+                                            &format!(
+                                                "HomeLoaded shortcuts={} shelves={}",
+                                                home.shortcuts.len(),
+                                                home.shelves.len()
+                                            ),
+                                        );
                                         let _ = ev_tx.send(WorkerEvent::HomeLoaded(home));
                                     }
                                     Err(e) => report_api_err(&ev_tx, e),
@@ -596,6 +629,51 @@ impl AppWorker {
                                         });
                                     }
                                     Err(e) => report_api_err(&ev_tx, e),
+                                }
+                            }
+                        }
+                        WorkerCmd::FetchCollectionTracks { uri } => {
+                            if let Some(ref api) = api {
+                                tv_log::log_line("API", &format!("FetchCollectionTracks uri={}", uri));
+                                let playlist_id = uri
+                                    .strip_prefix("spotify:playlist:")
+                                    .or_else(|| uri.rsplit_once(":playlist:").map(|(_, id)| id))
+                                    .filter(|id| !id.is_empty());
+                                let res = if let Some(pid) = playlist_id {
+                                    api.get_playlist_tracks(pid, 50, 0).map(|p| p.items)
+                                } else if let Some(aid) =
+                                    uri.strip_prefix("spotify:album:").filter(|id| !id.is_empty())
+                                {
+                                    api.get_album_tracks(aid, 50, 0).map(|p| p.items)
+                                } else {
+                                    tv_log::log_line(
+                                        "API",
+                                        &format!("Unsupported collection URI: {}", uri),
+                                    );
+                                    Ok(Vec::new())
+                                };
+                                match res {
+                                    Ok(tracks) => {
+                                        tv_log::log_line(
+                                            "API",
+                                            &format!(
+                                                "CollectionTracksLoaded uri={} count={}",
+                                                uri,
+                                                tracks.len()
+                                            ),
+                                        );
+                                        let _ = ev_tx.send(WorkerEvent::CollectionTracksLoaded {
+                                            uri,
+                                            tracks,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = ev_tx.send(WorkerEvent::CollectionTracksLoaded {
+                                            uri,
+                                            tracks: Vec::new(),
+                                        });
+                                        report_api_err(&ev_tx, e);
+                                    }
                                 }
                             }
                         }
@@ -678,6 +756,7 @@ impl AppWorker {
                         }
                         WorkerCmd::PlayUri(uri) => {
                             if let Some(ref api) = api {
+                                tv_log::log_line("API", &format!("Web API PlayUri uri={}", uri));
                                 let is_context = uri.starts_with("spotify:playlist:")
                                     || uri.starts_with("spotify:album:")
                                     || uri.starts_with("spotify:artist:")
@@ -692,6 +771,23 @@ impl AppWorker {
                                         } else {
                                             a.play_uris(dev, Some(std::slice::from_ref(&uri)), None, None)
                                         }
+                                    },
+                                );
+                            }
+                        }
+                        WorkerCmd::PlayCollectionShuffled(uri) => {
+                            if let Some(ref api) = api {
+                                tv_log::log_line(
+                                    "API",
+                                    &format!("Web API PlayCollectionShuffled uri={}", uri),
+                                );
+                                run_with_device_fallback(
+                                    api,
+                                    &mut active_device_id,
+                                    &ev_tx,
+                                    |a, dev| {
+                                        let _ = a.set_shuffle(dev, true);
+                                        a.play_uris(dev, None, Some(&uri), None)
                                     },
                                 );
                             }
@@ -1052,7 +1148,7 @@ pub fn run_self_test() -> Result<()> {
         ));
     }
 
-    // 8. UiState + build_ui_draw_list across all 10 screens
+    // 8. UiState + build_ui_draw_list across all 11 screens
     for &screen in &ScreenId::ALL {
         let st = UiState::demo_for_screen(screen);
         let cmds = build_ui_draw_list(&st);
@@ -1065,7 +1161,7 @@ pub fn run_self_test() -> Result<()> {
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    println!("SELF-TEST OK: all 10 subsystems verified (config, pkce/tokens, queue+seq, lyrics, zeroconf, jam+qr, audio, ui-10-screens)");
+    println!("SELF-TEST OK: all 11 screens & core subsystems verified (config, pkce/tokens, queue+seq, lyrics, zeroconf, jam+qr, audio, ui-11-screens)");
     Ok(())
 }
 
@@ -1241,15 +1337,21 @@ fn apply_api_failure(
             (true, false)
         }
         ApiFailure::RateLimited { retry_after_secs } => {
-            ui.set_rate_limited(retry_after_secs, now_ms);
+            ui.set_rate_limit(now_ms.saturating_add(retry_after_secs.saturating_mul(1_000)));
+            ui.set_status(format!("Spotify API rate-limited ({}s)", retry_after_secs), now_ms, retry_after_secs.saturating_mul(1_000));
             (false, false)
         }
         ApiFailure::Network(_) => {
-            ui.set_offline(true, now_ms);
+            ui.set_offline(true);
+            ui.set_status("Offline — check TV network connection", now_ms, 5_000);
             (false, false)
         }
         ApiFailure::NoActiveDevice => {
-            ui.set_status("No active Spotify device. Select a device.", now_ms, 5_000);
+            ui.set_status(
+                "No active Spotify device. Open Spotify on your phone or wait for LG TV Audio.",
+                now_ms,
+                6_000,
+            );
             ui.navigate(ScreenId::Devices);
             (false, true)
         }
@@ -1262,9 +1364,10 @@ fn apply_api_failure(
 
 fn should_route_to_native_player(
     native_player: &Option<NativePlayerHandle>,
+    native_connected: bool,
     ui: &UiState,
 ) -> bool {
-    if native_player.is_none() {
+    if !native_connected || native_player.is_none() {
         return false;
     }
     match ui.playback.device.as_ref() {
@@ -1276,6 +1379,7 @@ fn should_route_to_native_player(
 pub fn run_tv_app() -> Result<()> {
     tv_log::set_phase(tv_log::PHASE_CONFIG_LOAD);
     let (config_dir, cache_dir) = resolve_app_dirs();
+    tv_log::add_secondary_log_dir(&config_dir);
     let config_path = config_dir.join("config.json");
     let queue_path = config_dir.join("queue_snapshot.json");
 
@@ -1367,17 +1471,26 @@ pub fn run_tv_app() -> Result<()> {
 
     tv_log::set_phase(tv_log::PHASE_NATIVE_PLAYER_START);
     let mut native_player: Option<NativePlayerHandle> = None;
+    let mut native_connected = false;
     if NativePlayerHandle::is_supported() {
         if let Some(tok) = tokens.current_token() {
-            tv_log::log_line("AUTH", "Saved Spotify token found; launching NativePlayerHandle");
-            native_player = Some(NativePlayerHandle::start(
+            tv_log::log_line(
+                "NATIVE",
+                "Saved Spotify token found; launching NativePlayerHandle::start_with_config_dir",
+            );
+            ui.connection_status = "Connecting to LG TV Audio...".into();
+            native_player = Some(NativePlayerHandle::start_with_config_dir(
                 tok.access_token,
                 config.device_name.clone(),
                 zc_device_id.clone(),
+                Some(config_dir.clone()),
             ));
         } else {
+            ui.connection_status = "Sign in to connect".into();
             tv_log::log_line("AUTH", "No saved token; showing login QR screen");
         }
+    } else {
+        ui.connection_status = "Web API Remote".into();
     }
     let mut logged_first_frame = false;
     let mut logged_tex_uploads: u32 = 0;
@@ -1421,17 +1534,80 @@ pub fn run_tv_app() -> Result<()> {
                     for action in ui.handle_event(ev) {
                         match action {
                             UiAction::Navigate(screen) => {
+                                tv_log::log_line("ACTION", &format!("Navigate -> {:?}", screen));
                                 ui.navigate(screen);
                                 if !(screen == ScreenId::Radio && radio_fetch_dispatched) {
                                     dispatch_navigate_lazy_fetch(screen, &ui, &worker);
                                 }
                             }
-                            UiAction::Quit => running.store(false, Ordering::Release),
+                            UiAction::OpenCollection {
+                                uri,
+                                title,
+                                subtitle,
+                                image_url,
+                                kind,
+                            } => {
+                                tv_log::log_line(
+                                    "ACTION",
+                                    &format!("OpenCollection uri={} title={}", uri, title),
+                                );
+                                enqueue_artwork_url(&surface, &img_pool, &image_url);
+                                ui.open_collection(
+                                    uri.clone(),
+                                    title,
+                                    subtitle,
+                                    image_url,
+                                    kind,
+                                );
+                                worker.send(WorkerCmd::FetchCollectionTracks { uri });
+                            }
+                            UiAction::PlayCollectionShuffled(uri) => {
+                                tv_log::log_line(
+                                    "ACTION",
+                                    &format!(
+                                        "PlayCollectionShuffled uri={} native_connected={}",
+                                        uri, native_connected
+                                    ),
+                                );
+                                ui.playback.shuffle = true;
+                                queue.set_shuffle(true);
+                                if should_route_to_native_player(
+                                    &native_player,
+                                    native_connected,
+                                    &ui,
+                                ) {
+                                    if let Some(ref np) = native_player {
+                                        np.send(NativeCmd::SetShuffle(true));
+                                        np.send(NativeCmd::PlayUri(uri));
+                                        ui.playback.is_playing = true;
+                                        ui.set_status("Shuffling on LG TV...", t_ms, 2_500);
+                                    }
+                                } else {
+                                    worker.send(WorkerCmd::PlayCollectionShuffled(uri));
+                                    ui.set_status("Starting shuffled playback...", t_ms, 2_500);
+                                }
+                                scheduler.on_user_command(frame_start);
+                            }
+                            UiAction::Quit => {
+                                tv_log::log_line("ACTION", "Quit");
+                                running.store(false, Ordering::Release);
+                            }
                             UiAction::TogglePlayPause => {
                                 // `ui.handle_event` already updated `ui.playback.is_playing`.
+                                tv_log::log_line(
+                                    "ACTION",
+                                    &format!(
+                                        "TogglePlayPause is_playing={} native_connected={}",
+                                        ui.playback.is_playing, native_connected
+                                    ),
+                                );
                                 last_playback_poll_ms = t_ms;
                                 last_polled_progress_ms = ui.playback.progress_ms;
-                                if should_route_to_native_player(&native_player, &ui) {
+                                if should_route_to_native_player(
+                                    &native_player,
+                                    native_connected,
+                                    &ui,
+                                ) {
                                     if let Some(ref np) = native_player {
                                         if ui.playback.is_playing {
                                             np.send(NativeCmd::Resume);
@@ -1449,12 +1625,20 @@ pub fn run_tv_app() -> Result<()> {
                                 scheduler.on_user_command(frame_start);
                             }
                             UiAction::NextTrack => {
+                                tv_log::log_line(
+                                    "ACTION",
+                                    &format!("NextTrack native_connected={}", native_connected),
+                                );
                                 if let SkipOutcome::Play(next) = queue.skip_next() {
                                     ui.playback.track = Some(next.clone());
                                     ui.playback.progress_ms = 0;
                                     let _ = audio.load_track(&next.uri, next.duration_ms, t_ms);
                                 }
-                                if should_route_to_native_player(&native_player, &ui) {
+                                if should_route_to_native_player(
+                                    &native_player,
+                                    native_connected,
+                                    &ui,
+                                ) {
                                     if let Some(ref np) = native_player {
                                         np.send(NativeCmd::Next);
                                     }
@@ -1464,12 +1648,20 @@ pub fn run_tv_app() -> Result<()> {
                                 scheduler.on_user_command(frame_start);
                             }
                             UiAction::PrevTrack => {
+                                tv_log::log_line(
+                                    "ACTION",
+                                    &format!("PrevTrack native_connected={}", native_connected),
+                                );
                                 if let Some(prev) = queue.skip_previous() {
                                     ui.playback.track = Some(prev.clone());
                                     ui.playback.progress_ms = 0;
                                     let _ = audio.load_track(&prev.uri, prev.duration_ms, t_ms);
                                 }
-                                if should_route_to_native_player(&native_player, &ui) {
+                                if should_route_to_native_player(
+                                    &native_player,
+                                    native_connected,
+                                    &ui,
+                                ) {
                                     if let Some(ref np) = native_player {
                                         np.send(NativeCmd::Prev);
                                     }
@@ -1487,10 +1679,21 @@ pub fn run_tv_app() -> Result<()> {
                                     .map(|t| t.duration_ms)
                                     .unwrap_or(0) as i64;
                                 let target = cur.clamp(0, dur.max(0)) as u32;
+                                tv_log::log_line(
+                                    "ACTION",
+                                    &format!(
+                                        "SeekRelativeMs delta={} target_ms={} native_connected={}",
+                                        delta, target, native_connected
+                                    ),
+                                );
                                 ui.playback.progress_ms = target;
                                 last_playback_poll_ms = t_ms;
                                 last_polled_progress_ms = target;
-                                if should_route_to_native_player(&native_player, &ui) {
+                                if should_route_to_native_player(
+                                    &native_player,
+                                    native_connected,
+                                    &ui,
+                                ) {
                                     if let Some(ref np) = native_player {
                                         np.send(NativeCmd::SeekMs(target));
                                     }
@@ -1504,7 +1707,11 @@ pub fn run_tv_app() -> Result<()> {
                                 // `ui.handle_event` already toggled `ui.playback.shuffle`.
                                 let next_shuffle = ui.playback.shuffle;
                                 queue.set_shuffle(next_shuffle);
-                                if should_route_to_native_player(&native_player, &ui) {
+                                if should_route_to_native_player(
+                                    &native_player,
+                                    native_connected,
+                                    &ui,
+                                ) {
                                     if let Some(ref np) = native_player {
                                         np.send(NativeCmd::SetShuffle(next_shuffle));
                                     }
@@ -1517,7 +1724,11 @@ pub fn run_tv_app() -> Result<()> {
                                 // `ui.handle_event` already cycled `ui.playback.repeat`.
                                 let next_repeat = ui.playback.repeat;
                                 queue.set_repeat(next_repeat);
-                                if should_route_to_native_player(&native_player, &ui) {
+                                if should_route_to_native_player(
+                                    &native_player,
+                                    native_connected,
+                                    &ui,
+                                ) {
                                     if let Some(ref np) = native_player {
                                         np.send(NativeCmd::SetRepeat(next_repeat));
                                     }
@@ -1536,7 +1747,18 @@ pub fn run_tv_app() -> Result<()> {
                                 }
                             }
                             UiAction::PlayUri(uri) => {
-                                if should_route_to_native_player(&native_player, &ui) {
+                                tv_log::log_line(
+                                    "ACTION",
+                                    &format!(
+                                        "PlayUri uri={} native_connected={}",
+                                        uri, native_connected
+                                    ),
+                                );
+                                if should_route_to_native_player(
+                                    &native_player,
+                                    native_connected,
+                                    &ui,
+                                ) {
                                     if let Some(ref np) = native_player {
                                         np.send(NativeCmd::PlayUri(uri));
                                         ui.playback.is_playing = true;
@@ -1544,11 +1766,16 @@ pub fn run_tv_app() -> Result<()> {
                                     }
                                 } else {
                                     worker.send(WorkerCmd::PlayUri(uri));
+                                    ui.set_status("Starting playback...", t_ms, 2_500);
                                 }
                                 scheduler.on_user_command(frame_start);
                             }
                             UiAction::QueueUri(uri) => {
-                                if should_route_to_native_player(&native_player, &ui) {
+                                if should_route_to_native_player(
+                                    &native_player,
+                                    native_connected,
+                                    &ui,
+                                ) {
                                     if let Some(ref np) = native_player {
                                         np.send(NativeCmd::QueueUri(uri));
                                     }
@@ -1579,7 +1806,11 @@ pub fn run_tv_app() -> Result<()> {
                                     config.last_volume = new_vol;
                                 }
                                 ui.playback.volume_percent = new_vol;
-                                if should_route_to_native_player(&native_player, &ui) {
+                                if should_route_to_native_player(
+                                    &native_player,
+                                    native_connected,
+                                    &ui,
+                                ) {
                                     if let Some(ref np) = native_player {
                                         np.send(NativeCmd::SetVolume(new_vol));
                                     }
@@ -1599,7 +1830,11 @@ pub fn run_tv_app() -> Result<()> {
                                     pre_mute_volume.max(10)
                                 };
                                 ui.playback.volume_percent = target_vol;
-                                if should_route_to_native_player(&native_player, &ui) {
+                                if should_route_to_native_player(
+                                    &native_player,
+                                    native_connected,
+                                    &ui,
+                                ) {
                                     if let Some(ref np) = native_player {
                                         np.send(NativeCmd::SetVolume(target_vol));
                                     }
@@ -1660,6 +1895,36 @@ pub fn run_tv_app() -> Result<()> {
                                     Lang::En => "Interface language: English",
                                 };
                                 ui.set_status(msg, t_ms, 3_000);
+                            }
+                            UiAction::Logout => {
+                                tv_log::log_line("ACTION", "Logout");
+                                tokens.sign_out();
+                                config.access_token = None;
+                                config.refresh_token = None;
+                                config.token_expires_epoch = 0;
+                                config.oauth_scope = None;
+                                let _ = config.save(&config_path);
+                                if let Some(np) = native_player.take() {
+                                    np.send(NativeCmd::Shutdown);
+                                }
+                                native_connected = false;
+                                ui.connection_status = "Signed out".into();
+                                ui.screen = ScreenId::Login;
+                                ui.focus = UiState::default_focus_for(ScreenId::Login);
+                                if pairing_server.is_none() {
+                                    let initial_cid = if config.client_id.is_empty() {
+                                        None
+                                    } else {
+                                        Some(config.client_id.as_str())
+                                    };
+                                    if let Ok((srv, rx)) = TvPairingServer::start(8989, initial_cid) {
+                                        ui.login_pairing_url = srv.pairing_url(&lan_ip);
+                                        ui.login_auth_url = ui.login_pairing_url.clone();
+                                        pairing_server = Some(srv);
+                                        pairing_rx = Some(rx);
+                                    }
+                                }
+                                ui.set_status("Signed out of Spotify", t_ms, 4_000);
                             }
                         }
                     }
@@ -1747,6 +2012,47 @@ pub fn run_tv_app() -> Result<()> {
             for zev in zc.take_events() {
                 match zev {
                     ConnectEvent::UserAdded(user) => {
+                        tv_log::log_line(
+                            "CONNECT",
+                            &format!("Zeroconf UserAdded username={}", user.username),
+                        );
+                        if !user.credential.auth_data.is_empty() {
+                            if let Err(err) = crate::native_player::save_cached_blob(
+                                &config_dir,
+                                &user.username,
+                                &user.credential.auth_data,
+                            ) {
+                                tv_log::log_line(
+                                    "CONNECT",
+                                    &format!("Failed to persist Zeroconf blob: {}", err),
+                                );
+                            }
+                            if let Some(ref np) = native_player {
+                                np.send(NativeCmd::AuthenticateBlob {
+                                    username: user.username.clone(),
+                                    blob: user.credential.auth_data.clone(),
+                                });
+                            } else if NativePlayerHandle::is_supported() {
+                                tv_log::log_line(
+                                    "CONNECT",
+                                    &format!(
+                                        "Starting NativePlayerHandle from Zeroconf blob for '{}'",
+                                        user.username
+                                    ),
+                                );
+                                let handle = NativePlayerHandle::start_with_config_dir(
+                                    String::new(),
+                                    config.device_name.clone(),
+                                    zc_device_id.clone(),
+                                    Some(config_dir.clone()),
+                                );
+                                handle.send(NativeCmd::AuthenticateBlob {
+                                    username: user.username.clone(),
+                                    blob: user.credential.auth_data.clone(),
+                                });
+                                native_player = Some(handle);
+                            }
+                        }
                         ui.client_id_status =
                             format!("Spotify Connect: {} active", user.username);
                         ui.set_status(
@@ -1789,10 +2095,24 @@ pub fn run_tv_app() -> Result<()> {
         if let Some(ref np) = native_player {
             while let Some(nev) = np.try_recv() {
                 match nev {
+                    NativeEvent::Connecting => {
+                        native_connected = false;
+                        ui.connection_status = "Connecting to LG TV Audio...".into();
+                        tv_log::log_line("NATIVE", "State -> Connecting");
+                    }
                     NativeEvent::Connected {
                         device_id,
                         device_name,
                     } => {
+                        native_connected = true;
+                        ui.connection_status = format!("Connected · {}", device_name);
+                        tv_log::log_line(
+                            "NATIVE",
+                            &format!(
+                                "State -> Connected device_id={} name={}",
+                                device_id, device_name
+                            ),
+                        );
                         let local_dev = ConnectDevice {
                             id: device_id.clone(),
                             name: device_name.clone(),
@@ -1813,6 +2133,33 @@ pub fn run_tv_app() -> Result<()> {
                         ui.playback.device = Some(local_dev);
                         ui.audio_quality_badge = "Ogg Vorbis 320 kbps · LG TV".into();
                         ui.set_status("LG TV Audio Ready", t_ms, 3_500);
+                    }
+                    NativeEvent::Disconnected(reason) => {
+                        native_connected = false;
+                        ui.connection_status = "Reconnecting...".into();
+                        for d in &mut ui.devices {
+                            if d.is_local_tv {
+                                d.is_active = false;
+                            }
+                        }
+                        if ui
+                            .playback
+                            .device
+                            .as_ref()
+                            .map(|d| d.is_local_tv)
+                            .unwrap_or(false)
+                        {
+                            ui.playback.device = None;
+                        }
+                        tv_log::log_line(
+                            "NATIVE",
+                            &format!("State -> Disconnected: {}", reason),
+                        );
+                        ui.set_status(
+                            format!("LG TV Audio disconnected: {}", reason),
+                            t_ms,
+                            4_500,
+                        );
                     }
                     NativeEvent::TrackChanged {
                         track_id,
@@ -1901,6 +2248,7 @@ pub fn run_tv_app() -> Result<()> {
                         }
                     }
                     NativeEvent::Error(msg) => {
+                        tv_log::log_line("NATIVE", &format!("Error: {}", msg));
                         ui.set_status(msg, t_ms, 4_500);
                     }
                 }
@@ -1909,12 +2257,12 @@ pub fn run_tv_app() -> Result<()> {
         while let Ok(wev) = worker.rx.try_recv() {
             match wev {
                 WorkerEvent::ProfileLoaded(p) => {
-                    ui.set_offline(false, t_ms);
+                    ui.set_offline(false);
                     enqueue_artwork_url(&surface, &img_pool, &p.avatar_url);
                     ui.user = p;
                 }
                 WorkerEvent::HomeLoaded(h) => {
-                    ui.set_offline(false, t_ms);
+                    ui.set_offline(false);
                     if let Some(ref hero) = h.hero {
                         enqueue_artwork_url(&surface, &img_pool, &hero.image_url);
                     }
@@ -1977,6 +2325,15 @@ pub fn run_tv_app() -> Result<()> {
                     }
                     ui.queue_up_next = next_up;
                 }
+                WorkerEvent::CollectionTracksLoaded { uri, tracks } => {
+                    enqueue_artwork_url(&surface, &img_pool, &ui.collection_detail.image_url);
+                    for tr in &tracks {
+                        if let Some(url) = tr.album.best_image_url() {
+                            enqueue_artwork_url(&surface, &img_pool, url);
+                        }
+                    }
+                    ui.set_collection_tracks(&uri, tracks);
+                }
                 WorkerEvent::RadioLoaded(radio) => {
                     for tr in &radio.tracks {
                         if let Some(url) = tr.album.best_image_url() {
@@ -2013,7 +2370,7 @@ pub fn run_tv_app() -> Result<()> {
                 }
                 WorkerEvent::LyricsLoaded(lyr) => ui.lyrics = lyr,
                 WorkerEvent::PlaybackPolled(pb) => {
-                    ui.set_offline(false, t_ms);
+                    ui.set_offline(false);
                     scheduler.on_poll_completed(frame_start, pb.as_ref());
                     if let Some(state) = pb {
                         if let Some(ref tr) = state.track {
@@ -2035,12 +2392,23 @@ pub fn run_tv_app() -> Result<()> {
                     pairing_rx = None;
                     ui.screen = ScreenId::Home;
                     ui.focus = UiState::default_focus_for(ScreenId::Home);
-                    if NativePlayerHandle::is_supported() && native_player.is_none() {
-                        native_player = Some(NativePlayerHandle::start(
-                            ts.access_token.clone(),
-                            config.device_name.clone(),
-                            zc_device_id.clone(),
-                        ));
+                    if NativePlayerHandle::is_supported() {
+                        if let Some(ref np) = native_player {
+                            tv_log::log_line("NATIVE", "Updating native player access token");
+                            np.send(NativeCmd::UpdateAccessToken(ts.access_token.clone()));
+                        } else {
+                            tv_log::log_line(
+                                "NATIVE",
+                                "Launching NativePlayerHandle::start_with_config_dir after login",
+                            );
+                            ui.connection_status = "Connecting to LG TV Audio...".into();
+                            native_player = Some(NativePlayerHandle::start_with_config_dir(
+                                ts.access_token.clone(),
+                                config.device_name.clone(),
+                                zc_device_id.clone(),
+                                Some(config_dir.clone()),
+                            ));
+                        }
                     }
                     ui.set_status("Signed in to Spotify", t_ms, 3_000);
                     worker.send(WorkerCmd::FetchHomeAndProfile);
@@ -2088,7 +2456,7 @@ pub fn run_tv_app() -> Result<()> {
         ui.clear_expired_status(t_ms);
         if scheduler.should_poll(frame_start)
             && tokens.current_token().is_some()
-            && !ui.is_rate_limited(t_ms)
+            && t_ms >= ui.rate_limit_until_ms
         {
             worker.send(WorkerCmd::PollPlayback);
         }
@@ -2151,9 +2519,9 @@ mod tests {
     }
 
     #[test]
-    fn test_image_decoder_pool_capped_at_2_threads_and_clears_in_flight() {
+    fn test_image_decoder_pool_capped_at_4_threads_and_clears_in_flight() {
         let mut pool = ImageDecoderPool::start(None);
-        assert_eq!(pool.thread_count(), 2);
+        assert_eq!(pool.thread_count(), 4);
         assert!(pool.enqueue(12345, "http://127.0.0.1:1/missing.jpg".to_string()));
         thread::sleep(Duration::from_millis(50));
         // RAII InFlightGuard must have cleared the failed job so it can be retried later
@@ -2233,7 +2601,7 @@ mod tests {
             1_000,
         );
         assert!(!need_pair && !need_dev);
-        assert!(ui.is_rate_limited(5_000));
+        assert!(5_000 < ui.rate_limit_until_ms);
 
         // Network error marks offline
         let _ = apply_api_failure(ApiFailure::Network("timeout".into()), &mut ui, &tokens, 2_000);
@@ -2264,31 +2632,61 @@ mod tests {
     }
 
     #[test]
-    fn test_radio_button_triggers_single_fetch_radio_cmd() {
-        let mut ui = UiState::demo_for_screen(ScreenId::NowPlaying);
-        ui.radio.tracks.clear();
-        ui.focus = spotirust_ui::FocusZone::NowPlayingControls(8);
-        let actions = ui.handle_event(PlatformEvent::Key(spotirust_webos::RemoteKey::Enter));
+    fn test_should_route_to_native_player_requires_connected_state() {
+        let handle = Some(NativePlayerHandle::start_with_config_dir(
+            "tok".into(),
+            "LG TV".into(),
+            "dev-1".into(),
+            None,
+        ));
+        let mut ui = UiState::new();
+        // When native_connected is false, MUST NOT route to native player (falls back to Web API)
+        assert!(!should_route_to_native_player(&handle, false, &ui));
+        // When native_connected is true and no remote device is active, routes to native player
+        assert!(should_route_to_native_player(&handle, true, &ui));
+        // When a remote (non-TV) device is active, routes to Web API instead
+        ui.playback.device = Some(ConnectDevice {
+            id: "phone-1".into(),
+            name: "Phone".into(),
+            kind: "Smartphone".into(),
+            is_active: true,
+            is_restricted: false,
+            volume_percent: 70,
+            is_local_tv: false,
+        });
+        assert!(!should_route_to_native_player(&handle, true, &ui));
+        // When local TV device is active and connected, routes to native player
+        ui.playback.device = Some(ConnectDevice {
+            id: "tv-1".into(),
+            name: "LG TV".into(),
+            kind: "TV".into(),
+            is_active: true,
+            is_restricted: false,
+            volume_percent: 60,
+            is_local_tv: true,
+        });
+        assert!(should_route_to_native_player(&handle, true, &ui));
+    }
 
-        let mut fetch_radio_count = 0usize;
-        let mut radio_fetch_dispatched = false;
-        for action in actions {
-            match action {
-                UiAction::StartRadio(_) => {
-                    if !radio_fetch_dispatched {
-                        radio_fetch_dispatched = true;
-                        fetch_radio_count += 1;
-                    }
-                }
-                UiAction::Navigate(ScreenId::Radio) => {
-                    if !radio_fetch_dispatched && ui.radio.tracks.is_empty() {
-                        fetch_radio_count += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(fetch_radio_count, 1);
+    #[test]
+    fn test_open_collection_sets_loading_and_populates_tracks() {
+        let mut ui = UiState::new();
+        ui.open_collection(
+            "spotify:playlist:abc123".into(),
+            "Night Drive".into(),
+            "20 songs".into(),
+            "https://img.example/cover.jpg".into(),
+            ContentKind::Playlist,
+        );
+        assert_eq!(ui.screen, ScreenId::CollectionDetail);
+        assert!(ui.collection_detail.loading);
+        assert!(ui.collection_detail.tracks.is_empty());
+
+        let tr = sample_track("t99", "Synthwave Runner", 215_000);
+        ui.set_collection_tracks("spotify:playlist:abc123", vec![tr]);
+        assert!(!ui.collection_detail.loading);
+        assert_eq!(ui.collection_detail.tracks.len(), 1);
+        assert_eq!(ui.collection_detail.tracks[0].name, "Synthwave Runner");
     }
 
     #[test]

@@ -8,7 +8,11 @@
 //! When compiled without `--features native-playback` (e.g. local `rustc 1.63.0` checks),
 //! provides the exact same public API as a zero-overhead stub with `is_supported() == false`.
 
+use spotirust_core::json::JsonValue;
 use spotirust_core::models::RepeatMode;
+use std::path::Path;
+
+pub const LIBRESPOT_AUTH_CACHE_FILE: &str = "librespot_auth.json";
 
 /// Commands sent from the UI/app loop to the native `librespot` playback worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,16 +28,19 @@ pub enum NativeCmd {
     SetShuffle(bool),
     SetRepeat(RepeatMode),
     UpdateAccessToken(String),
+    AuthenticateBlob { username: String, blob: Vec<u8> },
     Shutdown,
 }
 
 /// Asynchronous playback and connection events emitted by the native `librespot` worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeEvent {
+    Connecting,
     Connected {
         device_id: String,
         device_name: String,
     },
+    Disconnected(String),
     TrackChanged {
         track_id: String,
         uri: String,
@@ -74,13 +81,82 @@ pub fn is_single_item_uri(uri: &str) -> bool {
     uri.starts_with("spotify:track:") || uri.starts_with("spotify:episode:")
 }
 
+/// Cached `librespot` Zeroconf / blob credentials stored in `config_dir/librespot_auth.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedLibrespotBlob {
+    pub username: String,
+    pub blob: Vec<u8>,
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.trim().as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Saves cached librespot blob credentials to `<config_dir>/librespot_auth.json`.
+pub fn save_cached_blob(config_dir: &Path, username: &str, blob: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(config_dir)?;
+    let path = config_dir.join(LIBRESPOT_AUTH_CACHE_FILE);
+    let json = JsonValue::Object(vec![
+        ("username".to_string(), JsonValue::String(username.to_string())),
+        ("blob_hex".to_string(), JsonValue::String(hex_encode(blob))),
+    ])
+    .to_json_string();
+    std::fs::write(path, json)
+}
+
+/// Loads cached librespot blob credentials from `<config_dir>/librespot_auth.json`, if present.
+pub fn load_cached_blob(config_dir: &Path) -> Option<CachedLibrespotBlob> {
+    let path = config_dir.join(LIBRESPOT_AUTH_CACHE_FILE);
+    let raw = std::fs::read_to_string(path).ok()?;
+    let json = JsonValue::parse(&raw).ok()?;
+    let username = json.get("username")?.as_str()?.trim().to_string();
+    let blob_hex = json.get("blob_hex")?.as_str()?;
+    let blob = hex_decode(blob_hex)?;
+    if username.is_empty() || blob.is_empty() {
+        return None;
+    }
+    Some(CachedLibrespotBlob { username, blob })
+}
+
 // ============================================================================
 // Native playback implementation (`--features native-playback`)
 // ============================================================================
 
 #[cfg(feature = "native-playback")]
 mod imp {
-    use super::{is_single_item_uri, volume_u16_to_u8, volume_u8_to_u16, NativeCmd, NativeEvent};
+    use super::{
+        is_single_item_uri, load_cached_blob, save_cached_blob, volume_u16_to_u8, volume_u8_to_u16,
+        CachedLibrespotBlob, NativeCmd, NativeEvent,
+    };
     use crate::tv_log;
     use librespot_connect::{ConnectConfig, LoadRequest, LoadRequestOptions, Spirc};
     use librespot_core::authentication::Credentials;
@@ -98,6 +174,7 @@ mod imp {
     use spotirust_audio::engine::SoftKneeLimiter;
     use spotirust_audio::webos::WebOsAudioBackend;
     use spotirust_core::models::RepeatMode;
+    use std::path::PathBuf;
     use std::sync::mpsc as std_mpsc;
     use std::thread;
     use std::time::Duration;
@@ -124,7 +201,13 @@ mod imp {
 
     impl WebOsLibrespotSink {
         pub(crate) fn new(app_id: &str) -> Self {
-            tv_log::log_line("NATIVE", &format!("WebOsLibrespotSink created (lazy audio init, app_id={})", app_id));
+            tv_log::log_line(
+                "NATIVE",
+                &format!(
+                    "WebOsLibrespotSink created (lazy audio init, app_id={})",
+                    app_id
+                ),
+            );
             Self {
                 app_id: app_id.to_string(),
                 backend: None,
@@ -136,7 +219,10 @@ mod imp {
 
         fn ensure_backend(&mut self) -> &mut WebOsAudioBackend {
             if self.backend.is_none() {
-                tv_log::log_line("NATIVE", &format!("Opening WebOsAudioBackend lazily (app_id={})", self.app_id));
+                tv_log::log_line(
+                    "NATIVE",
+                    &format!("Opening WebOsAudioBackend lazily (app_id={})", self.app_id),
+                );
                 self.backend = Some(WebOsAudioBackend::new(&self.app_id));
             }
             self.backend.as_mut().unwrap()
@@ -152,10 +238,10 @@ mod imp {
                     Ok(0) => {
                         zero_write_retries += 1;
                         if zero_write_retries >= PCM_BACKPRESSURE_MAX_RETRIES {
-                            return Err(SinkError::OnWrite(
-                                "WebOsAudioBackend PCM buffer stalled (backpressure timeout)"
-                                    .to_string(),
-                            ));
+                            let msg = "WebOsAudioBackend PCM buffer stalled (backpressure timeout)"
+                                .to_string();
+                            tv_log::log_line("NATIVE", &format!("Error: {}", msg));
+                            return Err(SinkError::OnWrite(msg));
                         }
                         thread::sleep(Duration::from_millis(PCM_BACKPRESSURE_SLEEP_MS));
                     }
@@ -164,10 +250,9 @@ mod imp {
                         zero_write_retries = 0;
                     }
                     Err(err) => {
-                        return Err(SinkError::OnWrite(format!(
-                            "WebOsAudioBackend feed_processed_pcm failed: {}",
-                            err
-                        )));
+                        let msg = format!("WebOsAudioBackend feed_processed_pcm failed: {}", err);
+                        tv_log::log_line("NATIVE", &format!("Error: {}", msg));
+                        return Err(SinkError::OnWrite(msg));
                     }
                 }
             }
@@ -178,22 +263,28 @@ mod imp {
 
     impl Sink for WebOsLibrespotSink {
         fn start(&mut self) -> SinkResult<()> {
-            tv_log::log_line("NATIVE", "WebOsLibrespotSink::start");
+            tv_log::log_line("NATIVE", "Sink::start");
             self.limiter.reset();
             let backend = self.ensure_backend();
             backend
                 .load_stream("pcm://librespot", AudioQuality::High320)
-                .map_err(|e| SinkError::StateChange(format!("load_stream failed: {}", e)))?;
+                .map_err(|e| {
+                    let msg = format!("load_stream failed: {}", e);
+                    tv_log::log_line("NATIVE", &format!("Error: {}", msg));
+                    SinkError::StateChange(msg)
+                })?;
             let _ = backend.set_sample_rate(SAMPLE_RATE_HZ);
             let _ = backend.set_volume(1.0);
-            backend
-                .play()
-                .map_err(|e| SinkError::StateChange(format!("play failed: {}", e)))?;
+            backend.play().map_err(|e| {
+                let msg = format!("play failed: {}", e);
+                tv_log::log_line("NATIVE", &format!("Error: {}", msg));
+                SinkError::StateChange(msg)
+            })?;
             Ok(())
         }
 
         fn stop(&mut self) -> SinkResult<()> {
-            tv_log::log_line("NATIVE", "WebOsLibrespotSink::stop");
+            tv_log::log_line("NATIVE", "Sink::stop");
             if let Some(ref mut backend) = self.backend {
                 let _ = backend.pause();
                 backend.flush_buffers();
@@ -228,9 +319,15 @@ mod imp {
         }
     }
 
+    #[derive(Clone)]
+    enum AuthMethod {
+        AccessToken(String),
+        Blob { username: String, blob: Vec<u8> },
+    }
+
     enum SessionExit {
         Shutdown,
-        ReconnectImmediate(String),
+        ReconnectImmediate(AuthMethod),
         ReconnectBackoff,
     }
 
@@ -244,10 +341,24 @@ mod imp {
         /// Starts the background 2-thread Tokio runtime and connects to Spotify Connect
         /// using the user's OAuth access token.
         pub fn start(access_token: String, device_name: String, device_id: String) -> Self {
+            Self::start_with_config_dir(access_token, device_name, device_id, None)
+        }
+
+        /// Starts the background 2-thread Tokio runtime with an optional `config_dir`
+        /// for loading/saving `librespot_auth.json` cached blob credentials.
+        pub fn start_with_config_dir(
+            access_token: String,
+            device_name: String,
+            device_id: String,
+            config_dir: Option<PathBuf>,
+        ) -> Self {
             let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
             let (ev_tx, ev_rx) = std_mpsc::channel();
 
-            tv_log::log_line("NATIVE", &format!("Starting native librespot thread (device={})", device_name));
+            tv_log::log_line(
+                "NATIVE",
+                &format!("Starting native librespot thread (device={})", device_name),
+            );
             let _ = thread::Builder::new()
                 .name("spotirust-librespot".to_string())
                 .spawn(move || {
@@ -267,7 +378,8 @@ mod imp {
                             }
                             Err(err) => {
                                 let msg = format!("Failed to start Tokio runtime: {}", err);
-                                tv_log::log_line("NATIVE_ERR", &msg);
+                                tv_log::log_line("NATIVE", &format!("Error: {}", msg));
+                                let _ = ev_tx.send(NativeEvent::Disconnected(msg.clone()));
                                 let _ = ev_tx.send(NativeEvent::Error(msg));
                                 return;
                             }
@@ -277,6 +389,7 @@ mod imp {
                             access_token,
                             device_name,
                             device_id,
+                            config_dir,
                             cmd_rx,
                             ev_tx,
                         ));
@@ -290,10 +403,10 @@ mod imp {
                             "non-string panic payload".to_string()
                         };
                         tv_log::record_crash("spotirust-librespot", &detail);
-                        let _ = ev_tx_err.send(NativeEvent::Error(format!(
-                            "Native player recovered from panic: {}",
-                            detail
-                        )));
+                        let msg = format!("Native player recovered from panic: {}", detail);
+                        tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
+                        let _ = ev_tx_err.send(NativeEvent::Disconnected(msg.clone()));
+                        let _ = ev_tx_err.send(NativeEvent::Error(msg));
                     }
                 });
 
@@ -324,32 +437,75 @@ mod imp {
     }
 
     async fn worker_loop(
-        mut access_token: String,
+        access_token: String,
         device_name: String,
         device_id: String,
+        config_dir: Option<PathBuf>,
         mut cmd_rx: tokio_mpsc::UnboundedReceiver<NativeCmd>,
         ev_tx: std_mpsc::Sender<NativeEvent>,
     ) {
+        let mut cached_blob: Option<CachedLibrespotBlob> =
+            config_dir.as_deref().and_then(load_cached_blob);
+        if let Some(ref b) = cached_blob {
+            tv_log::log_line(
+                "NATIVE",
+                &format!("Loaded cached librespot blob for user '{}'", b.username),
+            );
+        }
+
+        let mut auth: Option<AuthMethod> = if !access_token.trim().is_empty() {
+            Some(AuthMethod::AccessToken(access_token))
+        } else {
+            cached_blob.as_ref().map(|b| AuthMethod::Blob {
+                username: b.username.clone(),
+                blob: b.blob.clone(),
+            })
+        };
+
         let mut backoff_secs = INITIAL_BACKOFF_SECS;
 
         loop {
-            if access_token.trim().is_empty() {
-                // Wait for a fresh token or shutdown without spinning.
-                match cmd_rx.recv().await {
-                    Some(NativeCmd::UpdateAccessToken(tok)) => {
-                        access_token = tok;
-                        backoff_secs = INITIAL_BACKOFF_SECS;
-                        continue;
+            let active_auth = match auth.clone() {
+                Some(a) => a,
+                None => {
+                    // Wait for a fresh token, blob credentials, or shutdown without spinning.
+                    match cmd_rx.recv().await {
+                        Some(NativeCmd::UpdateAccessToken(tok)) => {
+                            if !tok.trim().is_empty() {
+                                auth = Some(AuthMethod::AccessToken(tok));
+                                backoff_secs = INITIAL_BACKOFF_SECS;
+                            }
+                            continue;
+                        }
+                        Some(NativeCmd::AuthenticateBlob { username, blob }) => {
+                            if let Some(ref dir) = config_dir {
+                                if let Err(e) = save_cached_blob(dir, &username, &blob) {
+                                    tv_log::log_line(
+                                        "NATIVE",
+                                        &format!("Error saving librespot_auth.json: {}", e),
+                                    );
+                                }
+                            }
+                            cached_blob = Some(CachedLibrespotBlob {
+                                username: username.clone(),
+                                blob: blob.clone(),
+                            });
+                            auth = Some(AuthMethod::Blob { username, blob });
+                            backoff_secs = INITIAL_BACKOFF_SECS;
+                            continue;
+                        }
+                        Some(NativeCmd::Shutdown) | None => return,
+                        Some(_) => continue,
                     }
-                    Some(NativeCmd::Shutdown) | None => return,
-                    Some(_) => continue,
                 }
-            }
+            };
 
             let exit = run_session(
-                &access_token,
+                &active_auth,
+                cached_blob.as_ref(),
                 &device_name,
                 &device_id,
+                config_dir.as_deref(),
                 &mut cmd_rx,
                 &ev_tx,
             )
@@ -357,8 +513,18 @@ mod imp {
 
             match exit {
                 SessionExit::Shutdown => return,
-                SessionExit::ReconnectImmediate(new_token) => {
-                    access_token = new_token;
+                SessionExit::ReconnectImmediate(new_auth) => {
+                    if let AuthMethod::Blob {
+                        ref username,
+                        ref blob,
+                    } = new_auth
+                    {
+                        cached_blob = Some(CachedLibrespotBlob {
+                            username: username.clone(),
+                            blob: blob.clone(),
+                        });
+                    }
+                    auth = Some(new_auth);
                     backoff_secs = INITIAL_BACKOFF_SECS;
                 }
                 SessionExit::ReconnectBackoff => {
@@ -366,7 +532,7 @@ mod imp {
                     tokio::pin!(sleep);
                     backoff_secs = (backoff_secs.saturating_mul(2)).min(MAX_BACKOFF_SECS);
 
-                    let mut woke_with_new_token = false;
+                    let mut woke_with_new_auth = false;
                     loop {
                         tokio::select! {
                             _ = &mut sleep => break,
@@ -374,9 +540,24 @@ mod imp {
                                 match cmd {
                                     Some(NativeCmd::Shutdown) | None => return,
                                     Some(NativeCmd::UpdateAccessToken(new_token)) => {
-                                        access_token = new_token;
+                                        if !new_token.trim().is_empty() {
+                                            auth = Some(AuthMethod::AccessToken(new_token));
+                                            backoff_secs = INITIAL_BACKOFF_SECS;
+                                            woke_with_new_auth = true;
+                                            break;
+                                        }
+                                    }
+                                    Some(NativeCmd::AuthenticateBlob { username, blob }) => {
+                                        if let Some(ref dir) = config_dir {
+                                            let _ = save_cached_blob(dir, &username, &blob);
+                                        }
+                                        cached_blob = Some(CachedLibrespotBlob {
+                                            username: username.clone(),
+                                            blob: blob.clone(),
+                                        });
+                                        auth = Some(AuthMethod::Blob { username, blob });
                                         backoff_secs = INITIAL_BACKOFF_SECS;
-                                        woke_with_new_token = true;
+                                        woke_with_new_auth = true;
                                         break;
                                     }
                                     Some(_) => {}
@@ -384,7 +565,7 @@ mod imp {
                             }
                         }
                     }
-                    if woke_with_new_token {
+                    if woke_with_new_auth {
                         continue;
                     }
                 }
@@ -393,9 +574,11 @@ mod imp {
     }
 
     async fn run_session(
-        access_token: &str,
+        auth: &AuthMethod,
+        fallback_blob: Option<&CachedLibrespotBlob>,
         device_name: &str,
         device_id: &str,
+        config_dir: Option<&std::path::Path>,
         cmd_rx: &mut tokio_mpsc::UnboundedReceiver<NativeCmd>,
         ev_tx: &std_mpsc::Sender<NativeEvent>,
     ) -> SessionExit {
@@ -405,14 +588,24 @@ mod imp {
         }
         let resolved_device_id = session_config.device_id.clone();
 
+        tv_log::log_line(
+            "NATIVE",
+            &format!(
+                "Connecting to Spotify Connect (device='{}', id={})",
+                device_name, resolved_device_id
+            ),
+        );
+        let _ = ev_tx.send(NativeEvent::Connecting);
+
         let session = Session::new(session_config, None);
 
         let mixer_builder = match mixer::find(Some("softvol")).or_else(|| mixer::find(None)) {
             Some(builder) => builder,
             None => {
-                let _ = ev_tx.send(NativeEvent::Error(
-                    "No librespot software mixer available".to_string(),
-                ));
+                let msg = "No librespot software mixer available".to_string();
+                tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
+                let _ = ev_tx.send(NativeEvent::Disconnected(msg.clone()));
+                let _ = ev_tx.send(NativeEvent::Error(msg));
                 return SessionExit::ReconnectBackoff;
             }
         };
@@ -425,10 +618,10 @@ mod imp {
         let mixer = match mixer_builder(mixer_config) {
             Ok(m) => m,
             Err(err) => {
-                let _ = ev_tx.send(NativeEvent::Error(format!(
-                    "Failed to initialize librespot mixer: {}",
-                    err
-                )));
+                let msg = format!("Failed to initialize librespot mixer: {}", err);
+                tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
+                let _ = ev_tx.send(NativeEvent::Disconnected(msg.clone()));
+                let _ = ev_tx.send(NativeEvent::Error(msg));
                 return SessionExit::ReconnectBackoff;
             }
         };
@@ -455,9 +648,24 @@ mod imp {
             ..ConnectConfig::default()
         };
 
-        let credentials = Credentials::with_access_token(access_token);
+        let credentials = match auth {
+            AuthMethod::AccessToken(token) => Credentials::with_access_token(token.as_str()),
+            AuthMethod::Blob { username, blob } => {
+                match Credentials::with_blob(username.as_str(), blob, &resolved_device_id) {
+                    Ok(creds) => creds,
+                    Err(err) => {
+                        let msg = format!("Invalid librespot blob credentials: {}", err);
+                        tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
+                        let _ = ev_tx.send(NativeEvent::Disconnected(msg.clone()));
+                        let _ = ev_tx.send(NativeEvent::Error(msg));
+                        return SessionExit::ReconnectBackoff;
+                    }
+                }
+            }
+        };
+
         let (spirc, spirc_task) = match Spirc::new(
-            connect_config,
+            connect_config.clone(),
             session.clone(),
             credentials,
             player.clone(),
@@ -466,17 +674,115 @@ mod imp {
         .await
         {
             Ok(pair) => {
-                tv_log::log_line("NATIVE", &format!("Spirc connected as '{}' (id={})", device_name, resolved_device_id));
+                tv_log::log_line(
+                    "NATIVE",
+                    &format!(
+                        "Connected: Spirc active as '{}' (id={})",
+                        device_name, resolved_device_id
+                    ),
+                );
                 pair
             }
             Err(err) => {
+                // If access-token auth failed and we have a cached blob, try the blob once.
+                if matches!(auth, AuthMethod::AccessToken(_)) {
+                    if let Some(blob_creds) = fallback_blob {
+                        tv_log::log_line(
+                            "NATIVE",
+                            &format!(
+                                "Access-token Spirc auth failed ({}); retrying cached blob for '{}'",
+                                err, blob_creds.username
+                            ),
+                        );
+                        if let Ok(creds) = Credentials::with_blob(
+                            blob_creds.username.as_str(),
+                            &blob_creds.blob,
+                            &resolved_device_id,
+                        ) {
+                            let retry_session = Session::new(
+                                SessionConfig {
+                                    device_id: resolved_device_id.clone(),
+                                    ..SessionConfig::default()
+                                },
+                                None,
+                            );
+                            let retry_player = Player::new(
+                                PlayerConfig {
+                                    bitrate: Bitrate::Bitrate320,
+                                    gapless: true,
+                                    normalisation: true,
+                                    position_update_interval: Some(Duration::from_millis(
+                                        POSITION_UPDATE_MS,
+                                    )),
+                                    ..PlayerConfig::default()
+                                },
+                                retry_session.clone(),
+                                mixer.get_soft_volume(),
+                                || Box::new(WebOsLibrespotSink::new(WEBOS_APP_ID)),
+                            );
+                            if let Ok(pair) = Spirc::new(
+                                connect_config,
+                                retry_session,
+                                creds,
+                                retry_player.clone(),
+                                mixer.clone(),
+                            )
+                            .await
+                            {
+                                tv_log::log_line(
+                                    "NATIVE",
+                                    &format!(
+                                        "Connected via cached blob as '{}' (id={})",
+                                        device_name, resolved_device_id
+                                    ),
+                                );
+                                return run_connected_loop(
+                                    pair.0,
+                                    pair.1,
+                                    retry_player,
+                                    resolved_device_id,
+                                    device_name,
+                                    config_dir,
+                                    cmd_rx,
+                                    ev_tx,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+
                 let msg = format!("Spotify Connect authentication failed: {}", err);
-                tv_log::log_line("NATIVE_ERR", &msg);
+                tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
+                let _ = ev_tx.send(NativeEvent::Disconnected(msg.clone()));
                 let _ = ev_tx.send(NativeEvent::Error(msg));
                 return SessionExit::ReconnectBackoff;
             }
         };
 
+        run_connected_loop(
+            spirc,
+            spirc_task,
+            player,
+            resolved_device_id,
+            device_name,
+            config_dir,
+            cmd_rx,
+            ev_tx,
+        )
+        .await
+    }
+
+    async fn run_connected_loop<F: std::future::Future<Output = ()>>(
+        spirc: Spirc,
+        spirc_task: F,
+        player: std::sync::Arc<Player>,
+        resolved_device_id: String,
+        device_name: &str,
+        config_dir: Option<&std::path::Path>,
+        cmd_rx: &mut tokio_mpsc::UnboundedReceiver<NativeCmd>,
+        ev_tx: &std_mpsc::Sender<NativeEvent>,
+    ) -> SessionExit {
         let _ = ev_tx.send(NativeEvent::Connected {
             device_id: resolved_device_id,
             device_name: device_name.to_string(),
@@ -489,17 +795,21 @@ mod imp {
         loop {
             tokio::select! {
                 _ = &mut spirc_task => {
+                    let msg = "Spotify Connect session closed; reconnecting".to_string();
+                    tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
                     let _ = ev_tx.send(NativeEvent::Stopped);
-                    let _ = ev_tx.send(NativeEvent::Error(
-                        "Spotify Connect session closed; reconnecting".to_string(),
-                    ));
+                    let _ = ev_tx.send(NativeEvent::Disconnected(msg.clone()));
+                    let _ = ev_tx.send(NativeEvent::Error(msg));
                     return SessionExit::ReconnectBackoff;
                 }
                 maybe_ev = player_events.recv() => {
                     match maybe_ev {
                         Some(ev) => forward_player_event(ev, &mut is_playing, ev_tx),
                         None => {
+                            let msg = "Player event channel closed; reconnecting".to_string();
+                            tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
                             let _ = ev_tx.send(NativeEvent::Stopped);
+                            let _ = ev_tx.send(NativeEvent::Disconnected(msg));
                             return SessionExit::ReconnectBackoff;
                         }
                     }
@@ -507,13 +817,41 @@ mod imp {
                 maybe_cmd = cmd_rx.recv() => {
                     match maybe_cmd {
                         Some(NativeCmd::Shutdown) | None => {
+                            tv_log::log_line("NATIVE", "Disconnected: shutdown requested");
                             let _ = spirc.shutdown();
                             let _ = ev_tx.send(NativeEvent::Stopped);
+                            let _ = ev_tx.send(NativeEvent::Disconnected("Shutdown".to_string()));
                             return SessionExit::Shutdown;
                         }
                         Some(NativeCmd::UpdateAccessToken(new_token)) => {
+                            tv_log::log_line("NATIVE", "Updating access token; reconnecting Spirc");
                             let _ = spirc.shutdown();
-                            return SessionExit::ReconnectImmediate(new_token);
+                            let _ = ev_tx.send(NativeEvent::Disconnected(
+                                "Refreshing access token".to_string(),
+                            ));
+                            return SessionExit::ReconnectImmediate(AuthMethod::AccessToken(new_token));
+                        }
+                        Some(NativeCmd::AuthenticateBlob { username, blob }) => {
+                            tv_log::log_line(
+                                "NATIVE",
+                                &format!("Authenticating with blob for '{}'; reconnecting Spirc", username),
+                            );
+                            if let Some(dir) = config_dir {
+                                if let Err(e) = save_cached_blob(dir, &username, &blob) {
+                                    tv_log::log_line(
+                                        "NATIVE",
+                                        &format!("Error saving librespot_auth.json: {}", e),
+                                    );
+                                }
+                            }
+                            let _ = spirc.shutdown();
+                            let _ = ev_tx.send(NativeEvent::Disconnected(
+                                "Switching to blob credentials".to_string(),
+                            ));
+                            return SessionExit::ReconnectImmediate(AuthMethod::Blob {
+                                username,
+                                blob,
+                            });
                         }
                         Some(cmd) => {
                             dispatch_spirc_command(&spirc, cmd, ev_tx);
@@ -531,11 +869,16 @@ mod imp {
     ) {
         let res = match cmd {
             NativeCmd::PlayUri(uri) => {
+                let single = is_single_item_uri(&uri);
+                tv_log::log_line(
+                    "NATIVE",
+                    &format!("PlayUri uri={} single_item={}", uri, single),
+                );
                 let opts = LoadRequestOptions {
                     start_playing: true,
                     ..LoadRequestOptions::default()
                 };
-                let request = if is_single_item_uri(&uri) {
+                let request = if single {
                     LoadRequest::from_tracks(vec![uri], opts)
                 } else {
                     LoadRequest::from_context_uri(uri, opts)
@@ -544,6 +887,7 @@ mod imp {
             }
             NativeCmd::QueueUri(uri) => match SpotifyUri::from_uri(&uri) {
                 Ok(_) => {
+                    tv_log::log_line("NATIVE", &format!("QueueUri uri={}", uri));
                     let opts = LoadRequestOptions {
                         start_playing: true,
                         ..LoadRequestOptions::default()
@@ -551,19 +895,36 @@ mod imp {
                     spirc.load(LoadRequest::from_tracks(vec![uri], opts))
                 }
                 Err(err) => {
-                    let _ = ev_tx.send(NativeEvent::Error(format!(
-                        "Invalid Spotify URI '{}': {}",
-                        uri, err
-                    )));
+                    let msg = format!("Invalid Spotify URI '{}': {}", uri, err);
+                    tv_log::log_line("NATIVE", &format!("Error: {}", msg));
+                    let _ = ev_tx.send(NativeEvent::Error(msg));
                     return;
                 }
             },
-            NativeCmd::Pause => spirc.pause(),
-            NativeCmd::Resume => spirc.play(),
-            NativeCmd::Next => spirc.next(),
-            NativeCmd::Prev => spirc.prev(),
-            NativeCmd::SeekMs(position_ms) => spirc.set_position_ms(position_ms),
-            NativeCmd::SetVolume(vol_pct) => spirc.set_volume(volume_u8_to_u16(vol_pct)),
+            NativeCmd::Pause => {
+                tv_log::log_line("NATIVE", "Cmd::Pause");
+                spirc.pause()
+            }
+            NativeCmd::Resume => {
+                tv_log::log_line("NATIVE", "Cmd::Resume");
+                spirc.play()
+            }
+            NativeCmd::Next => {
+                tv_log::log_line("NATIVE", "Cmd::Next");
+                spirc.next()
+            }
+            NativeCmd::Prev => {
+                tv_log::log_line("NATIVE", "Cmd::Prev");
+                spirc.prev()
+            }
+            NativeCmd::SeekMs(position_ms) => {
+                tv_log::log_line("NATIVE", &format!("Cmd::SeekMs({})", position_ms));
+                spirc.set_position_ms(position_ms)
+            }
+            NativeCmd::SetVolume(vol_pct) => {
+                tv_log::log_line("NATIVE", &format!("Cmd::SetVolume({}%)", vol_pct));
+                spirc.set_volume(volume_u8_to_u16(vol_pct))
+            }
             NativeCmd::SetShuffle(enabled) => spirc.shuffle(enabled),
             NativeCmd::SetRepeat(mode) => match mode {
                 RepeatMode::Off => {
@@ -579,14 +940,15 @@ mod imp {
                     spirc.repeat_track(true)
                 }
             },
-            NativeCmd::UpdateAccessToken(_) | NativeCmd::Shutdown => Ok(()),
+            NativeCmd::UpdateAccessToken(_)
+            | NativeCmd::AuthenticateBlob { .. }
+            | NativeCmd::Shutdown => Ok(()),
         };
 
         if let Err(err) = res {
-            let _ = ev_tx.send(NativeEvent::Error(format!(
-                "Spotify Connect command failed: {}",
-                err
-            )));
+            let msg = format!("Spotify Connect command failed: {}", err);
+            tv_log::log_line("NATIVE", &format!("Error: {}", msg));
+            let _ = ev_tx.send(NativeEvent::Error(msg));
         }
     }
 
@@ -621,6 +983,14 @@ mod imp {
                     .first()
                     .map(|c| c.url.clone())
                     .unwrap_or_default();
+
+                tv_log::log_line(
+                    "NATIVE",
+                    &format!(
+                        "TrackChanged: '{}' by '{}' (uri={}, duration_ms={})",
+                        audio_item.name, artist, audio_item.uri, audio_item.duration_ms
+                    ),
+                );
 
                 let _ = ev_tx.send(NativeEvent::TrackChanged {
                     track_id: audio_item.track_id.to_id().unwrap_or_default(),
@@ -660,10 +1030,9 @@ mod imp {
                 let uri_str = track_id
                     .to_uri()
                     .unwrap_or_else(|_| format!("{:?}", track_id));
-                let _ = ev_tx.send(NativeEvent::Error(format!(
-                    "Track unavailable: {}",
-                    uri_str
-                )));
+                let msg = format!("Track unavailable: {}", uri_str);
+                tv_log::log_line("NATIVE", &format!("Error: {}", msg));
+                let _ = ev_tx.send(NativeEvent::Error(msg));
             }
             _ => {}
         }
@@ -677,6 +1046,7 @@ mod imp {
 #[cfg(not(feature = "native-playback"))]
 mod imp {
     use super::{NativeCmd, NativeEvent};
+    use std::path::PathBuf;
     use std::sync::mpsc;
 
     /// Stub handle when built without `native-playback` (compatible with `rustc 1.63.0`).
@@ -686,6 +1056,15 @@ mod imp {
 
     impl NativePlayerHandle {
         pub fn start(_access_token: String, _device_name: String, _device_id: String) -> Self {
+            Self::start_with_config_dir(_access_token, _device_name, _device_id, None)
+        }
+
+        pub fn start_with_config_dir(
+            _access_token: String,
+            _device_name: String,
+            _device_id: String,
+            _config_dir: Option<PathBuf>,
+        ) -> Self {
             let (_tx, ev_rx) = mpsc::channel();
             Self { ev_rx }
         }
@@ -731,6 +1110,18 @@ mod tests {
         assert!(!is_single_item_uri("spotify:artist:0OdUWJ0sBjDrqHygGUXeCF"));
     }
 
+    #[test]
+    fn cached_blob_roundtrip_works() {
+        let dir = std::env::temp_dir().join("spotirust_blob_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let payload = vec![0x01, 0xAB, 0xFF, 0x00, 0x42];
+        save_cached_blob(&dir, "test_user", &payload).expect("save blob");
+        let loaded = load_cached_blob(&dir).expect("load blob");
+        assert_eq!(loaded.username, "test_user");
+        assert_eq!(loaded.blob, payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(not(feature = "native-playback"))]
     #[test]
     fn stub_handle_reports_unsupported_and_never_panics() {
@@ -743,6 +1134,10 @@ mod tests {
         handle.send(NativeCmd::PlayUri(
             "spotify:track:4cOdK2wGLETKBW3PvgPWqT".to_string(),
         ));
+        handle.send(NativeCmd::AuthenticateBlob {
+            username: "user".to_string(),
+            blob: vec![1, 2, 3],
+        });
         handle.send(NativeCmd::SetRepeat(RepeatMode::Track));
         handle.send(NativeCmd::Shutdown);
         assert_eq!(handle.try_recv(), None);

@@ -65,8 +65,11 @@ impl OAuthScopes {
         "streaming",
     ];
 
-    /// Spotifast Web API scopes for personal Spotify Developer apps.
+    /// Spotify Web API + native `librespot` playback scopes for personal Spotify Developer apps.
+    /// Includes `"streaming"` (required for `librespot` `Credentials::with_access_token` audio
+    /// playback on TV) alongside full library, playlist, and playback-control scopes.
     pub const WEB_SCOPES: &'static [&'static str] = &[
+        "streaming",
         "ugc-image-upload",
         "playlist-modify-private",
         "playlist-modify-public",
@@ -77,6 +80,7 @@ impl OAuthScopes {
         "user-library-modify",
         "user-library-read",
         "user-modify-playback-state",
+        "user-read-currently-playing",
         "user-read-playback-position",
         "user-read-playback-state",
         "user-read-private",
@@ -1764,6 +1768,7 @@ mod tests {
         };
         ts.apply_to_config(&mut cfg);
         assert_eq!(TokenSet::from_config(&cfg), Some(ts));
+        assert!(OAuthScopes::WEB_SCOPES.contains(&"streaming"));
     }
 
     #[test]

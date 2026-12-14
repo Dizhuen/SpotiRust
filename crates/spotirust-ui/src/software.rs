@@ -488,8 +488,6 @@ impl SoftwareRenderer {
                     }
                 }
             }
-        } else {
-            self.draw_rounded_rect(fb, x, y, w, h, radius, [42, 42, 48, 255]);
         }
     }
 
