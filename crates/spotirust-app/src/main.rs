@@ -5,6 +5,15 @@ mod app;
 use std::path::PathBuf;
 use std::process;
 
+
+/// LG webOS 3.5 ships glibc < 2.16 without `getauxval`, which modern Rust libstd
+/// calls in `stack_overflow::imp::sigstack_size`. Returning 0 falls back to `SIGSTKSZ`.
+#[cfg(all(target_os = "linux", target_arch = "arm"))]
+#[no_mangle]
+pub unsafe extern "C" fn getauxval(_type: std::os::raw::c_ulong) -> std::os::raw::c_ulong {
+    0
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let res = if args.iter().any(|a| a == "--self-test") {
