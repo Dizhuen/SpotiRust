@@ -1,0 +1,8 @@
+[package]
+name = "spotirust-auth"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Spotify OAuth2 PKCE, Client ID probing, single-flight token manager, and TV QR pairing server"
+
+[dependencies]
+spotirust-core = { path = "../spotirust-core" }

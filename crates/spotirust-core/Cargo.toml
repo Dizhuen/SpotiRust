@@ -1,0 +1,7 @@
+[package]
+name = "spotirust-core"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency core primitives for SpotiRust on LG webOS 3.5"
+
+[dependencies]

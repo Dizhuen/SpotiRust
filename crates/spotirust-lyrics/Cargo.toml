@@ -1,0 +1,8 @@
+[package]
+name = "spotirust-lyrics"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency synced lyrics engine (Spotify Color-Lyrics, LRC, LRCLIB, SHA-256 disk cache)"
+
+[dependencies]
+spotirust-core = { path = "../spotirust-core" }

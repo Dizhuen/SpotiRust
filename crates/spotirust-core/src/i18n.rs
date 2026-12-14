@@ -1,0 +1,426 @@
+//! Russian and English localization for all 10 SpotiRust TV screens.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Ru,
+    En,
+}
+
+impl Default for Lang {
+    fn default() -> Self {
+        Lang::Ru
+    }
+}
+
+impl Lang {
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Ru => "ru",
+            Lang::En => "en",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Self {
+        let lower = code.trim().to_ascii_lowercase();
+        if lower.starts_with("en") {
+            Lang::En
+        } else {
+            Lang::Ru
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Lang::Ru => Lang::En,
+            Lang::En => Lang::Ru,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Lang::Ru => "Русский",
+            Lang::En => "English",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Strings {
+    // 1. Navigation / Rail
+    pub nav_home: &'static str,
+    pub nav_search: &'static str,
+    pub nav_library: &'static str,
+    pub nav_now_playing: &'static str,
+    pub nav_lyrics: &'static str,
+    pub nav_queue: &'static str,
+    pub nav_devices: &'static str,
+    pub nav_jam: &'static str,
+    pub nav_radio: &'static str,
+    pub nav_settings: &'static str,
+
+    // 2. Home Screen
+    pub home_greeting_morning: &'static str,
+    pub home_greeting_day: &'static str,
+    pub home_greeting_evening: &'static str,
+    pub home_recently_played: &'static str,
+    pub home_made_for_you: &'static str,
+    pub home_your_playlists: &'static str,
+    pub home_new_releases: &'static str,
+    pub home_featured: &'static str,
+    pub home_play_now: &'static str,
+
+    // 3. Search Screen
+    pub search_title: &'static str,
+    pub search_placeholder: &'static str,
+    pub search_tracks: &'static str,
+    pub search_artists: &'static str,
+    pub search_albums: &'static str,
+    pub search_playlists: &'static str,
+    pub search_shows: &'static str,
+    pub search_no_results: &'static str,
+    pub search_clear: &'static str,
+    pub search_backspace: &'static str,
+    pub search_space: &'static str,
+
+    // 4. Library / Liked Songs
+    pub library_title: &'static str,
+    pub library_liked_songs: &'static str,
+    pub library_playlists: &'static str,
+    pub library_albums: &'static str,
+    pub library_artists: &'static str,
+    pub library_podcasts: &'static str,
+    pub library_empty: &'static str,
+
+    // 5. Playlist / Album / Artist Detail
+    pub detail_play: &'static str,
+    pub detail_shuffle: &'static str,
+    pub detail_save: &'static str,
+    pub detail_saved: &'static str,
+    pub detail_start_radio: &'static str,
+    pub detail_tracks_count: &'static str,
+    pub artist_top_tracks: &'static str,
+    pub artist_albums: &'static str,
+    pub artist_related: &'static str,
+    pub artist_follow: &'static str,
+    pub artist_following: &'static str,
+
+    // 6. Now Playing
+    pub player_playing_from: &'static str,
+    pub player_nothing_playing: &'static str,
+    pub player_shuffle_on: &'static str,
+    pub player_shuffle_off: &'static str,
+    pub player_repeat_off: &'static str,
+    pub player_repeat_context: &'static str,
+    pub player_repeat_track: &'static str,
+    pub player_like_added: &'static str,
+    pub player_like_removed: &'static str,
+    pub player_volume: &'static str,
+    pub player_explicit: &'static str,
+
+    // 7. Lyrics Screen
+    pub lyrics_title: &'static str,
+    pub lyrics_loading: &'static str,
+    pub lyrics_unavailable: &'static str,
+    pub lyrics_instrumental: &'static str,
+    pub lyrics_unsynced_hint: &'static str,
+
+    // 8. Queue Screen
+    pub queue_title: &'static str,
+    pub queue_now_playing: &'static str,
+    pub queue_up_next: &'static str,
+    pub queue_empty: &'static str,
+    pub queue_added_toast: &'static str,
+
+    // 9. Connect / Devices & Jam Screen
+    pub devices_title: &'static str,
+    pub devices_current: &'static str,
+    pub devices_select_hint: &'static str,
+    pub devices_refresh: &'static str,
+    pub devices_none: &'static str,
+    pub devices_local_tv: &'static str,
+    pub jam_title: &'static str,
+    pub jam_start: &'static str,
+    pub jam_leave: &'static str,
+    pub jam_scan_qr: &'static str,
+    pub jam_guests: &'static str,
+    pub jam_allow_volume: &'static str,
+
+    // 10. Settings & Auth/Pairing
+    pub settings_title: &'static str,
+    pub settings_account: &'static str,
+    pub settings_sign_in: &'static str,
+    pub settings_sign_out: &'static str,
+    pub settings_language: &'static str,
+    pub settings_audio_quality: &'static str,
+    pub settings_normalize_volume: &'static str,
+    pub settings_autoplay: &'static str,
+    pub settings_device_name: &'static str,
+    pub settings_about: &'static str,
+    pub auth_title: &'static str,
+    pub auth_scan_qr: &'static str,
+    pub auth_enter_code: &'static str,
+    pub auth_waiting: &'static str,
+    pub auth_expired: &'static str,
+    pub auth_retry: &'static str,
+
+    // Common
+    pub common_on: &'static str,
+    pub common_off: &'static str,
+    pub common_loading: &'static str,
+    pub common_error: &'static str,
+    pub common_back: &'static str,
+    pub common_ok: &'static str,
+}
+
+pub const RU: Strings = Strings {
+    nav_home: "Главная",
+    nav_search: "Поиск",
+    nav_library: "Медиатека",
+    nav_now_playing: "Сейчас играет",
+    nav_lyrics: "Текст песни",
+    nav_queue: "Очередь",
+    nav_devices: "Устройства",
+    nav_jam: "Джем",
+    nav_radio: "Радио",
+    nav_settings: "Настройки",
+
+    home_greeting_morning: "Доброе утро",
+    home_greeting_day: "Добрый день",
+    home_greeting_evening: "Добрый вечер",
+    home_recently_played: "Недавно прослушано",
+    home_made_for_you: "Сделано для вас",
+    home_your_playlists: "Ваши плейлисты",
+    home_new_releases: "Новые релизы",
+    home_featured: "Популярные подборки",
+    home_play_now: "Слушать",
+
+    search_title: "Поиск",
+    search_placeholder: "Треки, исполнители, альбомы...",
+    search_tracks: "Треки",
+    search_artists: "Исполнители",
+    search_albums: "Альбомы",
+    search_playlists: "Плейлисты",
+    search_shows: "Подкасты",
+    search_no_results: "Ничего не найдено",
+    search_clear: "Очистить",
+    search_backspace: "Стереть",
+    search_space: "Пробел",
+
+    library_title: "Моя медиатека",
+    library_liked_songs: "Любимые треки",
+    library_playlists: "Плейлисты",
+    library_albums: "Альбомы",
+    library_artists: "Исполнители",
+    library_podcasts: "Подкасты",
+    library_empty: "Здесь пока пусто",
+
+    detail_play: "Воспроизвести",
+    detail_shuffle: "Перемешать",
+    detail_save: "Сохранить",
+    detail_saved: "Сохранено",
+    detail_start_radio: "Запустить радио",
+    detail_tracks_count: "треков",
+    artist_top_tracks: "Популярные треки",
+    artist_albums: "Альбомы",
+    artist_related: "Похожие исполнители",
+    artist_follow: "Подписаться",
+    artist_following: "Вы подписаны",
+
+    player_playing_from: "Источник:",
+    player_nothing_playing: "Сейчас ничего не играет",
+    player_shuffle_on: "Перемешивание: Вкл.",
+    player_shuffle_off: "Перемешивание: Выкл.",
+    player_repeat_off: "Повтор: Выкл.",
+    player_repeat_context: "Повтор: Все",
+    player_repeat_track: "Повтор: Трек",
+    player_like_added: "Добавлено в Любимые треки",
+    player_like_removed: "Удалено из Любимых треков",
+    player_volume: "Громкость",
+    player_explicit: "E",
+
+    lyrics_title: "Текст песни",
+    lyrics_loading: "Загрузка текста...",
+    lyrics_unavailable: "Текст для этого трека недоступен",
+    lyrics_instrumental: "Инструментальная композиция",
+    lyrics_unsynced_hint: "Синхронизация недоступна",
+
+    queue_title: "Очередь воспроизведения",
+    queue_now_playing: "Сейчас играет",
+    queue_up_next: "Далее в очереди",
+    queue_empty: "Очередь пуста",
+    queue_added_toast: "Добавлено в очередь",
+
+    devices_title: "Устройства Spotify Connect",
+    devices_current: "Текущее устройство",
+    devices_select_hint: "Выберите устройство для воспроизведения",
+    devices_refresh: "Обновить список",
+    devices_none: "Активные устройства не найдены",
+    devices_local_tv: "Этот телевизор",
+    jam_title: "Spotify Джем",
+    jam_start: "Начать Джем",
+    jam_leave: "Завершить Джем",
+    jam_scan_qr: "Сканируйте QR-код с телефона, чтобы присоединиться",
+    jam_guests: "Участники",
+    jam_allow_volume: "Разрешить гостям управлять громкостью",
+
+    settings_title: "Настройки",
+    settings_account: "Аккаунт",
+    settings_sign_in: "Войти в Spotify",
+    settings_sign_out: "Выйти из аккаунта",
+    settings_language: "Язык интерфейса",
+    settings_audio_quality: "Качество звука",
+    settings_normalize_volume: "Нормализация громкости",
+    settings_autoplay: "Автовоспроизведение",
+    settings_device_name: "Имя устройства",
+    settings_about: "О приложении SpotiRust",
+    auth_title: "Вход в Spotify",
+    auth_scan_qr: "Отсканируйте QR-код камерой телефона",
+    auth_enter_code: "Или откройте ссылку и введите код:",
+    auth_waiting: "Ожидание подтверждения...",
+    auth_expired: "Сессия входа истекла",
+    auth_retry: "Повторить",
+
+    common_on: "Вкл.",
+    common_off: "Выкл.",
+    common_loading: "Загрузка...",
+    common_error: "Ошибка",
+    common_back: "Назад",
+    common_ok: "ОК",
+};
+
+pub const EN: Strings = Strings {
+    nav_home: "Home",
+    nav_search: "Search",
+    nav_library: "Your Library",
+    nav_now_playing: "Now Playing",
+    nav_lyrics: "Lyrics",
+    nav_queue: "Queue",
+    nav_devices: "Devices",
+    nav_jam: "Jam",
+    nav_radio: "Radio",
+    nav_settings: "Settings",
+
+    home_greeting_morning: "Good morning",
+    home_greeting_day: "Good afternoon",
+    home_greeting_evening: "Good evening",
+    home_recently_played: "Recently played",
+    home_made_for_you: "Made for you",
+    home_your_playlists: "Your playlists",
+    home_new_releases: "New releases",
+    home_featured: "Featured",
+    home_play_now: "Play now",
+
+    search_title: "Search",
+    search_placeholder: "Tracks, artists, albums...",
+    search_tracks: "Tracks",
+    search_artists: "Artists",
+    search_albums: "Albums",
+    search_playlists: "Playlists",
+    search_shows: "Podcasts",
+    search_no_results: "No results found",
+    search_clear: "Clear",
+    search_backspace: "Delete",
+    search_space: "Space",
+
+    library_title: "Your Library",
+    library_liked_songs: "Liked Songs",
+    library_playlists: "Playlists",
+    library_albums: "Albums",
+    library_artists: "Artists",
+    library_podcasts: "Podcasts",
+    library_empty: "Nothing here yet",
+
+    detail_play: "Play",
+    detail_shuffle: "Shuffle",
+    detail_save: "Save",
+    detail_saved: "Saved",
+    detail_start_radio: "Start Radio",
+    detail_tracks_count: "tracks",
+    artist_top_tracks: "Popular",
+    artist_albums: "Albums",
+    artist_related: "Fans also like",
+    artist_follow: "Follow",
+    artist_following: "Following",
+
+    player_playing_from: "Playing from:",
+    player_nothing_playing: "Nothing is playing right now",
+    player_shuffle_on: "Shuffle: On",
+    player_shuffle_off: "Shuffle: Off",
+    player_repeat_off: "Repeat: Off",
+    player_repeat_context: "Repeat: All",
+    player_repeat_track: "Repeat: Track",
+    player_like_added: "Added to Liked Songs",
+    player_like_removed: "Removed from Liked Songs",
+    player_volume: "Volume",
+    player_explicit: "E",
+
+    lyrics_title: "Lyrics",
+    lyrics_loading: "Loading lyrics...",
+    lyrics_unavailable: "Lyrics unavailable for this track",
+    lyrics_instrumental: "Instrumental track",
+    lyrics_unsynced_hint: "Synced lyrics unavailable",
+
+    queue_title: "Play Queue",
+    queue_now_playing: "Now Playing",
+    queue_up_next: "Next Up",
+    queue_empty: "Queue is empty",
+    queue_added_toast: "Added to queue",
+
+    devices_title: "Spotify Connect Devices",
+    devices_current: "Current device",
+    devices_select_hint: "Select a device to transfer playback",
+    devices_refresh: "Refresh devices",
+    devices_none: "No active devices found",
+    devices_local_tv: "This TV",
+    jam_title: "Spotify Jam",
+    jam_start: "Start a Jam",
+    jam_leave: "End Jam",
+    jam_scan_qr: "Scan QR code with your phone to join",
+    jam_guests: "Participants",
+    jam_allow_volume: "Let guests control volume",
+
+    settings_title: "Settings",
+    settings_account: "Account",
+    settings_sign_in: "Sign in to Spotify",
+    settings_sign_out: "Sign out",
+    settings_language: "Language",
+    settings_audio_quality: "Audio quality",
+    settings_normalize_volume: "Normalize volume",
+    settings_autoplay: "Autoplay",
+    settings_device_name: "Device name",
+    settings_about: "About SpotiRust",
+    auth_title: "Sign in to Spotify",
+    auth_scan_qr: "Scan the QR code with your phone camera",
+    auth_enter_code: "Or open the link and enter code:",
+    auth_waiting: "Waiting for authorization...",
+    auth_expired: "Sign-in session expired",
+    auth_retry: "Try again",
+
+    common_on: "On",
+    common_off: "Off",
+    common_loading: "Loading...",
+    common_error: "Error",
+    common_back: "Back",
+    common_ok: "OK",
+};
+
+pub fn strings(lang: Lang) -> &'static Strings {
+    match lang {
+        Lang::Ru => &RU,
+        Lang::En => &EN,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lang_roundtrip_and_strings() {
+        assert_eq!(Lang::from_code("ru-RU"), Lang::Ru);
+        assert_eq!(Lang::from_code("en_US"), Lang::En);
+        assert_eq!(Lang::Ru.toggle(), Lang::En);
+        assert_eq!(strings(Lang::Ru).nav_home, "Главная");
+        assert_eq!(strings(Lang::En).nav_home, "Home");
+    }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "spotirust-webos"
+version = "0.1.0"
+edition = "2021"
+description = "LG webOS 3.5 Mali-450 GLES2 surface, Magic Remote keymap, NDL/Starfish audio FFI, and DevMode helper for SpotiRust"
+
+[dependencies]
+spotirust-core = { path = "../spotirust-core" }

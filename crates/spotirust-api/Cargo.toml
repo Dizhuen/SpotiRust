@@ -1,0 +1,9 @@
+[package]
+name = "spotirust-api"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Spotify Web API client, resilient JSON parsers, and adaptive polling scheduler"
+
+[dependencies]
+spotirust-core = { path = "../spotirust-core" }
+spotirust-auth = { path = "../spotirust-auth" }

@@ -1,0 +1,19 @@
+[package]
+name = "spotirust-app"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "spotirust"
+path = "src/main.rs"
+
+[dependencies]
+spotirust-core = { path = "../spotirust-core" }
+spotirust-auth = { path = "../spotirust-auth" }
+spotirust-api = { path = "../spotirust-api" }
+spotirust-queue = { path = "../spotirust-queue" }
+spotirust-lyrics = { path = "../spotirust-lyrics" }
+spotirust-connect = { path = "../spotirust-connect" }
+spotirust-audio = { path = "../spotirust-audio" }
+spotirust-webos = { path = "../spotirust-webos" }
+spotirust-ui = { path = "../spotirust-ui" }

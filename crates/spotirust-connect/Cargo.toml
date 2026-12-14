@@ -1,0 +1,7 @@
+[package]
+name = "spotirust-connect"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+spotirust-core = { path = "../spotirust-core" }

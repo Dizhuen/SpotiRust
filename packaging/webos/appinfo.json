@@ -1,0 +1,21 @@
+{
+  "id": "com.spotirust.app",
+  "version": "1.0.0",
+  "vendor": "SpotiRust",
+  "type": "native",
+  "main": "spotirust",
+  "title": "SpotiRust",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "splashBackground": "splash.png",
+  "iconColor": "#1DB954",
+  "bgColor": "#121212",
+  "resolution": "1280x720",
+  "supportGIP": false,
+  "requiredPermissions": [
+    "time.query",
+    "activity.operation",
+    "media.operation",
+    "audio.operation"
+  ]
+}

@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/spotirust-core",
+    "crates/spotirust-auth",
+    "crates/spotirust-api",
+    "crates/spotirust-queue",
+    "crates/spotirust-lyrics",
+    "crates/spotirust-connect",
+    "crates/spotirust-audio",
+    "crates/spotirust-webos",
+    "crates/spotirust-ui",
+    "crates/spotirust-app",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

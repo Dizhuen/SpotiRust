@@ -1,0 +1,8 @@
+[package]
+name = "spotirust-queue"
+version = "0.1.0"
+edition = "2021"
+description = "Spotifast-compliant two-tier Smart Queue with optimistic sequence guards and atomic snapshot persistence"
+
+[dependencies]
+spotirust-core = { path = "../spotirust-core" }
