@@ -1002,6 +1002,7 @@ impl AppWorker {
                             let _ = config.save(&path);
                         }
                         WorkerCmd::DeleteFiles(paths) => {
+                            worker_paginator.cancel();
                             for path in paths {
                                 let _ = std::fs::remove_file(path);
                             }
@@ -2196,8 +2197,9 @@ fn sync_ui_queue_from_smart_queue(
 /// Resolves a `Track` from currently loaded UI lists by Spotify URI, falling back to a minimal
 /// `Track` constructed from the URI so manual queueing always works even for uncached tracks.
 fn find_track_by_uri(ui: &UiState, uri: &str) -> Track {
-    let search_slices: [&[Track]; 5] = [
+    let search_slices: [&[Track]; 6] = [
         &ui.collection_detail.tracks,
+        &ui.artist_detail.page.top_tracks,
         &ui.liked_tracks,
         &ui.radio.tracks,
         &ui.search_results.tracks,
@@ -3590,7 +3592,42 @@ pub fn run_tv_app() -> Result<()> {
                             UiAction::StartRadio(uri) => {
                                 pending_autoplay_radio = false;
                                 ui.navigate(ScreenId::Radio);
-                                let seed_track = if !uri.is_empty() {
+                                let seed_track = if let Some(artist_id) = uri.strip_prefix("spotify:artist:") {
+                                    let (artist_name, artist_img) = if ui.artist_detail.artist_id == artist_id {
+                                        let name = ui.artist_detail.page.artist.name.clone();
+                                        let img = ui
+                                            .artist_detail
+                                            .page
+                                            .artist
+                                            .best_image_url()
+                                            .map(|s| s.to_string())
+                                            .unwrap_or_default();
+                                        (name, img)
+                                    } else {
+                                        (String::new(), String::new())
+                                    };
+                                    let mut album = AlbumSummary::default();
+                                    if !artist_img.is_empty() {
+                                        album.images.push(ImageRef {
+                                            url: artist_img,
+                                            width: 300,
+                                            height: 300,
+                                        });
+                                    }
+                                    Some(Track {
+                                        id: artist_id.to_string(),
+                                        uri: uri.clone(),
+                                        name: artist_name.clone(),
+                                        artists: vec![ArtistSummary {
+                                            id: artist_id.to_string(),
+                                            name: artist_name,
+                                            uri: uri.clone(),
+                                        }],
+                                        album,
+                                        is_playable: true,
+                                        ..Track::default()
+                                    })
+                                } else if !uri.is_empty() {
                                     Some(find_track_by_uri(&ui, &uri))
                                 } else {
                                     ui.playback.track.clone()
@@ -3770,6 +3807,7 @@ pub fn run_tv_app() -> Result<()> {
                             }
                             UiAction::Logout => {
                                 tv_log::log_line("ACTION", "Logout");
+                                active_pagination_uri = None;
                                 tokens.sign_out();
                                 config.access_token = None;
                                 config.refresh_token = None;
@@ -4744,6 +4782,18 @@ pub fn run_tv_app() -> Result<()> {
                     }
                 }
                 WorkerEvent::ArtistPageLoaded(mut page) => {
+                    tv_log::log_line(
+                        "API",
+                        &format!(
+                            "ArtistPageLoaded id={} name={} tracks={} albums={} singles={} related={}",
+                            page.artist.id,
+                            page.artist.name,
+                            page.top_tracks.len(),
+                            page.albums.len(),
+                            page.singles.len(),
+                            page.related_artists.len()
+                        ),
+                    );
                     if let Some(url) = page.artist.best_image_url() {
                         register_and_enqueue_art(&surface, &img_pool, &mut artwork_urls, url);
                     }
@@ -4955,6 +5005,11 @@ pub fn run_tv_app() -> Result<()> {
                     ui.set_status(msg, t_ms, 6_000);
                 }
                 WorkerEvent::ApiError(failure) => {
+                    if ui.screen == ScreenId::Login
+                        && matches!(failure, ApiFailure::Unauthorized(_))
+                    {
+                        continue;
+                    }
                     let (need_pairing, need_devices) =
                         apply_api_failure(failure, &mut ui, &tokens, t_ms);
                     if need_pairing {

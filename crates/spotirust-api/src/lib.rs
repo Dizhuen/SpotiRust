@@ -2160,7 +2160,86 @@ impl<T: HttpTransport> SpotifyApi<T> {
     // Track Radio (with automatic 404/403 fallback & fatal error propagation)
     // ========================================================================
 
+    pub fn get_track(&self, track_id: &str) -> Result<Track> {
+        let id = track_id.trim();
+        if id.is_empty() {
+            return Err(Error::InvalidInput("Track ID is empty".into()));
+        }
+        let path = format!("/tracks/{}", url_encode(id));
+        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        parser::parse_track(&json)
+            .ok_or_else(|| Error::Decode("Invalid track payload".into()))
+    }
+
+    pub fn fetch_artist_radio(
+        &self,
+        artist_id: &str,
+        artist_name: &str,
+        image_url: &str,
+    ) -> Result<RadioStation> {
+        let id = artist_id.trim();
+        if id.is_empty() {
+            return Err(Error::InvalidInput("Seed artist ID is empty".into()));
+        }
+        let mut resolved_name = artist_name.trim().to_string();
+        let mut resolved_img = image_url.trim().to_string();
+        if resolved_name.is_empty() || resolved_img.is_empty() {
+            if let Ok(profile) = self.get_artist(id) {
+                if resolved_name.is_empty() && !profile.name.is_empty() {
+                    resolved_name = profile.name.clone();
+                }
+                if resolved_img.is_empty() {
+                    if let Some(u) = profile.best_image_url() {
+                        resolved_img = u.to_string();
+                    }
+                }
+            }
+        }
+        let path = format!(
+            "/recommendations?seed_artists={}&limit=30",
+            url_encode(id)
+        );
+        let tracks = match self.request_json(HttpMethod::Get, &path, None) {
+            Ok(json) => parse_tracks_array(json.get("tracks")),
+            Err(Error::HttpStatus { status, .. }) if status == 404 || status == 403 => {
+                self.fetch_artist_radio_fallback(id, None)?
+            }
+            Err(e) => return Err(e),
+        };
+        let title = if resolved_name.is_empty() {
+            "Artist Radio".to_string()
+        } else {
+            format!("{} Radio", resolved_name)
+        };
+        Ok(RadioStation {
+            seed_uri: format!("spotify:artist:{}", id),
+            title,
+            subtitle: resolved_name,
+            image_url: resolved_img,
+            tracks,
+        })
+    }
+
     pub fn fetch_track_radio(&self, seed_track: &Track) -> Result<RadioStation> {
+        if seed_track.uri.starts_with("spotify:artist:") {
+            let artist_id = seed_track
+                .uri
+                .rsplit(':')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&seed_track.id);
+            let artist_name = if !seed_track.name.is_empty() {
+                seed_track.name.as_str()
+            } else {
+                seed_track
+                    .artists
+                    .first()
+                    .map(|a| a.name.as_str())
+                    .unwrap_or("")
+            };
+            let image_url = seed_track.album.best_image_url().unwrap_or("");
+            return self.fetch_artist_radio(artist_id, artist_name, image_url);
+        }
         if seed_track.id.trim().is_empty() {
             return Err(Error::InvalidInput("Seed track ID is empty".into()));
         }
@@ -2168,21 +2247,48 @@ impl<T: HttpTransport> SpotifyApi<T> {
             "/recommendations?seed_tracks={}&limit=30",
             url_encode(&seed_track.id)
         );
+        let mut resolved_track: Option<Track> = None;
         let tracks = match self.request_json(HttpMethod::Get, &path, None) {
             Ok(json) => parse_tracks_array(json.get("tracks")),
             Err(Error::HttpStatus { status, .. }) if status == 404 || status == 403 => {
-                self.fetch_track_radio_fallback(seed_track)?
+                let effective = if seed_track
+                    .artists
+                    .first()
+                    .map(|a| !a.id.is_empty())
+                    .unwrap_or(false)
+                {
+                    seed_track
+                } else {
+                    match self.get_track(&seed_track.id) {
+                        Ok(full) => {
+                            resolved_track = Some(full);
+                            resolved_track.as_ref().unwrap()
+                        }
+                        Err(e @ Error::SignInExpired)
+                        | Err(e @ Error::QuotaExhausted)
+                        | Err(e @ Error::RateLimited { .. }) => return Err(e),
+                        Err(_) => seed_track,
+                    }
+                };
+                self.fetch_track_radio_fallback(effective)?
             }
             Err(e) => return Err(e),
         };
 
+        let meta = resolved_track.as_ref().unwrap_or(seed_track);
+        let title_name = if !meta.name.is_empty() {
+            meta.name.as_str()
+        } else {
+            seed_track.name.as_str()
+        };
         Ok(RadioStation {
             seed_uri: seed_track.uri.clone(),
-            title: format!("{} Radio", seed_track.name),
-            subtitle: seed_track.artists_display(),
-            image_url: seed_track
+            title: format!("{} Radio", title_name),
+            subtitle: meta.artists_display(),
+            image_url: meta
                 .album
                 .best_image_url()
+                .or_else(|| seed_track.album.best_image_url())
                 .unwrap_or("")
                 .to_string(),
             tracks,
@@ -2198,19 +2304,26 @@ impl<T: HttpTransport> SpotifyApi<T> {
                 ));
             }
         };
+        self.fetch_artist_radio_fallback(artist_id, Some(seed_track.id.as_str()))
+    }
 
+    fn fetch_artist_radio_fallback(
+        &self,
+        artist_id: &str,
+        exclude_track_id: Option<&str>,
+    ) -> Result<Vec<Track>> {
         let mut seen: HashSet<String> = HashSet::new();
-        seen.insert(seed_track.id.clone());
+        if let Some(ex) = exclude_track_id {
+            if !ex.is_empty() {
+                seen.insert(ex.to_string());
+            }
+        }
         let mut combined: Vec<Track> = Vec::new();
 
-        // 1. Seed artist's top tracks (propagate SignInExpired / QuotaExhausted / RateLimited)
-        let top_path = format!(
-            "/artists/{}/top-tracks?market=from_token",
-            url_encode(artist_id)
-        );
-        match self.request_json(HttpMethod::Get, &top_path, None) {
-            Ok(json) => {
-                for t in parse_tracks_array(json.get("tracks")) {
+        // 1. Seed artist's top tracks (uses market=from_token with no-market 400 fallback)
+        match self.get_artist_top_tracks(artist_id) {
+            Ok(tracks) => {
+                for t in tracks {
                     if !t.id.is_empty() && seen.insert(t.id.clone()) {
                         combined.push(t);
                     }
@@ -2234,13 +2347,9 @@ impl<T: HttpTransport> SpotifyApi<T> {
                     if rel_artist.id.is_empty() {
                         continue;
                     }
-                    let r_top = format!(
-                        "/artists/{}/top-tracks?market=from_token",
-                        url_encode(&rel_artist.id)
-                    );
-                    match self.request_json(HttpMethod::Get, &r_top, None) {
-                        Ok(r_json) => {
-                            for t in parse_tracks_array(r_json.get("tracks")) {
+                    match self.get_artist_top_tracks(&rel_artist.id) {
+                        Ok(r_tracks) => {
+                            for t in r_tracks {
                                 if combined.len() >= 30 {
                                     break;
                                 }
@@ -4212,5 +4321,66 @@ mod tests {
         assert!(reqs[1].url.ends_with("/playlists/pl_123/tracks"));
         let rm_body = String::from_utf8(reqs[1].body.clone().unwrap_or_default()).unwrap();
         assert_eq!(rm_body, r#"{"tracks":[{"uri":"spotify:track:abc"}]}"#);
+    }
+
+    #[test]
+    fn artist_radio_and_bare_track_radio_resolve_without_seed_artist_error() {
+        let transport = SequenceTransport::new(vec![
+            // Artist radio: /recommendations -> 404, /artists/art5/top-tracks -> 200, /artists/art5/related-artists -> 404
+            resp(404, vec![], "{}"),
+            resp(
+                200,
+                vec![],
+                r#"{"tracks":[{"id":"t1","uri":"spotify:track:t1","name":"Top One","duration_ms":180000,"artists":[{"id":"art5","name":"5opka"}],"album":{"id":"al1","name":"Al1","images":[{"url":"https://i.scdn.co/a1","width":300,"height":300}]}}]}"#,
+            ),
+            resp(404, vec![], "{}"),
+            // Bare track radio: /recommendations -> 404, /tracks/t_bare -> 200, /artists/art5/top-tracks -> 200, /artists/art5/related-artists -> 404
+            resp(404, vec![], "{}"),
+            resp(
+                200,
+                vec![],
+                r#"{"id":"t_bare","uri":"spotify:track:t_bare","name":"Bare Track","duration_ms":200000,"artists":[{"id":"art5","name":"5opka"}],"album":{"id":"al1","name":"Al1","images":[]}}"#,
+            ),
+            resp(
+                200,
+                vec![],
+                r#"{"tracks":[{"id":"t1","uri":"spotify:track:t1","name":"Top One","duration_ms":180000,"artists":[{"id":"art5","name":"5opka"}],"album":{"id":"al1","name":"Al1","images":[]}}]}"#,
+            ),
+            resp(404, vec![], "{}"),
+        ]);
+
+        let api = SpotifyApi::new(transport, valid_token_manager("TOK"));
+
+        let mut ar_album = AlbumSummary::default();
+        ar_album.images.push(spotirust_core::models::ImageRef {
+            url: "https://i.scdn.co/art5".into(),
+            width: 300,
+            height: 300,
+        });
+        let artist_seed = Track {
+            id: "art5".into(),
+            uri: "spotify:artist:art5".into(),
+            name: "5opka".into(),
+            album: ar_album,
+            ..Track::default()
+        };
+        let ar_station = api
+            .fetch_track_radio(&artist_seed)
+            .expect("artist radio should succeed via fallback");
+        assert_eq!(ar_station.title, "5opka Radio");
+        assert_eq!(ar_station.tracks.len(), 1);
+        assert_eq!(ar_station.tracks[0].id, "t1");
+
+        let bare_seed = Track {
+            id: "t_bare".into(),
+            uri: "spotify:track:t_bare".into(),
+            ..Track::default()
+        };
+        let tr_station = api
+            .fetch_track_radio(&bare_seed)
+            .expect("bare track radio should resolve artist via GET /tracks/{id}");
+        assert_eq!(tr_station.title, "Bare Track Radio");
+        assert_eq!(tr_station.tracks.len(), 1);
+        assert_eq!(tr_station.tracks[0].id, "t1");
     }
 }
