@@ -982,10 +982,14 @@ mod imp {
                 spirc.load(LoadRequest::from_tracks(valid_uris, opts))
             }
             NativeCmd::QueueUri(uri) => match SpotifyUri::from_uri(&uri) {
-                Ok(parsed) => {
+                Ok(_) => {
                     tv_log::log_line("NATIVE", &format!("QueueUri uri={}", uri));
+                    let opts = LoadRequestOptions {
+                        start_playing: true,
+                        ..LoadRequestOptions::default()
+                    };
                     let _ = spirc.activate();
-                    spirc.add_to_queue(parsed)
+                    spirc.load(LoadRequest::from_tracks(vec![uri], opts))
                 }
                 Err(err) => {
                     let msg = format!("Invalid Spotify URI '{}': {}", uri, err);
