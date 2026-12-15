@@ -750,6 +750,7 @@ enum WorkerCmd {
 enum ApiFailure {
     Unauthorized(String),
     RateLimited { retry_after_secs: u64 },
+    QuotaExhausted,
     Network(String),
     NoActiveDevice,
     Other(String),
@@ -763,9 +764,7 @@ fn classify_api_error(err: &Error) -> ApiFailure {
         Error::RateLimited { retry_after_secs } => ApiFailure::RateLimited {
             retry_after_secs: (*retry_after_secs).max(1),
         },
-        Error::QuotaExhausted => ApiFailure::RateLimited {
-            retry_after_secs: 30,
-        },
+        Error::QuotaExhausted => ApiFailure::QuotaExhausted,
         Error::Network(msg) => ApiFailure::Network(msg.clone()),
         Error::HttpStatus { status: 404, body }
             if body.is_empty()
@@ -1029,22 +1028,40 @@ impl AppWorker {
                         WorkerCmd::FetchHomeAndProfile => {
                             if let Some(ref api) = api {
                                 // 1. Instant cold-start hydration from verified account-scoped disk cache (<5 ms).
+                                let mut hydrated_me = false;
+                                let mut hydrated_home = false;
                                 if let Some(ref aid) = last_account_id {
                                     if let Some(cached_me) = api.load_cached_profile(aid) {
+                                        hydrated_me = true;
                                         send_worker_event(
                                             &ev_tx,
                                             WorkerEvent::ProfileLoaded(cached_me),
                                         );
                                     }
                                     if let Some(cached_home) = api.load_cached_home_feed(aid) {
+                                        hydrated_home = true;
                                         send_worker_event(
                                             &ev_tx,
                                             WorkerEvent::HomeLoaded(cached_home),
                                         );
                                     }
                                 }
+                                // Spotifast-aligned 15-min cache freshness: skip Web API calls when cache is fresh.
+                                let fresh_secs = spotirust_api::account_cache::ACCOUNT_CACHE_FRESH_SECS;
+                                if hydrated_me
+                                    && hydrated_home
+                                    && api.is_profile_cache_fresh(fresh_secs)
+                                    && api.is_home_cache_fresh(fresh_secs)
+                                {
+                                    tv_log::log_line(
+                                        "API",
+                                        "Hydrated fresh profile & home from cache (0 Web API calls)",
+                                    );
+                                    continue;
+                                }
                                 // 2. Refresh profile & home feed from Spotify and atomically update disk cache.
                                 tv_log::log_line("API", "Fetching user profile & home feed");
+                                let mut abort_home = false;
                                 match api.get_me() {
                                     Ok(me) => {
                                         if !me.id.is_empty() {
@@ -1064,9 +1081,20 @@ impl AppWorker {
                                         );
                                         send_worker_event(&ev_tx, WorkerEvent::ProfileLoaded(me));
                                     }
-                                    Err(e) => report_api_err(&ev_tx, e),
+                                    Err(e) => {
+                                        abort_home = matches!(
+                                            e,
+                                            Error::QuotaExhausted
+                                                | Error::RateLimited { .. }
+                                                | Error::SignInExpired
+                                        );
+                                        report_api_err(&ev_tx, e);
+                                    }
                                 }
-                                match api.fetch_home_feed_force(true) {
+                                if abort_home {
+                                    continue;
+                                }
+                                match api.fetch_home_feed() {
                                     Ok(home) => {
                                         tv_log::log_line(
                                             "API",
@@ -1098,6 +1126,7 @@ impl AppWorker {
                         WorkerCmd::FetchLibrary => {
                             if let Some(ref api) = api {
                                 // 1. Instant hydration from disk cache if available for the active account.
+                                let mut hydrated_library = false;
                                 if let Some(ref aid) = last_account_id {
                                     let c_liked = api.load_cached_liked_tracks(aid);
                                     let c_playlists = api.load_cached_playlists(aid);
@@ -1110,6 +1139,7 @@ impl AppWorker {
                                         || c_artists.is_some()
                                         || c_shows.is_some()
                                     {
+                                        hydrated_library = true;
                                         send_worker_event(
                                             &ev_tx,
                                             WorkerEvent::LibraryLoaded {
@@ -1123,28 +1153,93 @@ impl AppWorker {
                                         );
                                     }
                                 }
-                                // 2. Fetch fresh library pages and persist to disk cache.
+                                // Spotifast-aligned 15-min freshness TTL: avoid 5 Web API calls when cache is fresh.
+                                let fresh_secs = spotirust_api::account_cache::ACCOUNT_CACHE_FRESH_SECS;
+                                if hydrated_library && api.is_library_cache_fresh(fresh_secs) {
+                                    tv_log::log_line(
+                                        "API",
+                                        "Hydrated fresh library from cache (0 Web API calls)",
+                                    );
+                                    continue;
+                                }
+                                // 2. Fetch fresh library pages; abort immediately on QuotaExhausted/429
+                                // without firing remaining requests or wiping cached UI lists.
                                 let liked = match api.fetch_liked_songs(50, 0) {
                                     Ok(p) => p.items,
                                     Err(e) => {
+                                        let fatal = matches!(
+                                            e,
+                                            Error::QuotaExhausted
+                                                | Error::RateLimited { .. }
+                                                | Error::SignInExpired
+                                        );
                                         report_api_err(&ev_tx, e);
+                                        if fatal {
+                                            continue;
+                                        }
                                         Vec::new()
                                     }
                                 };
-                                let playlists = api
-                                    .fetch_playlists(50, 0)
-                                    .map(|p| p.items)
-                                    .unwrap_or_default();
-                                let albums = api
-                                    .fetch_saved_albums(50, 0)
-                                    .map(|p| p.items)
-                                    .unwrap_or_default();
-                                let artists =
-                                    api.fetch_followed_artists(50).unwrap_or_default();
-                                let shows = api
-                                    .fetch_saved_shows(50, 0)
-                                    .map(|p| p.items)
-                                    .unwrap_or_default();
+                                let playlists = match api.fetch_playlists(50, 0) {
+                                    Ok(p) => p.items,
+                                    Err(e)
+                                        if matches!(
+                                            e,
+                                            Error::QuotaExhausted
+                                                | Error::RateLimited { .. }
+                                                | Error::SignInExpired
+                                        ) =>
+                                    {
+                                        report_api_err(&ev_tx, e);
+                                        continue;
+                                    }
+                                    Err(_) => Vec::new(),
+                                };
+                                let albums = match api.fetch_saved_albums(50, 0) {
+                                    Ok(p) => p.items,
+                                    Err(e)
+                                        if matches!(
+                                            e,
+                                            Error::QuotaExhausted
+                                                | Error::RateLimited { .. }
+                                                | Error::SignInExpired
+                                        ) =>
+                                    {
+                                        report_api_err(&ev_tx, e);
+                                        continue;
+                                    }
+                                    Err(_) => Vec::new(),
+                                };
+                                let artists = match api.fetch_followed_artists(50) {
+                                    Ok(v) => v,
+                                    Err(e)
+                                        if matches!(
+                                            e,
+                                            Error::QuotaExhausted
+                                                | Error::RateLimited { .. }
+                                                | Error::SignInExpired
+                                        ) =>
+                                    {
+                                        report_api_err(&ev_tx, e);
+                                        continue;
+                                    }
+                                    Err(_) => Vec::new(),
+                                };
+                                let shows = match api.fetch_saved_shows(50, 0) {
+                                    Ok(p) => p.items,
+                                    Err(e)
+                                        if matches!(
+                                            e,
+                                            Error::QuotaExhausted
+                                                | Error::RateLimited { .. }
+                                                | Error::SignInExpired
+                                        ) =>
+                                    {
+                                        report_api_err(&ev_tx, e);
+                                        continue;
+                                    }
+                                    Err(_) => Vec::new(),
+                                };
                                 if let Some(ref aid) = last_account_id {
                                     if !liked.is_empty() {
                                         api.save_cached_liked_tracks(aid, &liked);
@@ -1189,6 +1284,35 @@ impl AppWorker {
                             if let Some(ref api) = api {
                                 if worker_collection_gen.load(Ordering::Acquire) != req_gen {
                                     continue;
+                                }
+                                let fresh_secs = spotirust_api::account_cache::ACCOUNT_CACHE_FRESH_SECS;
+                                if uri == "spotify:collection:tracks" && api.is_liked_cache_fresh(fresh_secs) {
+                                    if let Some(ref aid) = last_account_id {
+                                        if let Some(cached) = api.load_cached_liked_tracks(aid) {
+                                            if !cached.is_empty() {
+                                                let total = cached.len();
+                                                tv_log::log_line(
+                                                    "API",
+                                                    &format!(
+                                                        "Hydrated fresh Liked Songs from cache ({} tracks, 0 Web API calls)",
+                                                        total
+                                                    ),
+                                                );
+                                                send_worker_event(
+                                                    &ev_tx,
+                                                    WorkerEvent::CollectionTracksLoaded {
+                                                        uri,
+                                                        req_gen,
+                                                        tracks: cached,
+                                                        total,
+                                                        append: false,
+                                                        has_more: false,
+                                                    },
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                    }
                                 }
                                 tv_log::log_line(
                                     "API",
@@ -2066,6 +2190,19 @@ fn apply_api_failure(
             ui.set_status(format!("Spotify API rate-limited ({}s)", retry_after_secs), now_ms, retry_after_secs.saturating_mul(1_000));
             (false, false)
         }
+        ApiFailure::QuotaExhausted => {
+            ui.set_rate_limit(now_ms.saturating_add(60_000));
+            let msg = match ui.ui_lang {
+                spotirust_core::i18n::Lang::Ru => {
+                    "Квота Spotify Web API исчерпана — используется кэш и сессия ТВ"
+                }
+                spotirust_core::i18n::Lang::En => {
+                    "Spotify Web API quota exhausted — using local cache & TV session"
+                }
+            };
+            ui.set_status(msg, now_ms, 8_000);
+            (false, false)
+        }
         ApiFailure::Network(_) => {
             ui.set_offline(true);
             ui.set_status("Offline — check TV network connection", now_ms, 5_000);
@@ -2661,7 +2798,17 @@ pub fn run_tv_app() -> Result<()> {
                                 }
                                 let req_gen = worker.next_collection_gen();
                                 active_pagination_uri = Some(uri.clone());
-                                worker.send(WorkerCmd::FetchCollectionTracks { uri, req_gen });
+                                let is_session_col = uri.starts_with("spotify:album:")
+                                    || uri.starts_with("spotify:playlist:");
+                                if native_connected && is_session_col {
+                                    if let Some(ref np) = native_player {
+                                        np.send(NativeCmd::SessionFetchCollection { uri, req_gen });
+                                    } else {
+                                        worker.send(WorkerCmd::FetchCollectionTracks { uri, req_gen });
+                                    }
+                                } else {
+                                    worker.send(WorkerCmd::FetchCollectionTracks { uri, req_gen });
+                                }
                             }
                             UiAction::PlayCollectionShuffled(uri) => {
                                 tv_log::log_line(
@@ -2786,7 +2933,15 @@ pub fn run_tv_app() -> Result<()> {
                                 );
                                 ui.open_artist(artist_id.clone(), name, image_url);
                                 if !artist_id.is_empty() {
-                                    worker.send(WorkerCmd::FetchArtistPage(artist_id));
+                                    if native_connected {
+                                        if let Some(ref np) = native_player {
+                                            np.send(NativeCmd::SessionFetchArtistPage(artist_id));
+                                        } else {
+                                            worker.send(WorkerCmd::FetchArtistPage(artist_id));
+                                        }
+                                    } else {
+                                        worker.send(WorkerCmd::FetchArtistPage(artist_id));
+                                    }
                                 }
                             }
                             UiAction::ToggleFollowArtist {
@@ -3640,10 +3795,24 @@ pub fn run_tv_app() -> Result<()> {
                                     last_radio_seed = effective_seed;
                                     radio_fetch_sent_this_batch = true;
                                     ui.radio.tracks.clear();
-                                    worker.send(WorkerCmd::FetchRadio {
-                                        seed_uri: uri,
-                                        fallback_track: seed_track,
-                                    });
+                                    if native_connected
+                                        && (uri.starts_with("spotify:artist:")
+                                            || uri.starts_with("spotify:track:"))
+                                    {
+                                        if let Some(ref np) = native_player {
+                                            np.send(NativeCmd::SessionFetchRadio(uri));
+                                        } else {
+                                            worker.send(WorkerCmd::FetchRadio {
+                                                seed_uri: uri,
+                                                fallback_track: seed_track,
+                                            });
+                                        }
+                                    } else {
+                                        worker.send(WorkerCmd::FetchRadio {
+                                            seed_uri: uri,
+                                            fallback_track: seed_track,
+                                        });
+                                    }
                                 }
                             }
                             UiAction::TransferDevice(dev_id) => {
@@ -4096,8 +4265,10 @@ pub fn run_tv_app() -> Result<()> {
                                 },
                             );
                         }
-                        worker.send(WorkerCmd::FetchDevices);
-                        worker.send(WorkerCmd::PollPlayback);
+                        if !native_connected {
+                            worker.send(WorkerCmd::FetchDevices);
+                            worker.send(WorkerCmd::PollPlayback);
+                        }
                     }
                     ConnectEvent::UsersReset => {
                         for d in &mut ui.devices {
@@ -4362,6 +4533,102 @@ pub fn run_tv_app() -> Result<()> {
                         if let Some(ref mut dev) = ui.playback.device {
                             dev.volume_percent = vol;
                         }
+                    }
+                    NativeEvent::SessionArtistPageLoaded(page_box) => {
+                        let mut page = *page_box;
+                        if let Some(url) = page.artist.best_image_url() {
+                            register_and_enqueue_art(&surface, &img_pool, &mut artwork_urls, url);
+                        }
+                        for tr in &mut page.top_tracks {
+                            if liked_track_ids.contains(&tr.id)
+                                || ui.liked_tracks.iter().any(|lt| lt.id == tr.id)
+                            {
+                                tr.liked = true;
+                            }
+                            if let Some(url) = tr.album.best_image_url() {
+                                register_and_enqueue_art(&surface, &img_pool, &mut artwork_urls, url);
+                            }
+                        }
+                        for al in page
+                            .albums
+                            .iter()
+                            .chain(page.singles.iter())
+                            .chain(page.appears_on.iter())
+                        {
+                            if let Some(url) = al.best_image_url() {
+                                register_and_enqueue_art(&surface, &img_pool, &mut artwork_urls, url);
+                            }
+                        }
+                        for rel in &page.related_artists {
+                            if let Some(url) = rel.best_image_url() {
+                                register_and_enqueue_art(&surface, &img_pool, &mut artwork_urls, url);
+                            }
+                        }
+                        ui.set_artist_page(page);
+                    }
+                    NativeEvent::SessionArtistPageFallback(artist_id) => {
+                        if ui.artist_detail.artist_id == artist_id {
+                            worker.send(WorkerCmd::FetchArtistPage(artist_id));
+                        }
+                    }
+                    NativeEvent::SessionCollectionLoaded {
+                        uri,
+                        req_gen,
+                        mut tracks,
+                        total,
+                    } => {
+                        if req_gen == worker.current_collection_gen() {
+                            for tr in &mut tracks {
+                                if liked_track_ids.contains(&tr.id)
+                                    || ui.liked_tracks.iter().any(|lt| lt.id == tr.id)
+                                {
+                                    tr.liked = true;
+                                }
+                                if let Some(url) = tr.album.best_image_url() {
+                                    register_and_enqueue_art(&surface, &img_pool, &mut artwork_urls, url);
+                                }
+                            }
+                            if active_pagination_uri.as_deref() == Some(uri.as_str()) {
+                                active_pagination_uri = None;
+                            }
+                            ui.set_collection_tracks(&uri, tracks);
+                            if total > ui.collection_detail.tracks.len() {
+                                ui.collection_total = total;
+                            }
+                        }
+                    }
+                    NativeEvent::SessionCollectionFallback { uri, req_gen } => {
+                        if req_gen == worker.current_collection_gen() {
+                            worker.send(WorkerCmd::FetchCollectionTracks { uri, req_gen });
+                        }
+                    }
+                    NativeEvent::SessionRadioLoaded(radio_box) => {
+                        let mut radio = *radio_box;
+                        if !radio.image_url.is_empty() {
+                            register_and_enqueue_art(&surface, &img_pool, &mut artwork_urls, &radio.image_url);
+                        }
+                        for tr in &mut radio.tracks {
+                            if liked_track_ids.contains(&tr.id)
+                                || ui.liked_tracks.iter().any(|lt| lt.id == tr.id)
+                            {
+                                tr.liked = true;
+                            }
+                            if let Some(url) = tr.album.best_image_url() {
+                                register_and_enqueue_art(&surface, &img_pool, &mut artwork_urls, url);
+                            }
+                        }
+                        ui.radio = radio;
+                    }
+                    NativeEvent::SessionRadioFallback(seed_uri) => {
+                        let seed_track = if !seed_uri.is_empty() {
+                            Some(find_track_by_uri(&ui, &seed_uri))
+                        } else {
+                            ui.playback.track.clone()
+                        };
+                        worker.send(WorkerCmd::FetchRadio {
+                            seed_uri,
+                            fallback_track: seed_track,
+                        });
                     }
                     NativeEvent::Error(msg) => {
                         tv_log::log_line("NATIVE", &format!("Error: {}", msg));
@@ -5115,9 +5382,16 @@ pub fn run_tv_app() -> Result<()> {
         if ui.clear_expired_status_changed(t_ms) {
             dirty = true;
         }
+        let remote_device_active = ui
+            .playback
+            .device
+            .as_ref()
+            .map(|d| !d.is_local_tv)
+            .unwrap_or(false);
         if scheduler.should_poll(frame_start)
             && tokens.current_token().is_some()
             && t_ms >= ui.rate_limit_until_ms
+            && (!native_connected || remote_device_active)
         {
             worker.send(WorkerCmd::PollPlayback);
         }

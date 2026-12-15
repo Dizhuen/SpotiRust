@@ -4,6 +4,7 @@ mod app;
 mod native_player;
 #[allow(dead_code)]
 mod paginator;
+mod session_reads;
 mod tv_log;
 
 use std::path::PathBuf;

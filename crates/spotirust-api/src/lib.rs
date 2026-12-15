@@ -272,6 +272,56 @@ impl<'a> Drop for HomeInFlightGuard<'a> {
 }
 
 /// Authenticated Spotify Web API client parameterized over any [`HttpTransport`].
+const MAX_IN_FLIGHT_REQUESTS: usize = 4;
+const QUOTA_COOLDOWN_SECS: u64 = 60;
+const ARTIST_PAGE_CACHE_CAP: usize = 16;
+const ARTIST_PAGE_TTL_SECS: u64 = 15 * 60;
+
+/// Spotifast-aligned concurrency limiter capping simultaneous Spotify Web API requests.
+struct InFlightLimiter {
+    active: Mutex<usize>,
+    cvar: Condvar,
+    max: usize,
+}
+
+impl InFlightLimiter {
+    fn new(max: usize) -> Self {
+        Self {
+            active: Mutex::new(0),
+            cvar: Condvar::new(),
+            max: max.max(1),
+        }
+    }
+
+    fn acquire(&self) -> InFlightPermit<'_> {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard >= self.max {
+            guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        *guard += 1;
+        InFlightPermit { limiter: self }
+    }
+}
+
+struct InFlightPermit<'a> {
+    limiter: &'a InFlightLimiter,
+}
+
+impl<'a> Drop for InFlightPermit<'a> {
+    fn drop(&mut self) {
+        let mut guard = self.limiter.active.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_sub(1);
+        self.limiter.cvar.notify_one();
+    }
+}
+
+struct CachedArtistEntry {
+    artist_id: String,
+    generation: u64,
+    fetched_at: Instant,
+    page: ArtistPage,
+}
+
 pub struct SpotifyApi<T: HttpTransport> {
     transport: T,
     tokens: Arc<TokenManager>,
@@ -280,6 +330,9 @@ pub struct SpotifyApi<T: HttpTransport> {
     home_cvar: Condvar,
     cache_dir: Option<PathBuf>,
     cooldown_until: Mutex<Option<Instant>>,
+    quota_cooldown_until: Mutex<Option<Instant>>,
+    in_flight: InFlightLimiter,
+    artist_cache: Mutex<Vec<CachedArtistEntry>>,
     queue_write_lock: Mutex<()>,
     retry_sleep_enabled: bool,
     last_retry_after_secs: AtomicU64,
@@ -299,6 +352,9 @@ impl<T: HttpTransport> SpotifyApi<T> {
             home_cvar: Condvar::new(),
             cache_dir: None,
             cooldown_until: Mutex::new(None),
+            quota_cooldown_until: Mutex::new(None),
+            in_flight: InFlightLimiter::new(MAX_IN_FLIGHT_REQUESTS),
+            artist_cache: Mutex::new(Vec::with_capacity(ARTIST_PAGE_CACHE_CAP)),
             queue_write_lock: Mutex::new(()),
             retry_sleep_enabled: true,
             last_retry_after_secs: AtomicU64::new(0),
@@ -358,6 +414,60 @@ impl<T: HttpTransport> SpotifyApi<T> {
             Some(until) => until > Instant::now(),
             None => false,
         }
+    }
+
+    /// Returns `true` if Spotify Development Mode `QUOTA_EXCEEDED` cooldown is active.
+    pub fn is_quota_exhausted_cooling(&self) -> bool {
+        let guard = self
+            .quota_cooldown_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            Some(until) => until > Instant::now(),
+            None => false,
+        }
+    }
+
+    fn record_quota_exhausted(&self, wait_secs: u64) {
+        let secs = wait_secs.max(QUOTA_COOLDOWN_SECS);
+        let target = Instant::now() + Duration::from_secs(secs);
+        let mut guard = self
+            .quota_cooldown_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            Some(existing) if existing >= target => {}
+            _ => *guard = Some(target),
+        }
+        self.last_retry_after_secs.store(secs, Ordering::SeqCst);
+    }
+
+    pub fn is_home_cache_fresh(&self, max_age_secs: u64) -> bool {
+        self.cache_dir
+            .as_deref()
+            .map(|d| account_cache::is_home_fresh(d, max_age_secs))
+            .unwrap_or(false)
+    }
+
+    pub fn is_profile_cache_fresh(&self, max_age_secs: u64) -> bool {
+        self.cache_dir
+            .as_deref()
+            .map(|d| account_cache::is_profile_fresh(d, max_age_secs))
+            .unwrap_or(false)
+    }
+
+    pub fn is_library_cache_fresh(&self, max_age_secs: u64) -> bool {
+        self.cache_dir
+            .as_deref()
+            .map(|d| account_cache::is_library_fresh(d, max_age_secs))
+            .unwrap_or(false)
+    }
+
+    pub fn is_liked_cache_fresh(&self, max_age_secs: u64) -> bool {
+        self.cache_dir
+            .as_deref()
+            .map(|d| account_cache::is_liked_fresh(d, max_age_secs))
+            .unwrap_or(false)
     }
 
     fn extend_cooldown(&self, wait: Duration) {
@@ -441,6 +551,10 @@ impl<T: HttpTransport> SpotifyApi<T> {
 
         let (mut token, mut gen) = self.tokens.ensure_valid_token(&self.transport)?;
         let serialized_body: Option<Vec<u8>> = body.map(|v| v.to_json_string().into_bytes());
+        if self.is_quota_exhausted_cooling() {
+            return Err(Error::QuotaExhausted);
+        }
+        let _permit = self.in_flight.acquire();
         let mut auth_retried = false;
         let mut server_retried = false;
         let mut rate_limit_retries: u32 = 0;
@@ -498,6 +612,8 @@ impl<T: HttpTransport> SpotifyApi<T> {
                 let text = resp.as_str().unwrap_or("");
                 let (_, reason) = parser::parse_api_error(text);
                 if reason.as_deref() == Some("QUOTA_EXCEEDED") || text.contains("QUOTA_EXCEEDED") {
+                    let raw_wait = resp.retry_after_secs().unwrap_or(QUOTA_COOLDOWN_SECS);
+                    self.record_quota_exhausted(raw_wait);
                     return Err(Error::QuotaExhausted);
                 }
                 let raw_wait = resp.retry_after_secs().unwrap_or(1);
@@ -1765,17 +1881,35 @@ impl<T: HttpTransport> SpotifyApi<T> {
     }
 
     pub fn set_following_artist(&self, artist_id: &str, follow: bool) -> Result<()> {
-        if follow {
+        let res = if follow {
             self.follow_artists(&[artist_id])
         } else {
             self.unfollow_artists(&[artist_id])
+        };
+        if res.is_ok() {
+            let mut cache = self.artist_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.iter_mut().find(|e| e.artist_id == artist_id) {
+                entry.page.is_following = follow;
+            }
         }
+        res
     }
 
     /// Aggregates a complete [`ArtistPage`] (profile, top tracks, albums/singles/appears_on
     /// split by `album_group` / `album_type` and deduplicated by normalized lowercase name,
-    /// related artists, and follow state).
+    /// related artists, and follow state). Cached in-memory for 15 minutes per account generation.
     pub fn fetch_artist_page(&self, artist_id: &str) -> Result<ArtistPage> {
+        let cur_gen = self.tokens.generation();
+        {
+            let cache = self.artist_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.iter().find(|e| {
+                e.artist_id == artist_id
+                    && e.generation == cur_gen
+                    && e.fetched_at.elapsed().as_secs() < ARTIST_PAGE_TTL_SECS
+            }) {
+                return Ok(entry.page.clone());
+            }
+        }
         let artist = self.get_artist(artist_id)?;
         let top_tracks = self.get_artist_top_tracks(artist_id).unwrap_or_default();
 
@@ -1827,7 +1961,7 @@ impl<T: HttpTransport> SpotifyApi<T> {
         let related_artists = self.get_related_artists(artist_id).unwrap_or_default();
         let is_following = self.is_following_artist(artist_id).unwrap_or(false);
 
-        Ok(ArtistPage {
+        let page = ArtistPage {
             artist,
             top_tracks,
             albums,
@@ -1835,7 +1969,21 @@ impl<T: HttpTransport> SpotifyApi<T> {
             appears_on,
             related_artists,
             is_following,
-        })
+        };
+        {
+            let mut cache = self.artist_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|e| e.artist_id != artist_id && e.generation == cur_gen);
+            if cache.len() >= ARTIST_PAGE_CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push(CachedArtistEntry {
+                artist_id: artist_id.to_string(),
+                generation: cur_gen,
+                fetched_at: Instant::now(),
+                page: page.clone(),
+            });
+        }
+        Ok(page)
     }
 
     // ---- Saved Shows & Episodes (`/me/shows`, `/me/episodes`, `/shows/{id}`) ----
@@ -4382,5 +4530,89 @@ mod tests {
         assert_eq!(tr_station.title, "Bare Track Radio");
         assert_eq!(tr_station.tracks.len(), 1);
         assert_eq!(tr_station.tracks[0].id, "t1");
+    }
+
+    #[test]
+    fn quota_exhausted_triggers_cooldown_and_short_circuits_next_request() {
+        let transport = SequenceTransport::new(vec![resp(
+            429,
+            vec![("Retry-After".into(), "30".into())],
+            r#"{"error":{"status":429,"message":"Too Many Requests","reason":"QUOTA_EXCEEDED"}}"#,
+        )]);
+        let api = SpotifyApi::new(transport, valid_token_manager("TOK"));
+
+        let err1 = api
+            .get_me()
+            .expect_err("first call should hit 429 QUOTA_EXCEEDED");
+        assert!(matches!(err1, Error::QuotaExhausted), "got: {:?}", err1);
+        assert!(api.is_quota_exhausted_cooling());
+        assert_eq!(api.transport().recorded().len(), 1);
+
+        // Second call during cooldown must short-circuit with 0 additional HTTP requests.
+        let err2 = api
+            .get_me()
+            .expect_err("second call should short-circuit");
+        assert!(matches!(err2, Error::QuotaExhausted), "got: {:?}", err2);
+        assert_eq!(api.transport().recorded().len(), 1);
+    }
+
+    #[test]
+    fn account_cache_freshness_helpers_respect_ttl() {
+        let dir = std::env::temp_dir().join(format!(
+            "spotirust_fresh_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let acct = "u1";
+
+        assert!(!account_cache::is_profile_fresh(&dir, 900));
+        assert!(!account_cache::is_home_fresh(&dir, 900));
+        assert!(!account_cache::is_library_fresh(&dir, 900));
+        assert!(!account_cache::is_liked_fresh(&dir, 900));
+
+        account_cache::save_user_profile(
+            &dir,
+            acct,
+            &UserProfile {
+                id: "u1".into(),
+                display_name: "Tester".into(),
+                ..UserProfile::default()
+            },
+        )
+        .unwrap();
+        account_cache::save_home_feed(&dir, acct, &HomeFeed::default()).unwrap();
+        account_cache::save_playlists(
+            &dir,
+            acct,
+            &[PlaylistSummary {
+                id: "p1".into(),
+                uri: "spotify:playlist:p1".into(),
+                name: "Mix".into(),
+                ..PlaylistSummary::default()
+            }],
+        )
+        .unwrap();
+        account_cache::save_liked_tracks(
+            &dir,
+            acct,
+            &[Track {
+                id: "t1".into(),
+                uri: "spotify:track:t1".into(),
+                name: "Track 1".into(),
+                ..Track::default()
+            }],
+        )
+        .unwrap();
+
+        assert!(account_cache::is_profile_fresh(&dir, 900));
+        assert!(account_cache::is_home_fresh(&dir, 900));
+        assert!(account_cache::is_library_fresh(&dir, 900));
+        assert!(account_cache::is_liked_fresh(&dir, 900));
+        assert!(!account_cache::is_home_fresh(&dir, 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

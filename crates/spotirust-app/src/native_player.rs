@@ -9,7 +9,7 @@
 //! provides the exact same public API as a zero-overhead stub with `is_supported() == false`.
 
 use spotirust_core::json::JsonValue;
-use spotirust_core::models::RepeatMode;
+use spotirust_core::models::{ArtistPage, RadioStation, RepeatMode, Track};
 use std::path::Path;
 
 pub const LIBRESPOT_AUTH_CACHE_FILE: &str = "librespot_auth.json";
@@ -33,6 +33,10 @@ pub enum NativeCmd {
     SetCrossfade(u8),
     AuthenticatePlaybackToken(String),
     AuthenticateBlob { username: String, blob: Vec<u8> },
+    /// Zero-quota `librespot` session metadata reads (Spotifast pattern).
+    SessionFetchArtistPage(String),
+    SessionFetchCollection { uri: String, req_gen: u64 },
+    SessionFetchRadio(String),
     Shutdown,
 }
 
@@ -65,6 +69,20 @@ pub enum NativeEvent {
         track_id: String,
     },
     VolumeChanged(u8),
+    SessionArtistPageLoaded(Box<ArtistPage>),
+    SessionArtistPageFallback(String),
+    SessionCollectionLoaded {
+        uri: String,
+        req_gen: u64,
+        tracks: Vec<Track>,
+        total: usize,
+    },
+    SessionCollectionFallback {
+        uri: String,
+        req_gen: u64,
+    },
+    SessionRadioLoaded(Box<RadioStation>),
+    SessionRadioFallback(String),
     Error(String),
 }
 
@@ -1104,7 +1122,7 @@ mod imp {
                             );
                             if let Ok(pair) = Spirc::new(
                                 connect_config,
-                                retry_session,
+                                retry_session.clone(),
                                 creds,
                                 retry_player.clone(),
                                 mixer.clone(),
@@ -1119,6 +1137,7 @@ mod imp {
                                     ),
                                 );
                                 return run_connected_loop(
+                                    retry_session,
                                     pair.0,
                                     pair.1,
                                     retry_player,
@@ -1157,6 +1176,7 @@ mod imp {
         };
 
         run_connected_loop(
+            session,
             spirc,
             spirc_task,
             player,
@@ -1196,6 +1216,7 @@ mod imp {
     }
 
     async fn run_connected_loop<F: std::future::Future<Output = ()>>(
+        session: Session,
         spirc: Spirc,
         spirc_task: F,
         player: std::sync::Arc<Player>,
@@ -1302,6 +1323,107 @@ mod imp {
                                 crossfade.out_gain_permille.store(1000, AtomicOrdering::Relaxed);
                             }
                             tv_log::log_line("NATIVE", &format!("Cmd::SetCrossfade({}s)", clamped));
+                        }
+                        Some(NativeCmd::SessionFetchArtistPage(artist_id)) => {
+                            let sess = session.clone();
+                            let tx = ev_tx.clone();
+                            tokio::spawn(async move {
+                                match crate::session_reads::fetch_artist_page(&sess, &artist_id).await {
+                                    Ok(page) => {
+                                        tv_log::log_line(
+                                            "SESSION",
+                                            &format!(
+                                                "ArtistPageLoaded (0 Web API calls) id={} name={} tracks={} albums={} singles={} related={}",
+                                                page.artist.id,
+                                                page.artist.name,
+                                                page.top_tracks.len(),
+                                                page.albums.len(),
+                                                page.singles.len(),
+                                                page.related_artists.len()
+                                            ),
+                                        );
+                                        send_native_event(&tx, NativeEvent::SessionArtistPageLoaded(Box::new(page)));
+                                    }
+                                    Err(err) => {
+                                        tv_log::log_line(
+                                            "SESSION",
+                                            &format!("ArtistPage fallback id={} ({})", artist_id, err),
+                                        );
+                                        send_native_event(&tx, NativeEvent::SessionArtistPageFallback(artist_id));
+                                    }
+                                }
+                            });
+                        }
+                        Some(NativeCmd::SessionFetchCollection { uri, req_gen }) => {
+                            let sess = session.clone();
+                            let tx = ev_tx.clone();
+                            tokio::spawn(async move {
+                                let res = if let Some(aid) = uri.strip_prefix("spotify:album:") {
+                                    crate::session_reads::fetch_album_tracks(&sess, aid).await
+                                } else if let Some(pid) = uri.strip_prefix("spotify:playlist:") {
+                                    crate::session_reads::fetch_playlist_tracks(&sess, pid).await
+                                } else {
+                                    Err("unsupported session collection uri".into())
+                                };
+                                match res {
+                                    Ok((tracks, total)) => {
+                                        tv_log::log_line(
+                                            "SESSION",
+                                            &format!(
+                                                "CollectionLoaded (0 Web API calls) uri={} tracks={}/{}",
+                                                uri,
+                                                tracks.len(),
+                                                total
+                                            ),
+                                        );
+                                        send_native_event(
+                                            &tx,
+                                            NativeEvent::SessionCollectionLoaded {
+                                                uri,
+                                                req_gen,
+                                                tracks,
+                                                total,
+                                            },
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tv_log::log_line(
+                                            "SESSION",
+                                            &format!("Collection fallback uri={} ({})", uri, err),
+                                        );
+                                        send_native_event(
+                                            &tx,
+                                            NativeEvent::SessionCollectionFallback { uri, req_gen },
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                        Some(NativeCmd::SessionFetchRadio(seed_uri)) => {
+                            let sess = session.clone();
+                            let tx = ev_tx.clone();
+                            tokio::spawn(async move {
+                                match crate::session_reads::fetch_radio(&sess, &seed_uri).await {
+                                    Ok(radio) => {
+                                        tv_log::log_line(
+                                            "SESSION",
+                                            &format!(
+                                                "RadioLoaded (0 Web API calls) seed={} tracks={}",
+                                                seed_uri,
+                                                radio.tracks.len()
+                                            ),
+                                        );
+                                        send_native_event(&tx, NativeEvent::SessionRadioLoaded(Box::new(radio)));
+                                    }
+                                    Err(err) => {
+                                        tv_log::log_line(
+                                            "SESSION",
+                                            &format!("Radio fallback seed={} ({})", seed_uri, err),
+                                        );
+                                        send_native_event(&tx, NativeEvent::SessionRadioFallback(seed_uri));
+                                    }
+                                }
+                            });
                         }
                         Some(cmd) => {
                             dispatch_spirc_command(
@@ -1461,6 +1583,9 @@ mod imp {
             NativeCmd::SetCrossfade(_)
             | NativeCmd::AuthenticatePlaybackToken(_)
             | NativeCmd::AuthenticateBlob { .. }
+            | NativeCmd::SessionFetchArtistPage(_)
+            | NativeCmd::SessionFetchCollection { .. }
+            | NativeCmd::SessionFetchRadio(_)
             | NativeCmd::Shutdown => Ok(()),
         };
 

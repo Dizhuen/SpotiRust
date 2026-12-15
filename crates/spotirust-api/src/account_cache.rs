@@ -19,6 +19,8 @@ use spotirust_core::models::{
 };
 
 pub const ACCOUNT_CACHE_VERSION: u32 = 1;
+/// Spotifast-aligned freshness window (15 minutes) for persisted account snapshots.
+pub const ACCOUNT_CACHE_FRESH_SECS: u64 = 15 * 60;
 const MAX_ACCOUNT_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 
 const HOME_FILE: &str = "home.json";
@@ -233,6 +235,42 @@ pub fn load_liked_tracks(dir: &Path, account_id: &str) -> Option<Vec<Track>> {
         out.push(track_from_json(item)?);
     }
     Some(out)
+}
+
+
+fn is_file_fresh(dir: &Path, filename: &str, max_age_secs: u64) -> bool {
+    let path = dir.join(filename);
+    let Ok(meta) = fs::metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    match modified.elapsed() {
+        Ok(age) => age.as_secs() < max_age_secs,
+        Err(_) => false,
+    }
+}
+
+pub fn is_home_fresh(dir: &Path, max_age_secs: u64) -> bool {
+    is_file_fresh(dir, HOME_FILE, max_age_secs)
+}
+
+pub fn is_profile_fresh(dir: &Path, max_age_secs: u64) -> bool {
+    is_file_fresh(dir, PROFILE_FILE, max_age_secs)
+}
+
+pub fn is_library_fresh(dir: &Path, max_age_secs: u64) -> bool {
+    is_file_fresh(dir, PLAYLISTS_FILE, max_age_secs)
+        || is_file_fresh(dir, LIKED_FILE, max_age_secs)
+        || is_file_fresh(dir, ALBUMS_FILE, max_age_secs)
+}
+
+pub fn is_liked_fresh(dir: &Path, max_age_secs: u64) -> bool {
+    is_file_fresh(dir, LIKED_FILE, max_age_secs)
 }
 
 pub fn clear_account_cache(dir: &Path) {

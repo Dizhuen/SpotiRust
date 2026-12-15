@@ -29,6 +29,9 @@ pub const MAX_PAGINATED_TRACKS: usize = 10_000;
 const PLAYLIST_PAGE_LIMIT: u32 = 100;
 const LIKED_PAGE_LIMIT: u32 = 50;
 const ALBUM_PAGE_LIMIT: u32 = 50;
+#[cfg(not(test))]
+const INTER_PAGE_YIELD: Duration = Duration::from_millis(250);
+#[cfg(test)]
 const INTER_PAGE_YIELD: Duration = Duration::from_millis(10);
 const MAX_BG_RATE_LIMIT_RETRIES: u32 = 3;
 const MAX_BG_RETRY_WAIT_SECS: u64 = 15;
