@@ -1520,6 +1520,24 @@ fn apply_api_failure(
     }
 }
 
+fn is_matching_local_tv(
+    dev: &ConnectDevice,
+    native_device_id: Option<&str>,
+    tv_name: &str,
+) -> bool {
+    if dev.is_local_tv {
+        return true;
+    }
+    if let Some(nid) = native_device_id {
+        if !nid.is_empty() && dev.id == nid {
+            return true;
+        }
+    }
+    !tv_name.is_empty()
+        && dev.name.eq_ignore_ascii_case(tv_name)
+        && dev.kind.eq_ignore_ascii_case("TV")
+}
+
 fn collect_liked_track_uris(ui: &UiState, shuffle: bool, seed: u64) -> Vec<String> {
     let source = if ui.collection_detail.uri == "spotify:collection:tracks"
         && !ui.collection_detail.tracks.is_empty()
@@ -1530,7 +1548,7 @@ fn collect_liked_track_uris(ui: &UiState, shuffle: bool, seed: u64) -> Vec<Strin
     };
     let mut uris: Vec<String> = source
         .iter()
-        .filter(|tr| !tr.uri.is_empty())
+        .filter(|tr| tr.is_playable && tr.uri.starts_with("spotify:track:"))
         .map(|tr| tr.uri.clone())
         .collect();
     if shuffle && uris.len() > 1 {
@@ -1547,6 +1565,16 @@ fn collect_liked_track_uris(ui: &UiState, shuffle: bool, seed: u64) -> Vec<Strin
         }
     }
     uris
+}
+
+fn collect_liked_track_uris_starting_at(ui: &UiState, start_uri: &str) -> Vec<String> {
+    let mut uris = collect_liked_track_uris(ui, false, 0);
+    if let Some(pos) = uris.iter().position(|u| u == start_uri) {
+        uris.rotate_left(pos);
+        uris
+    } else {
+        vec![start_uri.to_string()]
+    }
 }
 
 fn should_route_to_native_player(
@@ -1672,6 +1700,7 @@ pub fn run_tv_app() -> Result<()> {
     tv_log::set_phase(tv_log::PHASE_NATIVE_PLAYER_START);
     let mut native_player: Option<NativePlayerHandle> = None;
     let mut native_connected = false;
+    let mut native_device_id: Option<String> = None;
     if NativePlayerHandle::is_supported() {
         if tokens.current_token().is_some() {
             tv_log::log_line(
@@ -2010,7 +2039,19 @@ pub fn run_tv_app() -> Result<()> {
                                     &ui,
                                 ) {
                                     if let Some(ref np) = native_player {
-                                        np.send(NativeCmd::PlayUri(uri));
+                                        let in_liked = (ui.screen == ScreenId::CollectionDetail
+                                            && ui.collection_detail.uri
+                                                == "spotify:collection:tracks")
+                                            || (ui.screen == ScreenId::Library
+                                                && ui.library_tab
+                                                    == spotirust_ui::LibraryTab::LikedSongs);
+                                        if in_liked && uri.starts_with("spotify:track:") {
+                                            let list =
+                                                collect_liked_track_uris_starting_at(&ui, &uri);
+                                            np.send(NativeCmd::PlayTrackList(list));
+                                        } else {
+                                            np.send(NativeCmd::PlayUri(uri));
+                                        }
                                         ui.playback.is_playing = true;
                                         ui.set_status("Loading on LG TV...", t_ms, 2_500);
                                     }
@@ -2044,7 +2085,39 @@ pub fn run_tv_app() -> Result<()> {
                                 }
                             }
                             UiAction::TransferDevice(dev_id) => {
-                                worker.send(WorkerCmd::TransferDevice(dev_id));
+                                let is_tv = native_device_id.as_deref() == Some(dev_id.as_str())
+                                    || ui
+                                        .devices
+                                        .iter()
+                                        .any(|d| d.id == dev_id && d.is_local_tv);
+                                if is_tv && native_connected {
+                                    let was_remote_playing = ui.playback.is_playing
+                                        && ui
+                                            .playback
+                                            .device
+                                            .as_ref()
+                                            .map(|d| !d.is_local_tv)
+                                            .unwrap_or(false);
+                                    if let Some(ref np) = native_player {
+                                        np.send(NativeCmd::Activate);
+                                    }
+                                    let mut chosen_tv = None;
+                                    for d in &mut ui.devices {
+                                        d.is_active = d.is_local_tv || d.id == dev_id;
+                                        if d.is_active && d.is_local_tv {
+                                            chosen_tv = Some(d.clone());
+                                        }
+                                    }
+                                    if let Some(tv_dev) = chosen_tv {
+                                        ui.playback.device = Some(tv_dev);
+                                    }
+                                    if was_remote_playing {
+                                        worker.send(WorkerCmd::TransferDevice(dev_id));
+                                    }
+                                    ui.set_status("LG TV Audio active", t_ms, 2_500);
+                                } else {
+                                    worker.send(WorkerCmd::TransferDevice(dev_id));
+                                }
                                 scheduler.on_device_switch(frame_start);
                             }
                             UiAction::VolumeDelta(delta) => {
@@ -2163,6 +2236,7 @@ pub fn run_tv_app() -> Result<()> {
                                     config_dir.join(crate::native_player::LIBRESPOT_AUTH_CACHE_FILE),
                                 );
                                 native_connected = false;
+                                native_device_id = None;
                                 ui.connection_status = "Signed out".into();
                                 ui.screen = ScreenId::Login;
                                 ui.focus = UiState::default_focus_for(ScreenId::Login);
@@ -2380,6 +2454,7 @@ pub fn run_tv_app() -> Result<()> {
                         device_name,
                     } => {
                         native_connected = true;
+                        native_device_id = Some(device_id.clone());
                         ui.connection_status = format!("Connected · {}", device_name);
                         tv_log::log_line(
                             "NATIVE",
@@ -2397,14 +2472,13 @@ pub fn run_tv_app() -> Result<()> {
                             volume_percent: ui.playback.volume_percent,
                             is_local_tv: true,
                         };
+                        ui.devices.retain(|d| {
+                            !is_matching_local_tv(d, Some(device_id.as_str()), &device_name)
+                        });
                         for d in &mut ui.devices {
-                            d.is_active = d.is_local_tv || d.id == device_id;
+                            d.is_active = false;
                         }
-                        if let Some(existing) = ui.devices.iter_mut().find(|d| d.is_local_tv) {
-                            *existing = local_dev.clone();
-                        } else {
-                            ui.devices.insert(0, local_dev.clone());
-                        }
+                        ui.devices.insert(0, local_dev.clone());
                         ui.playback.device = Some(local_dev);
                         ui.audio_quality_badge = "Ogg Vorbis 320 kbps · LG TV".into();
                         ui.set_status("LG TV Audio Ready", t_ms, 3_500);
@@ -2551,7 +2625,40 @@ pub fn run_tv_app() -> Result<()> {
                     }
                     ui.home = h;
                 }
-                WorkerEvent::DevicesLoaded(devs) => {
+                WorkerEvent::DevicesLoaded(mut devs) => {
+                    let mut found_local = None;
+                    for (idx, d) in devs.iter_mut().enumerate() {
+                        if is_matching_local_tv(
+                            d,
+                            native_device_id.as_deref(),
+                            &config.device_name,
+                        ) {
+                            d.is_local_tv = true;
+                            if found_local.is_none() {
+                                found_local = Some(idx);
+                            }
+                        }
+                    }
+                    if let Some(idx) = found_local {
+                        let tv = devs.remove(idx);
+                        devs.insert(0, tv);
+                    } else if native_connected {
+                        if let Some(ref nid) = native_device_id {
+                            let any_remote_active = devs.iter().any(|d| d.is_active);
+                            devs.insert(
+                                0,
+                                ConnectDevice {
+                                    id: nid.clone(),
+                                    name: config.device_name.clone(),
+                                    kind: "TV".into(),
+                                    is_active: !any_remote_active,
+                                    is_restricted: false,
+                                    volume_percent: ui.playback.volume_percent,
+                                    is_local_tv: true,
+                                },
+                            );
+                        }
+                    }
                     ui.devices = devs;
                 }
                 WorkerEvent::LibraryLoaded {
@@ -2646,6 +2753,27 @@ pub fn run_tv_app() -> Result<()> {
                 WorkerEvent::LyricsLoaded(lyr) => ui.lyrics = lyr,
                 WorkerEvent::PlaybackPolled(pb) => {
                     ui.set_offline(false);
+                    let mut pb = pb;
+                    if let Some(ref mut state) = pb {
+                        if let Some(ref mut dev) = state.device {
+                            if is_matching_local_tv(
+                                dev,
+                                native_device_id.as_deref(),
+                                &config.device_name,
+                            ) {
+                                dev.is_local_tv = true;
+                            }
+                        } else if native_connected
+                            && ui
+                                .playback
+                                .device
+                                .as_ref()
+                                .map(|d| d.is_local_tv)
+                                .unwrap_or(false)
+                        {
+                            state.device = ui.playback.device.clone();
+                        }
+                    }
                     scheduler.on_poll_completed(frame_start, pb.as_ref());
                     if let Some(state) = pb {
                         if let Some(ref tr) = state.track {
@@ -3030,5 +3158,67 @@ mod tests {
         assert_eq!(pick_best_device_id(&devs[..2]).as_deref(), Some("phone-1"));
         assert_eq!(pick_best_device_id(&devs[..1]), None);
         assert_eq!(pick_best_device_id(&[]), None);
+    }
+
+    #[test]
+    fn test_is_matching_local_tv_preserves_native_routing() {
+        let tv_by_id = ConnectDevice {
+            id: "native-tv-42".into(),
+            name: "Other Name".into(),
+            kind: "Speaker".into(),
+            is_active: true,
+            is_restricted: false,
+            volume_percent: 80,
+            is_local_tv: false,
+        };
+        assert!(is_matching_local_tv(
+            &tv_by_id,
+            Some("native-tv-42"),
+            "LG webOS TV"
+        ));
+
+        let tv_by_name = ConnectDevice {
+            id: "webapi-id-99".into(),
+            name: "LG webOS TV".into(),
+            kind: "TV".into(),
+            is_active: true,
+            is_restricted: false,
+            volume_percent: 80,
+            is_local_tv: false,
+        };
+        assert!(is_matching_local_tv(
+            &tv_by_name,
+            Some("native-tv-42"),
+            "LG webOS TV"
+        ));
+
+        let phone = ConnectDevice {
+            id: "phone-1".into(),
+            name: "Pixel".into(),
+            kind: "Smartphone".into(),
+            is_active: true,
+            is_restricted: false,
+            volume_percent: 50,
+            is_local_tv: false,
+        };
+        assert!(!is_matching_local_tv(
+            &phone,
+            Some("native-tv-42"),
+            "LG webOS TV"
+        ));
+    }
+
+    #[test]
+    fn test_collect_liked_track_uris_filters_local_and_unplayable() {
+        let mut ui = UiState::new();
+        let ok_track = sample_track("abc123", "Playable", 180_000);
+        let mut local_track = sample_track("loc1", "Local", 120_000);
+        local_track.uri = "spotify:local:Artist:Album:Song:120".into();
+        let mut unplayable = sample_track("unp1", "Unavailable", 150_000);
+        unplayable.is_playable = false;
+        ui.liked_tracks = vec![ok_track, local_track, unplayable];
+
+        let uris = collect_liked_track_uris(&ui, false, 0);
+        assert_eq!(uris, vec!["spotify:track:abc123".to_string()]);
     }
 }

@@ -17,6 +17,7 @@ pub const LIBRESPOT_AUTH_CACHE_FILE: &str = "librespot_auth.json";
 /// Commands sent from the UI/app loop to the native `librespot` playback worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeCmd {
+    Activate,
     PlayUri(String),
     PlayTrackList(Vec<String>),
     QueueUri(String),
@@ -931,11 +932,15 @@ mod imp {
         ev_tx: &std_mpsc::Sender<NativeEvent>,
     ) {
         let res = match cmd {
+            NativeCmd::Activate => {
+                tv_log::log_line("NATIVE", "Cmd::Activate (acquiring Spotify Connect control)");
+                spirc.activate()
+            }
             NativeCmd::PlayUri(uri) => {
                 let single = is_single_item_uri(&uri);
                 tv_log::log_line(
                     "NATIVE",
-                    &format!("PlayUri uri={} single_item={}", uri, single),
+                    &format!("PlayUri uri={} single_item={} (activating Spirc first)", uri, single),
                 );
                 let opts = LoadRequestOptions {
                     start_playing: true,
@@ -946,12 +951,16 @@ mod imp {
                 } else {
                     LoadRequest::from_context_uri(uri, opts)
                 };
+                // Spirc::load is silently ignored if this device is not yet active.
+                if let Err(e) = spirc.activate() {
+                    tv_log::log_line("NATIVE", &format!("spirc.activate warning: {}", e));
+                }
                 spirc.load(request)
             }
             NativeCmd::PlayTrackList(uris) => {
                 let valid_uris: Vec<String> = uris
                     .into_iter()
-                    .filter(|u| SpotifyUri::from_uri(u).is_ok())
+                    .filter(|u| is_single_item_uri(u) && SpotifyUri::from_uri(u).is_ok())
                     .collect();
                 if valid_uris.is_empty() {
                     let msg = "PlayTrackList called with no valid Spotify track URIs".to_string();
@@ -961,22 +970,22 @@ mod imp {
                 }
                 tv_log::log_line(
                     "NATIVE",
-                    &format!("PlayTrackList count={}", valid_uris.len()),
+                    &format!("PlayTrackList count={} (activating Spirc first)", valid_uris.len()),
                 );
                 let opts = LoadRequestOptions {
                     start_playing: true,
                     ..LoadRequestOptions::default()
                 };
+                if let Err(e) = spirc.activate() {
+                    tv_log::log_line("NATIVE", &format!("spirc.activate warning: {}", e));
+                }
                 spirc.load(LoadRequest::from_tracks(valid_uris, opts))
             }
             NativeCmd::QueueUri(uri) => match SpotifyUri::from_uri(&uri) {
-                Ok(_) => {
+                Ok(parsed) => {
                     tv_log::log_line("NATIVE", &format!("QueueUri uri={}", uri));
-                    let opts = LoadRequestOptions {
-                        start_playing: true,
-                        ..LoadRequestOptions::default()
-                    };
-                    spirc.load(LoadRequest::from_tracks(vec![uri], opts))
+                    let _ = spirc.activate();
+                    spirc.add_to_queue(parsed)
                 }
                 Err(err) => {
                     let msg = format!("Invalid Spotify URI '{}': {}", uri, err);
@@ -991,39 +1000,49 @@ mod imp {
             }
             NativeCmd::Resume => {
                 tv_log::log_line("NATIVE", "Cmd::Resume");
+                let _ = spirc.activate();
                 spirc.play()
             }
             NativeCmd::Next => {
                 tv_log::log_line("NATIVE", "Cmd::Next");
+                let _ = spirc.activate();
                 spirc.next()
             }
             NativeCmd::Prev => {
                 tv_log::log_line("NATIVE", "Cmd::Prev");
+                let _ = spirc.activate();
                 spirc.prev()
             }
             NativeCmd::SeekMs(position_ms) => {
                 tv_log::log_line("NATIVE", &format!("Cmd::SeekMs({})", position_ms));
+                let _ = spirc.activate();
                 spirc.set_position_ms(position_ms)
             }
             NativeCmd::SetVolume(vol_pct) => {
                 tv_log::log_line("NATIVE", &format!("Cmd::SetVolume({}%)", vol_pct));
                 spirc.set_volume(volume_u8_to_u16(vol_pct))
             }
-            NativeCmd::SetShuffle(enabled) => spirc.shuffle(enabled),
-            NativeCmd::SetRepeat(mode) => match mode {
-                RepeatMode::Off => {
-                    let _ = spirc.repeat_track(false);
-                    spirc.repeat(false)
+            NativeCmd::SetShuffle(enabled) => {
+                let _ = spirc.activate();
+                spirc.shuffle(enabled)
+            }
+            NativeCmd::SetRepeat(mode) => {
+                let _ = spirc.activate();
+                match mode {
+                    RepeatMode::Off => {
+                        let _ = spirc.repeat_track(false);
+                        spirc.repeat(false)
+                    }
+                    RepeatMode::Context => {
+                        let _ = spirc.repeat_track(false);
+                        spirc.repeat(true)
+                    }
+                    RepeatMode::Track => {
+                        let _ = spirc.repeat(false);
+                        spirc.repeat_track(true)
+                    }
                 }
-                RepeatMode::Context => {
-                    let _ = spirc.repeat_track(false);
-                    spirc.repeat(true)
-                }
-                RepeatMode::Track => {
-                    let _ = spirc.repeat(false);
-                    spirc.repeat_track(true)
-                }
-            },
+            }
             NativeCmd::UpdateAccessToken(_)
             | NativeCmd::AuthenticatePlaybackToken(_)
             | NativeCmd::AuthenticateBlob { .. }
@@ -1087,7 +1106,19 @@ mod imp {
                     duration_ms: audio_item.duration_ms,
                 });
             }
+            PlayerEvent::Loading { track_id, .. } => {
+                let uri_str = track_id
+                    .to_uri()
+                    .unwrap_or_else(|_| format!("{:?}", track_id));
+                tv_log::log_line("NATIVE", &format!("PlayerEvent::Loading {}", uri_str));
+            }
             PlayerEvent::Playing { position_ms, .. } => {
+                if !*is_playing {
+                    tv_log::log_line(
+                        "NATIVE",
+                        &format!("PlayerEvent::Playing position_ms={}", position_ms),
+                    );
+                }
                 *is_playing = true;
                 let _ = ev_tx.send(NativeEvent::Playing { position_ms });
             }
@@ -1216,6 +1247,7 @@ mod tests {
             "LG webOS TV".to_string(),
             "device-1".to_string(),
         );
+        handle.send(NativeCmd::Activate);
         handle.send(NativeCmd::PlayUri(
             "spotify:track:4cOdK2wGLETKBW3PvgPWqT".to_string(),
         ));
