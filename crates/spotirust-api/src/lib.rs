@@ -914,27 +914,113 @@ impl<T: HttpTransport> SpotifyApi<T> {
         }))
     }
 
+    fn build_library_uris_path(endpoint: &str, kind: &str, ids: &[&str]) -> String {
+        let mut path = String::with_capacity(endpoint.len() + 6 + ids.len() * 38);
+        path.push_str(endpoint);
+        path.push_str("?uris=");
+        for (idx, raw) in ids.iter().enumerate() {
+            if idx > 0 {
+                path.push(',');
+            }
+            if raw.starts_with("spotify:") {
+                path.push_str(&url_encode(raw));
+            } else {
+                let mut uri = String::with_capacity(9 + kind.len() + raw.len());
+                uri.push_str("spotify:");
+                uri.push_str(kind);
+                uri.push(':');
+                uri.push_str(raw);
+                path.push_str(&url_encode(&uri));
+            }
+        }
+        path
+    }
+
     pub fn check_saved_tracks(&self, track_ids: &[&str]) -> Result<Vec<bool>> {
-        self.check_saved_ids("/me/tracks/contains", None, track_ids, MAX_LIBRARY_BATCH_IDS)
+        if track_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Spotify 2026 Web API: prefer `/me/library/contains?uris=spotify:track:...`
+        // (avoids 403 on Dev Mode apps), falling back to legacy `/me/tracks/contains`.
+        let step = 40usize;
+        let mut results = Vec::with_capacity(track_ids.len());
+        for chunk in track_ids.chunks(step) {
+            let lib_path = Self::build_library_uris_path("/me/library/contains", "track", chunk);
+            match self.request_json(HttpMethod::Get, &lib_path, None) {
+                Ok(json) => {
+                    let mut batch = parser::parse_bool_array(&json);
+                    batch.resize(chunk.len(), false);
+                    results.extend(batch);
+                }
+                Err(Error::HttpStatus { status: 400 | 404, .. }) => {
+                    let legacy = self.check_saved_ids(
+                        "/me/tracks/contains",
+                        None,
+                        chunk,
+                        MAX_LIBRARY_BATCH_IDS,
+                    )?;
+                    results.extend(legacy);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(results)
     }
 
     pub fn save_tracks(&self, track_ids: &[&str]) -> Result<()> {
-        self.mutate_saved_ids(HttpMethod::Put, "/me/tracks", None, track_ids, MAX_LIBRARY_BATCH_IDS)
+        if track_ids.is_empty() {
+            return Ok(());
+        }
+        let step = 40usize;
+        for chunk in track_ids.chunks(step) {
+            let lib_path = Self::build_library_uris_path("/me/library", "track", chunk);
+            match self.request_json(HttpMethod::Put, &lib_path, None) {
+                Ok(_) => {}
+                Err(Error::HttpStatus { status: 400 | 404, .. }) => {
+                    self.mutate_saved_ids(
+                        HttpMethod::Put,
+                        "/me/tracks",
+                        None,
+                        chunk,
+                        MAX_LIBRARY_BATCH_IDS,
+                    )?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     pub fn remove_saved_tracks(&self, track_ids: &[&str]) -> Result<()> {
-        self.mutate_saved_ids(HttpMethod::Delete, "/me/tracks", None, track_ids, MAX_LIBRARY_BATCH_IDS)
+        if track_ids.is_empty() {
+            return Ok(());
+        }
+        let step = 40usize;
+        for chunk in track_ids.chunks(step) {
+            let lib_path = Self::build_library_uris_path("/me/library", "track", chunk);
+            match self.request_json(HttpMethod::Delete, &lib_path, None) {
+                Ok(_) => {}
+                Err(Error::HttpStatus { status: 400 | 404, .. }) => {
+                    self.mutate_saved_ids(
+                        HttpMethod::Delete,
+                        "/me/tracks",
+                        None,
+                        chunk,
+                        MAX_LIBRARY_BATCH_IDS,
+                    )?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     pub fn set_track_liked(&self, track_id: &str, liked: bool) -> Result<()> {
-        let path = format!("/me/tracks?ids={}", url_encode(track_id));
-        let method = if liked {
-            HttpMethod::Put
+        if liked {
+            self.save_tracks(&[track_id])
         } else {
-            HttpMethod::Delete
-        };
-        self.request_json(method, &path, None)?;
-        Ok(())
+            self.remove_saved_tracks(&[track_id])
+        }
     }
 
     // ---- Playlists (`/me/playlists`, `/playlists/{id}`) --------------------
@@ -2564,7 +2650,7 @@ mod tests {
 
         let write_mock = MockHttpClient::new();
         write_mock.stub("/me/player", 204, vec![], Vec::new());
-        write_mock.stub("/me/tracks?ids=", 200, vec![], Vec::new());
+        write_mock.stub("/me/library?uris=", 200, vec![], Vec::new());
         let wapi = SpotifyApi::new(write_mock, valid_token_manager("TOK"));
         wapi.transfer_playback("dev1", true).unwrap();
         wapi.play_uris(Some("dev1"), None, Some("spotify:playlist:pl1"), Some(2))
@@ -2658,8 +2744,8 @@ mod tests {
     #[test]
     fn test_full_library_mutations_checks_catalog_and_recents() {
         let mock = MockHttpClient::new();
-        mock.stub("/me/tracks/contains", 200, vec![], b"[true,false]".to_vec());
-        mock.stub("/me/tracks?ids=", 200, vec![], Vec::new());
+        mock.stub("/me/library/contains", 200, vec![], b"[true,false]".to_vec());
+        mock.stub("/me/library?uris=", 200, vec![], Vec::new());
         mock.stub("/me/albums/contains", 200, vec![], b"[false,true]".to_vec());
         mock.stub("/me/albums?ids=", 200, vec![], Vec::new());
         mock.stub("/me/following/contains", 200, vec![], b"[true]".to_vec());
@@ -2885,27 +2971,28 @@ mod tests {
         };
         assert!(cursor_more.has_more());
 
-        // 55 track IDs -> 2 chunked requests (50 + 5)
+        // 55 track IDs -> 2 chunked requests (40 + 15) on /me/library
         let track_ids_owned: Vec<String> = (0..55).map(|i| format!("t{}", i)).collect();
         let track_ids: Vec<&str> = track_ids_owned.iter().map(String::as_str).collect();
-        let bools_50 = format!("[{}]", vec!["true"; 50].join(","));
+        let bools_40 = format!("[{}]", vec!["true"; 40].join(","));
+        let bools_15 = format!("[{}]", vec!["false"; 15].join(","));
         let bools_5 = format!("[{}]", vec!["false"; 5].join(","));
         let transport_tracks = SequenceTransport::new(vec![
-            resp(200, vec![], &bools_50),
-            resp(200, vec![], &bools_5),
+            resp(200, vec![], &bools_40),
+            resp(200, vec![], &bools_15),
             resp(200, vec![], ""),
             resp(200, vec![], ""),
         ]);
         let api_t = SpotifyApi::new(transport_tracks, valid_token_manager("TOK"));
         let saved = api_t.check_saved_tracks(&track_ids).unwrap();
         assert_eq!(saved.len(), 55);
-        assert!(saved[..50].iter().all(|&b| b));
-        assert!(saved[50..].iter().all(|&b| !b));
+        assert!(saved[..40].iter().all(|&b| b));
+        assert!(saved[40..].iter().all(|&b| !b));
         api_t.save_tracks(&track_ids).unwrap();
         let t_urls = api_t.transport().urls();
         assert_eq!(t_urls.len(), 4);
-        assert!(t_urls[0].contains("t49") && !t_urls[0].contains("t50"));
-        assert!(t_urls[1].contains("t50") && t_urls[1].contains("t54"));
+        assert!(t_urls[0].contains("t39") && !t_urls[0].contains("t40"));
+        assert!(t_urls[1].contains("t40") && t_urls[1].contains("t54"));
 
         // 25 album IDs -> 2 chunked requests (20 + 5) using MAX_ALBUM_BATCH_IDS = 20
         let album_ids_owned: Vec<String> = (0..25).map(|i| format!("a{}", i)).collect();

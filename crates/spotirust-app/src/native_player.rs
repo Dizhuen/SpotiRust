@@ -29,6 +29,7 @@ pub enum NativeCmd {
     SetVolume(u8),
     SetShuffle(bool),
     SetRepeat(RepeatMode),
+    SetCrossfade(u8),
     AuthenticatePlaybackToken(String),
     AuthenticateBlob { username: String, blob: Vec<u8> },
     Shutdown,
@@ -180,7 +181,8 @@ mod imp {
     use spotirust_audio::webos::WebOsAudioBackend;
     use spotirust_core::models::RepeatMode;
     use std::path::PathBuf;
-    use std::sync::mpsc as std_mpsc;
+    use std::sync::atomic::{AtomicU32, AtomicU8, Ordering as AtomicOrdering};
+    use std::sync::{mpsc as std_mpsc, Arc};
     use std::thread;
     use std::time::Duration;
     use tokio::sync::mpsc as tokio_mpsc;
@@ -197,16 +199,43 @@ mod imp {
 
     /// Custom `librespot` audio sink routing decoded PCM through `SoftKneeLimiter` +
     /// TPDF `PcmConverter` (`f64 -> s16le`) directly into LG webOS `WebOsAudioBackend`.
+    #[derive(Clone)]
+    pub(crate) struct CrossfadeShared {
+        pub(crate) secs: Arc<AtomicU8>,
+        pub(crate) out_gain_permille: Arc<AtomicU32>,
+        pub(crate) track_epoch: Arc<AtomicU32>,
+    }
+
+    impl CrossfadeShared {
+        pub(crate) fn new() -> Self {
+            Self {
+                secs: Arc::new(AtomicU8::new(0)),
+                out_gain_permille: Arc::new(AtomicU32::new(1000)),
+                track_epoch: Arc::new(AtomicU32::new(0)),
+            }
+        }
+    }
+
     pub(crate) struct WebOsLibrespotSink {
         app_id: String,
         backend: Option<WebOsAudioBackend>,
         converter: PcmConverter,
         limiter: SoftKneeLimiter,
         pcm_scratch: Vec<u8>,
+        crossfade: CrossfadeShared,
+        last_epoch: u32,
+        fade_in_pos: u64,
+        fade_in_len: u64,
+        smooth_gain: f64,
     }
 
     impl WebOsLibrespotSink {
+        #[cfg(test)]
         pub(crate) fn new(app_id: &str) -> Self {
+            Self::new_with_crossfade(app_id, CrossfadeShared::new())
+        }
+
+        pub(crate) fn new_with_crossfade(app_id: &str, crossfade: CrossfadeShared) -> Self {
             tv_log::log_line(
                 "NATIVE",
                 &format!(
@@ -220,6 +249,11 @@ mod imp {
                 converter: PcmConverter::new(DitherMode::Tpdf),
                 limiter: SoftKneeLimiter::new(SAMPLE_RATE_HZ as f64),
                 pcm_scratch: Vec::with_capacity(SINK_SCRATCH_CAPACITY_BYTES),
+                last_epoch: crossfade.track_epoch.load(AtomicOrdering::Relaxed),
+                crossfade,
+                fade_in_pos: 0,
+                fade_in_len: 0,
+                smooth_gain: 1.0,
             }
         }
 
@@ -309,6 +343,47 @@ mod imp {
                 AudioPacket::Samples(mut samples) => {
                     if samples.is_empty() {
                         return Ok(());
+                    }
+                    let cf_secs = self.crossfade.secs.load(AtomicOrdering::Relaxed);
+                    let cur_epoch = self.crossfade.track_epoch.load(AtomicOrdering::Relaxed);
+                    if cur_epoch != self.last_epoch {
+                        self.last_epoch = cur_epoch;
+                        if cf_secs > 0 {
+                            let in_secs = (cf_secs as f64 * 0.5).clamp(0.6, 4.0);
+                            self.fade_in_len = (in_secs * SAMPLE_RATE_HZ as f64) as u64 * 2;
+                            self.fade_in_pos = 0;
+                            self.smooth_gain = 0.0;
+                        } else {
+                            self.fade_in_len = 0;
+                            self.fade_in_pos = 0;
+                            self.smooth_gain = 1.0;
+                        }
+                    }
+                    if cf_secs > 0 {
+                        let out_target = (self
+                            .crossfade
+                            .out_gain_permille
+                            .load(AtomicOrdering::Relaxed)
+                            .min(1000) as f64)
+                            * 0.001;
+                        let slew = 1.0 / (SAMPLE_RATE_HZ as f64 * 0.04 * 2.0);
+                        for s in samples.iter_mut() {
+                            let in_gain = if self.fade_in_pos < self.fade_in_len && self.fade_in_len > 0 {
+                                let t = self.fade_in_pos as f64 / self.fade_in_len as f64;
+                                self.fade_in_pos += 1;
+                                (t * std::f64::consts::FRAC_PI_2).sin()
+                            } else {
+                                1.0
+                            };
+                            let target = (in_gain * out_target).clamp(0.0, 1.0);
+                            let diff = target - self.smooth_gain;
+                            if diff.abs() <= slew {
+                                self.smooth_gain = target;
+                            } else {
+                                self.smooth_gain += diff.signum() * slew;
+                            }
+                            *s *= self.smooth_gain;
+                        }
                     }
                     self.limiter.process_f64(&mut samples, 1.0);
                     self.pcm_scratch.clear();
@@ -659,6 +734,7 @@ mod imp {
         cmd_rx: &mut tokio_mpsc::UnboundedReceiver<NativeCmd>,
         ev_tx: &std_mpsc::Sender<NativeEvent>,
     ) -> SessionExit {
+        let crossfade = CrossfadeShared::new();
         let mut session_config = SessionConfig::default();
         if !device_id.is_empty() {
             session_config.device_id = device_id.to_string();
@@ -707,7 +783,10 @@ mod imp {
             build_player_config(),
             session.clone(),
             mixer.get_soft_volume(),
-            || Box::new(WebOsLibrespotSink::new(WEBOS_APP_ID)),
+            {
+            let cf = crossfade.clone();
+            move || Box::new(WebOsLibrespotSink::new_with_crossfade(WEBOS_APP_ID, cf.clone()))
+        },
         );
 
         let connect_config = ConnectConfig {
@@ -780,7 +859,10 @@ mod imp {
                                 build_player_config(),
                                 retry_session.clone(),
                                 mixer.get_soft_volume(),
-                                || Box::new(WebOsLibrespotSink::new(WEBOS_APP_ID)),
+                                {
+            let cf = crossfade.clone();
+            move || Box::new(WebOsLibrespotSink::new_with_crossfade(WEBOS_APP_ID, cf.clone()))
+        },
                             );
                             if let Ok(pair) = Spirc::new(
                                 connect_config,
@@ -807,6 +889,7 @@ mod imp {
                                     config_dir,
                                     cmd_rx,
                                     ev_tx,
+                                    crossfade.clone(),
                                 )
                                 .await;
                             }
@@ -842,6 +925,7 @@ mod imp {
             config_dir,
             cmd_rx,
             ev_tx,
+            crossfade,
         )
         .await
     }
@@ -855,6 +939,7 @@ mod imp {
         config_dir: Option<&std::path::Path>,
         cmd_rx: &mut tokio_mpsc::UnboundedReceiver<NativeCmd>,
         ev_tx: &std_mpsc::Sender<NativeEvent>,
+        crossfade: CrossfadeShared,
     ) -> SessionExit {
         let _ = ev_tx.send(NativeEvent::Connected {
             device_id: resolved_device_id,
@@ -862,6 +947,7 @@ mod imp {
         });
 
         let mut player_events = player.get_player_event_channel();
+        let mut current_track_duration_ms: u32 = 0;
         let mut is_playing = false;
         tokio::pin!(spirc_task);
 
@@ -877,7 +963,7 @@ mod imp {
                 }
                 maybe_ev = player_events.recv() => {
                     match maybe_ev {
-                        Some(ev) => forward_player_event(ev, &mut is_playing, ev_tx),
+                        Some(ev) => forward_player_event(ev, &mut is_playing, &mut current_track_duration_ms, &crossfade, ev_tx),
                         None => {
                             let msg = "Player event channel closed; reconnecting".to_string();
                             tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
@@ -928,6 +1014,14 @@ mod imp {
                                 username,
                                 blob,
                             });
+                        }
+                        Some(NativeCmd::SetCrossfade(secs)) => {
+                            let clamped = secs.min(12);
+                            crossfade.secs.store(clamped, AtomicOrdering::Relaxed);
+                            if clamped == 0 {
+                                crossfade.out_gain_permille.store(1000, AtomicOrdering::Relaxed);
+                            }
+                            tv_log::log_line("NATIVE", &format!("Cmd::SetCrossfade({}s)", clamped));
                         }
                         Some(cmd) => {
                             dispatch_spirc_command(&spirc, cmd, ev_tx);
@@ -1059,7 +1153,8 @@ mod imp {
                     }
                 }
             }
-            NativeCmd::AuthenticatePlaybackToken(_)
+            NativeCmd::SetCrossfade(_)
+            | NativeCmd::AuthenticatePlaybackToken(_)
             | NativeCmd::AuthenticateBlob { .. }
             | NativeCmd::Shutdown => Ok(()),
         };
@@ -1074,10 +1169,15 @@ mod imp {
     fn forward_player_event(
         ev: PlayerEvent,
         is_playing: &mut bool,
+        current_track_duration_ms: &mut u32,
+        crossfade: &CrossfadeShared,
         ev_tx: &std_mpsc::Sender<NativeEvent>,
     ) {
         match ev {
             PlayerEvent::TrackChanged { audio_item } => {
+                crossfade.out_gain_permille.store(1000, AtomicOrdering::Relaxed);
+                crossfade.track_epoch.fetch_add(1, AtomicOrdering::Relaxed);
+                *current_track_duration_ms = audio_item.duration_ms;
                 let (artist, album) = match &audio_item.unique_fields {
                     UniqueFields::Track { artists, album, .. } => (
                         artists
@@ -1128,6 +1228,19 @@ mod imp {
                 tv_log::log_line("NATIVE", &format!("PlayerEvent::Loading {}", uri_str));
             }
             PlayerEvent::Playing { position_ms, .. } => {
+                let cf_secs = crossfade.secs.load(AtomicOrdering::Relaxed) as u32;
+                if cf_secs > 0 && *current_track_duration_ms > cf_secs * 1000 {
+                    let rem = current_track_duration_ms.saturating_sub(position_ms);
+                    let fade_ms = cf_secs * 1000;
+                    if rem < fade_ms {
+                        let frac = (rem as f32 / fade_ms as f32).clamp(0.0, 1.0);
+                        crossfade.out_gain_permille.store((frac * 1000.0) as u32, AtomicOrdering::Relaxed);
+                    } else {
+                        crossfade.out_gain_permille.store(1000, AtomicOrdering::Relaxed);
+                    }
+                } else {
+                    crossfade.out_gain_permille.store(1000, AtomicOrdering::Relaxed);
+                }
                 if !*is_playing {
                     tv_log::log_line(
                         "NATIVE",

@@ -9,3 +9,4 @@ spotirust-core = { path = "../spotirust-core" }
 spotirust-webos = { path = "../spotirust-webos" }
 spotirust-api = { path = "../spotirust-api" }
 spotirust-auth = { path = "../spotirust-auth" }
+fontdue = "0.9"

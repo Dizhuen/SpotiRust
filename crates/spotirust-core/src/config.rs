@@ -29,6 +29,7 @@ pub struct AppConfig {
     pub device_name: String,
     pub devmode_url: String,
     pub last_volume: u8,
+    pub crossfade_secs: u8,
 }
 
 impl Default for AppConfig {
@@ -46,6 +47,7 @@ impl Default for AppConfig {
             device_name: "LG webOS TV".to_string(),
             devmode_url: String::new(),
             last_volume: 65,
+            crossfade_secs: 0,
         }
     }
 }
@@ -67,6 +69,7 @@ impl fmt::Debug for AppConfig {
             .field("device_name", &self.device_name)
             .field("devmode_url", &self.devmode_url)
             .field("last_volume", &self.last_volume)
+            .field("crossfade_secs", &self.crossfade_secs)
             .finish()
     }
 }
@@ -142,6 +145,7 @@ impl AppConfig {
             ("device_name", JsonValue::String(self.device_name.clone())),
             ("devmode_url", JsonValue::String(self.devmode_url.clone())),
             ("last_volume", JsonValue::Number(self.last_volume as f64)),
+            ("crossfade_secs", JsonValue::Number(self.crossfade_secs as f64)),
         ])
     }
 
@@ -192,6 +196,9 @@ impl AppConfig {
         }
         if let Some(v) = val.get("last_volume").and_then(JsonValue::as_u64) {
             cfg.last_volume = v.min(100) as u8;
+        }
+        if let Some(v) = val.get("crossfade_secs").and_then(JsonValue::as_u64) {
+            cfg.crossfade_secs = v.min(12) as u8;
         }
         cfg
     }

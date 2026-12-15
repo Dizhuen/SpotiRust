@@ -1,6 +1,7 @@
 //! `spotirust-ui`: SpotiRust TV 10-foot living-room UI, LG Magic Remote navigation state machine,
 //! GLES2 `DrawCmd` emitter, and 1920×1080 software PNG renderer.
 
+pub mod dynamic_font;
 pub mod font_atlas;
 pub mod icon_atlas;
 pub mod render;

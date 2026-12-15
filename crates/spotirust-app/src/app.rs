@@ -44,7 +44,7 @@ use spotirust_ui::{
 use spotirust_webos::{
     DrawList, GlyphUv, IconUv, PlatformEvent, WebOsSurface, NATIVE_HEIGHT, NATIVE_WIDTH,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -167,6 +167,61 @@ fn build_icon_atlas_rgba() -> Vec<u8> {
         rgba.push(a);
     }
     rgba
+}
+
+/// Extracts a rich, readable dominant accent RGB color from decoded album artwork
+/// for the Now Playing / Lyrics ambient backdrop.
+fn extract_dominant_accent(img: &RgbaImage) -> [u8; 3] {
+    if img.width == 0 || img.height == 0 || img.data.len() < 4 {
+        return [36, 136, 108];
+    }
+    let step_x = (img.width / 8).max(1);
+    let step_y = (img.height / 8).max(1);
+    let mut best_rgb = [36u8, 136, 108];
+    let mut best_score: f32 = -1.0;
+    let mut sum_r: u64 = 0;
+    let mut sum_g: u64 = 0;
+    let mut sum_b: u64 = 0;
+    let mut count: u64 = 0;
+
+    let mut y = step_y / 2;
+    while y < img.height {
+        let mut x = step_x / 2;
+        while x < img.width {
+            let idx = ((y * img.width + x) as usize) * 4;
+            if idx + 3 < img.data.len() {
+                let r = img.data[idx] as f32;
+                let g = img.data[idx + 1] as f32;
+                let b = img.data[idx + 2] as f32;
+                let max_c = r.max(g).max(b);
+                let min_c = r.min(g).min(b);
+                let sat = if max_c > 1.0 { (max_c - min_c) / max_c } else { 0.0 };
+                let lum: f32 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                sum_r += r as u64;
+                sum_g += g as u64;
+                sum_b += b as u64;
+                count += 1;
+                // Prefer colorful mid-tone pixels over near-black or blown-out white
+                if lum > 32.0 && lum < 225.0 {
+                    let mid_bonus = 1.0 - ((lum - 128.0).abs() / 128.0);
+                    let score = sat * 2.2 + mid_bonus * 0.6;
+                    if score > best_score {
+                        best_score = score;
+                        best_rgb = [r as u8, g as u8, b as u8];
+                    }
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if best_score < 0.35 && count > 0 {
+        let r = ((sum_r / count) as u8).clamp(36, 180);
+        let g = ((sum_g / count) as u8).clamp(36, 180);
+        let b = ((sum_b / count) as u8).clamp(44, 190);
+        return [r, g, b];
+    }
+    best_rgb
 }
 
 // ============================================================================
@@ -532,6 +587,7 @@ enum WorkerCmd {
     },
     FetchLyrics(LyricsQuery),
     PollPlayback,
+    CheckTrackLiked(String),
     ToggleLike {
         track_id: String,
         liked: bool,
@@ -666,13 +722,27 @@ enum WorkerEvent {
     CollectionTracksLoaded {
         uri: String,
         tracks: Vec<Track>,
+        total: usize,
+        append: bool,
     },
     RadioLoaded(RadioStation),
     SearchLoaded {
         ticket: u64,
         results: SearchResults,
     },
-    LyricsLoaded(Lyrics),
+    LyricsLoaded {
+        track_id: String,
+        lyrics: Option<Lyrics>,
+    },
+    TrackLikedChecked {
+        track_id: String,
+        liked: bool,
+    },
+    LikeToggled {
+        track_id: String,
+        liked: bool,
+        ok: bool,
+    },
     PlaybackPolled(Option<PlaybackState>),
     AuthTokensUpdated(TokenSet),
     PlaybackTokenReady(String),
@@ -708,6 +778,7 @@ impl AppWorker {
                     .as_ref()
                     .map(|c| LyricsFetcher::new(SharedHttp(Arc::clone(c)), cache_dir.join("lyrics")));
                 let worker_search_gen = SearchGeneration::new();
+                let mut collection_req_seq: u64 = 0;
                 let mut active_device_id: Option<String> = None;
 
                 while let Ok(cmd) = cmd_rx.recv() {
@@ -831,47 +902,75 @@ impl AppWorker {
                         }
                         WorkerCmd::FetchCollectionTracks { uri } => {
                             if let Some(ref api) = api {
-                                tv_log::log_line("API", &format!("FetchCollectionTracks uri={}", uri));
+                                collection_req_seq = collection_req_seq.wrapping_add(1);
+                                let _seq = collection_req_seq;
+                                tv_log::log_line("API", &format!("FetchCollectionTracks (paginated) uri={}", uri));
                                 let playlist_id = uri
                                     .strip_prefix("spotify:playlist:")
                                     .or_else(|| uri.rsplit_once(":playlist:").map(|(_, id)| id))
-                                    .filter(|id| !id.is_empty());
-                                let res = if uri == "spotify:collection:tracks" {
-                                    api.fetch_liked_songs(50, 0).map(|p| p.items)
-                                } else if let Some(pid) = playlist_id {
-                                    api.get_playlist_tracks(pid, 50, 0).map(|p| p.items)
-                                } else if let Some(aid) =
-                                    uri.strip_prefix("spotify:album:").filter(|id| !id.is_empty())
-                                {
-                                    api.get_album_tracks(aid, 50, 0).map(|p| p.items)
-                                } else {
-                                    tv_log::log_line(
-                                        "API",
-                                        &format!("Unsupported collection URI: {}", uri),
-                                    );
-                                    Ok(Vec::new())
-                                };
-                                match res {
-                                    Ok(tracks) => {
+                                    .filter(|id| !id.is_empty())
+                                    .map(|s| s.to_string());
+                                let album_id = uri
+                                    .strip_prefix("spotify:album:")
+                                    .filter(|id| !id.is_empty())
+                                    .map(|s| s.to_string());
+                                const PAGE_LIMIT: u32 = 50;
+                                const MAX_TRACKS: u32 = 2500;
+                                let mut offset: u32 = 0;
+                                let mut first_page = true;
+
+                                loop {
+                                    let page_res = if uri == "spotify:collection:tracks" {
+                                        api.fetch_liked_songs(PAGE_LIMIT, offset)
+                                    } else if let Some(ref pid) = playlist_id {
+                                        api.get_playlist_tracks(pid, PAGE_LIMIT, offset)
+                                    } else if let Some(ref aid) = album_id {
+                                        api.get_album_tracks(aid, PAGE_LIMIT, offset)
+                                    } else {
                                         tv_log::log_line(
                                             "API",
-                                            &format!(
-                                                "CollectionTracksLoaded uri={} count={}",
-                                                uri,
-                                                tracks.len()
-                                            ),
+                                            &format!("Unsupported collection URI: {}", uri),
                                         );
                                         let _ = ev_tx.send(WorkerEvent::CollectionTracksLoaded {
-                                            uri,
-                                            tracks,
-                                        });
-                                    }
-                                    Err(e) => {
-                                        let _ = ev_tx.send(WorkerEvent::CollectionTracksLoaded {
-                                            uri,
+                                            uri: uri.clone(),
                                             tracks: Vec::new(),
+                                            total: 0,
+                                            append: false,
                                         });
-                                        report_api_err(&ev_tx, e);
+                                        break;
+                                    };
+                                    match page_res {
+                                        Ok(page) => {
+                                            let got = page.items.len();
+                                            let total = page.total as usize;
+                                            let has_more = page.next.is_some()
+                                                && got > 0
+                                                && (offset as usize + got) < total
+                                                && (offset + PAGE_LIMIT) < MAX_TRACKS;
+                                            let _ = ev_tx.send(WorkerEvent::CollectionTracksLoaded {
+                                                uri: uri.clone(),
+                                                tracks: page.items,
+                                                total,
+                                                append: !first_page,
+                                            });
+                                            first_page = false;
+                                            if !has_more {
+                                                break;
+                                            }
+                                            offset += got as u32;
+                                        }
+                                        Err(e) => {
+                                            if first_page {
+                                                let _ = ev_tx.send(WorkerEvent::CollectionTracksLoaded {
+                                                    uri: uri.clone(),
+                                                    tracks: Vec::new(),
+                                                    total: 0,
+                                                    append: false,
+                                                });
+                                            }
+                                            report_api_err(&ev_tx, e);
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -923,11 +1022,14 @@ impl AppWorker {
                             }
                         }
                         WorkerCmd::FetchLyrics(q) => {
-                            if let Some(ref lf) = lyrics_fetcher {
-                                if let Ok(Some(lyr)) = lf.fetch(&q) {
-                                    let _ = ev_tx.send(WorkerEvent::LyricsLoaded(lyr));
-                                }
-                            }
+                            let tid = q.track_id.clone();
+                            let lyr = lyrics_fetcher
+                                .as_ref()
+                                .and_then(|lf| lf.fetch(&q).ok().flatten());
+                            let _ = ev_tx.send(WorkerEvent::LyricsLoaded {
+                                track_id: tid,
+                                lyrics: lyr,
+                            });
                         }
                         WorkerCmd::PollPlayback => {
                             if let Some(ref api) = api {
@@ -946,10 +1048,38 @@ impl AppWorker {
                                 }
                             }
                         }
+                        WorkerCmd::CheckTrackLiked(track_id) => {
+                            if let Some(ref api) = api {
+                                if !track_id.is_empty() {
+                                    if let Ok(flags) = api.check_saved_tracks(&[track_id.as_str()]) {
+                                        if let Some(&is_liked) = flags.first() {
+                                            let _ = ev_tx.send(WorkerEvent::TrackLikedChecked {
+                                                track_id,
+                                                liked: is_liked,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         WorkerCmd::ToggleLike { track_id, liked } => {
                             if let Some(ref api) = api {
-                                if let Err(e) = api.set_track_liked(&track_id, liked) {
-                                    report_api_err(&ev_tx, e);
+                                match api.set_track_liked(&track_id, liked) {
+                                    Ok(()) => {
+                                        let _ = ev_tx.send(WorkerEvent::LikeToggled {
+                                            track_id,
+                                            liked,
+                                            ok: true,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = ev_tx.send(WorkerEvent::LikeToggled {
+                                            track_id,
+                                            liked,
+                                            ok: false,
+                                        });
+                                        report_api_err(&ev_tx, e);
+                                    }
                                 }
                             }
                         }
@@ -1660,6 +1790,7 @@ fn is_matching_local_tv(
         && dev.kind.eq_ignore_ascii_case("TV")
 }
 
+#[cfg(test)]
 fn collect_liked_track_uris(ui: &UiState, shuffle: bool, seed: u64) -> Vec<String> {
     let source = if ui.collection_detail.uri == "spotify:collection:tracks"
         && !ui.collection_detail.tracks.is_empty()
@@ -1689,14 +1820,46 @@ fn collect_liked_track_uris(ui: &UiState, shuffle: bool, seed: u64) -> Vec<Strin
     uris
 }
 
-fn collect_liked_track_uris_starting_at(ui: &UiState, start_uri: &str) -> Vec<String> {
-    let mut uris = collect_liked_track_uris(ui, false, 0);
-    if let Some(pos) = uris.iter().position(|u| u == start_uri) {
-        uris.rotate_left(pos);
-        uris
-    } else {
-        vec![start_uri.to_string()]
+fn shuffle_tracks_in_place(tracks: &mut [Track], seed: u64) {
+    if tracks.len() <= 1 {
+        return;
     }
+    let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+    if x == 0 {
+        x = 0x517C_C1B7_2722_0A95;
+    }
+    for i in (1..tracks.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let j = (x as usize) % (i + 1);
+        tracks.swap(i, j);
+    }
+}
+
+fn collect_collection_tracks(ui: &UiState, uri: &str, shuffle: bool, seed: u64) -> Vec<Track> {
+    let source: &[Track] = if uri == "spotify:collection:tracks" {
+        if ui.collection_detail.uri == "spotify:collection:tracks"
+            && !ui.collection_detail.tracks.is_empty()
+        {
+            &ui.collection_detail.tracks
+        } else {
+            &ui.liked_tracks
+        }
+    } else if ui.collection_detail.uri == uri && !ui.collection_detail.tracks.is_empty() {
+        &ui.collection_detail.tracks
+    } else {
+        &[]
+    };
+    let mut tracks: Vec<Track> = source
+        .iter()
+        .filter(|tr| tr.is_playable && tr.uri.starts_with("spotify:track:"))
+        .cloned()
+        .collect();
+    if shuffle {
+        shuffle_tracks_in_place(&mut tracks, seed);
+    }
+    tracks
 }
 
 fn should_route_to_native_player(
@@ -1734,15 +1897,10 @@ fn compute_wait_timeout_ms(
     if backgrounded {
         return 250;
     }
-    let mut wait_ms: u64 = if is_playing {
-        match screen {
-            ScreenId::Lyrics => 80,
-            ScreenId::NowPlaying => 100,
-            _ => 120,
-        }
-    } else {
-        150
-    };
+    if is_playing && matches!(screen, ScreenId::Lyrics | ScreenId::NowPlaying) {
+        return 16u64.saturating_sub(frame_elapsed_ms).max(1) as i32;
+    }
+    let mut wait_ms: u64 = if is_playing { 100 } else { 150 };
     if has_inflight_bg_work {
         wait_ms = wait_ms.min(50);
     }
@@ -1836,6 +1994,10 @@ pub fn run_tv_app() -> Result<()> {
     }
 
     let mut ui = UiState::new();
+    ui.crossfade_secs = config.crossfade_secs;
+    let mut liked_track_ids: HashSet<String> = HashSet::new();
+    let mut active_queue_tracks: Vec<Track> = Vec::new();
+    let mut accent_cache: HashMap<u64, [u8; 3]> = HashMap::new();
     if let Some(ref jh) = jam_http {
         let jam_port = jh.local_addr().port();
         ui.jam.join_url = format!("http://{}:{}/jam/join", lan_ip, jam_port);
@@ -1853,10 +2015,11 @@ pub fn run_tv_app() -> Result<()> {
     tv_log::log_line("SURFACE", "Opening WebOsSurface (1280x720 fullscreen)");
     let mut surface = WebOsSurface::open_or_headless("SpotiRust", NATIVE_WIDTH, NATIVE_HEIGHT, true);
     tv_log::set_phase(tv_log::PHASE_ATLAS_UPLOAD);
+    let mut dynamic_font = spotirust_ui::dynamic_font::DynamicFontAtlas::new();
     surface.upload_font_atlas(
-        ATLAS_W,
-        ATLAS_H,
-        &spotirust_ui::font_atlas::decode_atlas_alpha(),
+        dynamic_font.width(),
+        dynamic_font.height(),
+        dynamic_font.pixels(),
     );
     surface.upload_icon_atlas(ICON_ATLAS_W, ICON_ATLAS_H, &build_icon_atlas_rgba());
     tv_log::log_line("SURFACE", "Font and icon atlases uploaded");
@@ -1997,41 +2160,58 @@ pub fn run_tv_app() -> Result<()> {
                                         uri, native_connected
                                     ),
                                 );
+                                let s = spotirust_core::i18n::strings(config.language);
                                 ui.playback.shuffle = true;
                                 queue.set_shuffle(true);
-                                if uri == "spotify:collection:tracks" {
-                                    let uris = collect_liked_track_uris(&ui, true, t_ms);
-                                    if uris.is_empty() {
-                                        ui.set_status("No Liked Songs loaded yet", t_ms, 2_500);
-                                    } else if should_route_to_native_player(
-                                        &native_player,
-                                        native_connected,
-                                        &ui,
-                                    ) {
+                                let ctx_title = if uri == "spotify:collection:tracks" {
+                                    s.library_liked_songs.to_string()
+                                } else if ui.collection_detail.uri == uri
+                                    && !ui.collection_detail.title.is_empty()
+                                {
+                                    ui.collection_detail.title.clone()
+                                } else {
+                                    String::new()
+                                };
+                                if !ctx_title.is_empty() {
+                                    ui.playback.context = Some(spotirust_core::models::PlaybackContext {
+                                        uri: uri.clone(),
+                                        title: ctx_title,
+                                        kind: ui.collection_detail.kind,
+                                    });
+                                }
+                                let shuffled_tracks = collect_collection_tracks(&ui, &uri, true, t_ms);
+                                if !shuffled_tracks.is_empty() {
+                                    active_queue_tracks = shuffled_tracks;
+                                    ui.queue_up_next = active_queue_tracks.iter().skip(1).take(20).cloned().collect();
+                                    if let Some(next_tr) = ui.queue_up_next.first() {
+                                        if let Some(url) = next_tr.album.best_image_url() {
+                                            enqueue_artwork_url(&surface, &img_pool, url);
+                                        }
+                                    }
+                                    let uris: Vec<String> = active_queue_tracks
+                                        .iter()
+                                        .take(200)
+                                        .map(|t| t.uri.clone())
+                                        .collect();
+                                    if should_route_to_native_player(&native_player, native_connected, &ui) {
                                         if let Some(ref np) = native_player {
-                                            np.send(NativeCmd::SetShuffle(true));
+                                            np.send(NativeCmd::SetShuffle(false));
                                             np.send(NativeCmd::PlayTrackList(uris));
                                             ui.playback.is_playing = true;
-                                            ui.set_status("Shuffling Liked Songs on LG TV...", t_ms, 2_500);
                                         }
                                     } else {
                                         worker.send(WorkerCmd::PlayUris(uris));
-                                        ui.set_status("Starting shuffled Liked Songs...", t_ms, 2_500);
                                     }
-                                } else if should_route_to_native_player(
-                                    &native_player,
-                                    native_connected,
-                                    &ui,
-                                ) {
+                                } else if uri == "spotify:collection:tracks" {
+                                    ui.set_status(s.status_no_liked_yet, t_ms, 2_500);
+                                } else if should_route_to_native_player(&native_player, native_connected, &ui) {
                                     if let Some(ref np) = native_player {
                                         np.send(NativeCmd::SetShuffle(true));
                                         np.send(NativeCmd::PlayUri(uri));
                                         ui.playback.is_playing = true;
-                                        ui.set_status("Shuffling on LG TV...", t_ms, 2_500);
                                     }
                                 } else {
                                     worker.send(WorkerCmd::PlayCollectionShuffled(uri));
-                                    ui.set_status("Starting shuffled playback...", t_ms, 2_500);
                                 }
                                 scheduler.on_user_command(frame_start);
                             }
@@ -2133,7 +2313,7 @@ pub fn run_tv_app() -> Result<()> {
                                         delta, target, native_connected
                                     ),
                                 );
-                                ui.playback.progress_ms = target;
+                                ui.sync_progress(target, true);
                                 last_playback_poll_ms = t_ms;
                                 last_polled_progress_ms = target;
                                 if should_route_to_native_player(
@@ -2149,6 +2329,50 @@ pub fn run_tv_app() -> Result<()> {
                                     worker.send(WorkerCmd::SeekMs(target));
                                 }
                                 scheduler.on_user_command(frame_start);
+                            }
+                            UiAction::SeekMs(target) => {
+                                let dur = ui
+                                    .playback
+                                    .track
+                                    .as_ref()
+                                    .map(|t| t.duration_ms)
+                                    .unwrap_or(u32::MAX);
+                                let clamped = target.min(dur);
+                                ui.sync_progress(clamped, true);
+                                last_playback_poll_ms = t_ms;
+                                last_polled_progress_ms = clamped;
+                                if should_route_to_native_player(
+                                    &native_player,
+                                    native_connected,
+                                    &ui,
+                                ) {
+                                    if let Some(ref np) = native_player {
+                                        np.send(NativeCmd::SeekMs(clamped));
+                                    }
+                                } else {
+                                    let _ = audio.seek_ms(clamped, t_ms);
+                                    worker.send(WorkerCmd::SeekMs(clamped));
+                                }
+                                scheduler.on_user_command(frame_start);
+                            }
+                            UiAction::CycleCrossfade => {
+                                let next = match ui.crossfade_secs {
+                                    0 => 2,
+                                    1..=2 => 4,
+                                    3..=4 => 6,
+                                    5..=6 => 8,
+                                    7..=8 => 12,
+                                    _ => 0,
+                                };
+                                ui.crossfade_secs = next;
+                                config.crossfade_secs = next;
+                                if let Some(ref np) = native_player {
+                                    np.send(NativeCmd::SetCrossfade(next));
+                                }
+                                worker.send(WorkerCmd::SaveConfig {
+                                    path: config_path.clone(),
+                                    config: Box::new(config.clone()),
+                                });
                             }
                             UiAction::ToggleShuffle => {
                                 // `ui.handle_event` already toggled `ui.playback.shuffle`.
@@ -2187,6 +2411,12 @@ pub fn run_tv_app() -> Result<()> {
                             UiAction::ToggleLike => {
                                 // `ui.handle_event` already toggled `tr.liked`.
                                 if let Some(ref tr) = ui.playback.track {
+                                    if tr.liked {
+                                        liked_track_ids.insert(tr.id.clone());
+                                    } else {
+                                        liked_track_ids.remove(&tr.id);
+                                        ui.liked_tracks.retain(|lt| lt.id != tr.id);
+                                    }
                                     worker.send(WorkerCmd::ToggleLike {
                                         track_id: tr.id.clone(),
                                         liked: tr.liked,
@@ -2201,10 +2431,95 @@ pub fn run_tv_app() -> Result<()> {
                                         uri, native_connected
                                     ),
                                 );
+                                let s = spotirust_core::i18n::strings(config.language);
+                                let in_liked = uri == "spotify:collection:tracks"
+                                    || (ui.screen == ScreenId::CollectionDetail
+                                        && ui.collection_detail.uri == "spotify:collection:tracks")
+                                    || (ui.screen == ScreenId::Library
+                                        && ui.library_tab == spotirust_ui::LibraryTab::LikedSongs);
+
+                                // Record accurate PLAYING FROM context (Item 6)
+                                if in_liked {
+                                    ui.playback.context = Some(spotirust_core::models::PlaybackContext {
+                                        uri: "spotify:collection:tracks".into(),
+                                        title: s.library_liked_songs.into(),
+                                        kind: ContentKind::LikedSongs,
+                                    });
+                                } else if ui.screen == ScreenId::CollectionDetail
+                                    && !ui.collection_detail.title.is_empty()
+                                {
+                                    ui.playback.context = Some(spotirust_core::models::PlaybackContext {
+                                        uri: ui.collection_detail.uri.clone(),
+                                        title: ui.collection_detail.title.clone(),
+                                        kind: ui.collection_detail.kind,
+                                    });
+                                } else if ui.screen == ScreenId::Radio {
+                                    ui.playback.context = Some(spotirust_core::models::PlaybackContext {
+                                        uri: uri.clone(),
+                                        title: if ui.radio.title.is_empty() {
+                                            s.nav_radio.into()
+                                        } else {
+                                            ui.radio.title.clone()
+                                        },
+                                        kind: ContentKind::Playlist,
+                                    });
+                                } else if ui.screen == ScreenId::Search {
+                                    ui.playback.context = Some(spotirust_core::models::PlaybackContext {
+                                        uri: uri.clone(),
+                                        title: s.nav_search.into(),
+                                        kind: ContentKind::Track,
+                                    });
+                                }
+
+                                // Seed active_queue_tracks for reliable live UP NEXT (Item 11)
+                                if in_liked {
+                                    let mut tracks = collect_collection_tracks(&ui, "spotify:collection:tracks", false, 0);
+                                    if uri.starts_with("spotify:track:") {
+                                        if let Some(pos) = tracks.iter().position(|t| t.uri == uri) {
+                                            tracks.rotate_left(pos);
+                                        }
+                                    }
+                                    if !tracks.is_empty() {
+                                        active_queue_tracks = tracks;
+                                        ui.queue_up_next = active_queue_tracks.iter().skip(1).take(20).cloned().collect();
+                                    }
+                                } else if ui.screen == ScreenId::CollectionDetail
+                                    && !ui.collection_detail.tracks.is_empty()
+                                {
+                                    let mut tracks = collect_collection_tracks(&ui, &ui.collection_detail.uri, false, 0);
+                                    if uri.starts_with("spotify:track:") {
+                                        if let Some(pos) = tracks.iter().position(|t| t.uri == uri) {
+                                            tracks.rotate_left(pos);
+                                        }
+                                    }
+                                    if !tracks.is_empty() {
+                                        active_queue_tracks = tracks;
+                                        ui.queue_up_next = active_queue_tracks.iter().skip(1).take(20).cloned().collect();
+                                    }
+                                } else if ui.screen == ScreenId::Radio && !ui.radio.tracks.is_empty() {
+                                    let mut tracks = ui.radio.tracks.clone();
+                                    if uri.starts_with("spotify:track:") {
+                                        if let Some(pos) = tracks.iter().position(|t| t.uri == uri) {
+                                            tracks.rotate_left(pos);
+                                        }
+                                    }
+                                    active_queue_tracks = tracks;
+                                    ui.queue_up_next = active_queue_tracks.iter().skip(1).take(20).cloned().collect();
+                                }
+                                if let Some(next_tr) = ui.queue_up_next.first() {
+                                    if let Some(url) = next_tr.album.best_image_url() {
+                                        enqueue_artwork_url(&surface, &img_pool, url);
+                                    }
+                                }
+
                                 if uri == "spotify:collection:tracks" {
-                                    let uris = collect_liked_track_uris(&ui, false, t_ms);
+                                    let uris: Vec<String> = active_queue_tracks
+                                        .iter()
+                                        .take(200)
+                                        .map(|t| t.uri.clone())
+                                        .collect();
                                     if uris.is_empty() {
-                                        ui.set_status("No Liked Songs loaded yet", t_ms, 2_500);
+                                        ui.set_status(s.status_no_liked_yet, t_ms, 2_500);
                                     } else if should_route_to_native_player(
                                         &native_player,
                                         native_connected,
@@ -2213,11 +2528,9 @@ pub fn run_tv_app() -> Result<()> {
                                         if let Some(ref np) = native_player {
                                             np.send(NativeCmd::PlayTrackList(uris));
                                             ui.playback.is_playing = true;
-                                            ui.set_status("Loading Liked Songs on LG TV...", t_ms, 2_500);
                                         }
                                     } else {
                                         worker.send(WorkerCmd::PlayUris(uris));
-                                        ui.set_status("Starting Liked Songs...", t_ms, 2_500);
                                     }
                                 } else if should_route_to_native_player(
                                     &native_player,
@@ -2225,25 +2538,22 @@ pub fn run_tv_app() -> Result<()> {
                                     &ui,
                                 ) {
                                     if let Some(ref np) = native_player {
-                                        let in_liked = (ui.screen == ScreenId::CollectionDetail
-                                            && ui.collection_detail.uri
-                                                == "spotify:collection:tracks")
-                                            || (ui.screen == ScreenId::Library
-                                                && ui.library_tab
-                                                    == spotirust_ui::LibraryTab::LikedSongs);
-                                        if in_liked && uri.starts_with("spotify:track:") {
-                                            let list =
-                                                collect_liked_track_uris_starting_at(&ui, &uri);
+                                        if (in_liked || (ui.screen == ScreenId::CollectionDetail && uri.starts_with("spotify:track:")))
+                                            && !active_queue_tracks.is_empty()
+                                        {
+                                            let list: Vec<String> = active_queue_tracks
+                                                .iter()
+                                                .take(200)
+                                                .map(|t| t.uri.clone())
+                                                .collect();
                                             np.send(NativeCmd::PlayTrackList(list));
                                         } else {
                                             np.send(NativeCmd::PlayUri(uri));
                                         }
                                         ui.playback.is_playing = true;
-                                        ui.set_status("Loading on LG TV...", t_ms, 2_500);
                                     }
                                 } else {
                                     worker.send(WorkerCmd::PlayUri(uri));
-                                    ui.set_status("Starting playback...", t_ms, 2_500);
                                 }
                                 scheduler.on_user_command(frame_start);
                             }
@@ -2675,8 +2985,12 @@ pub fn run_tv_app() -> Result<()> {
                         }
                         ui.devices.insert(0, local_dev.clone());
                         ui.playback.device = Some(local_dev);
-                        ui.audio_quality_badge = "Ogg Vorbis 320 kbps · LG TV".into();
-                        ui.set_status("LG TV Audio Ready", t_ms, 3_500);
+                        ui.audio_quality_badge.clear();
+                        if config.crossfade_secs > 0 {
+                            if let Some(ref np) = native_player {
+                                np.send(NativeCmd::SetCrossfade(config.crossfade_secs));
+                            }
+                        }
                     }
                     NativeEvent::Disconnected(reason) => {
                         native_connected = false;
@@ -2753,14 +3067,43 @@ pub fn run_tv_app() -> Result<()> {
                             is_playable: true,
                             preview_url: None,
                             track_number: 0,
-                            liked: false,
+                            liked: liked_track_ids.contains(&track_id)
+                                || ui.liked_tracks.iter().any(|lt| lt.id == track_id),
                         };
+                        let cover_tid = tr
+                            .album
+                            .best_image_url()
+                            .map(spotirust_ui::render::artwork_texture_id)
+                            .unwrap_or(0);
+                        ui.now_playing_accent = accent_cache.get(&cover_tid).copied();
                         ui.playback.track = Some(tr);
-                        ui.playback.progress_ms = 0;
+                        ui.sync_progress(0, true);
                         last_playback_poll_ms = t_ms;
                         last_polled_progress_ms = 0;
+                        // Advance live UP NEXT queue (Item 11)
+                        if let Some(pos) = active_queue_tracks
+                            .iter()
+                            .position(|t| t.id == track_id || (!track_id.is_empty() && t.uri.ends_with(&track_id)))
+                        {
+                            ui.queue_up_next = active_queue_tracks
+                                .iter()
+                                .skip(pos + 1)
+                                .take(20)
+                                .cloned()
+                                .collect();
+                            if let Some(next_tr) = ui.queue_up_next.first() {
+                                if let Some(url) = next_tr.album.best_image_url() {
+                                    enqueue_artwork_url(&surface, &img_pool, url);
+                                }
+                            }
+                        }
+                        if !track_id.is_empty() {
+                            worker.send(WorkerCmd::CheckTrackLiked(track_id.clone()));
+                            worker.send(WorkerCmd::FetchQueue);
+                        }
                         if !track_id.is_empty() && track_id != last_lyric_track_id {
                             last_lyric_track_id = track_id.clone();
+                            ui.clear_lyrics();
                             worker.send(WorkerCmd::FetchLyrics(LyricsQuery {
                                 track_id,
                                 artist,
@@ -2772,13 +3115,13 @@ pub fn run_tv_app() -> Result<()> {
                     }
                     NativeEvent::Playing { position_ms } => {
                         ui.playback.is_playing = true;
-                        ui.playback.progress_ms = position_ms;
+                        ui.sync_progress(position_ms, false);
                         last_playback_poll_ms = t_ms;
                         last_polled_progress_ms = position_ms;
                     }
                     NativeEvent::Paused { position_ms } => {
                         ui.playback.is_playing = false;
-                        ui.playback.progress_ms = position_ms;
+                        ui.sync_progress(position_ms, true);
                         last_playback_poll_ms = t_ms;
                         last_polled_progress_ms = position_ms;
                     }
@@ -2884,6 +3227,11 @@ pub fn run_tv_app() -> Result<()> {
                             enqueue_artwork_url(&surface, &img_pool, url);
                         }
                     }
+                    for tr in &liked {
+                        if !tr.id.is_empty() {
+                            liked_track_ids.insert(tr.id.clone());
+                        }
+                    }
                     ui.liked_tracks = liked;
                     ui.playlists = playlists;
                     ui.albums = albums;
@@ -2901,16 +3249,42 @@ pub fn run_tv_app() -> Result<()> {
                             enqueue_artwork_url(&surface, &img_pool, url);
                         }
                     }
-                    ui.queue_up_next = next_up;
+                    if !next_up.is_empty() {
+                        ui.queue_up_next = next_up;
+                    }
                 }
-                WorkerEvent::CollectionTracksLoaded { uri, tracks } => {
-                    enqueue_artwork_url(&surface, &img_pool, &ui.collection_detail.image_url);
-                    for tr in &tracks {
+                WorkerEvent::CollectionTracksLoaded {
+                    uri,
+                    tracks,
+                    total,
+                    append,
+                } => {
+                    if !append {
+                        enqueue_artwork_url(&surface, &img_pool, &ui.collection_detail.image_url);
+                    }
+                    for tr in tracks.iter().take(40) {
                         if let Some(url) = tr.album.best_image_url() {
                             enqueue_artwork_url(&surface, &img_pool, url);
                         }
                     }
-                    ui.set_collection_tracks(&uri, tracks);
+                    if uri == "spotify:collection:tracks" {
+                        for tr in &tracks {
+                            if !tr.id.is_empty() {
+                                liked_track_ids.insert(tr.id.clone());
+                            }
+                        }
+                        if append {
+                            ui.liked_tracks.extend(tracks.iter().cloned());
+                        } else {
+                            ui.liked_tracks = tracks.clone();
+                        }
+                    }
+                    if append {
+                        ui.append_collection_tracks(&uri, tracks, total);
+                    } else {
+                        ui.collection_total = total;
+                        ui.set_collection_tracks(&uri, tracks);
+                    }
                 }
                 WorkerEvent::RadioLoaded(radio) => {
                     for tr in &radio.tracks {
@@ -2946,7 +3320,49 @@ pub fn run_tv_app() -> Result<()> {
                         ui.search_pending = false;
                     }
                 }
-                WorkerEvent::LyricsLoaded(lyr) => ui.lyrics = lyr,
+                WorkerEvent::LyricsLoaded { track_id, lyrics } => {
+                    let cur_id = ui
+                        .playback
+                        .track
+                        .as_ref()
+                        .map(|t| t.id.as_str())
+                        .unwrap_or("");
+                    if track_id == cur_id {
+                        if let Some(lyr) = lyrics {
+                            ui.lyrics = lyr;
+                            ui.lyrics_active_index = None;
+                        } else {
+                            ui.clear_lyrics();
+                        }
+                    }
+                }
+                WorkerEvent::TrackLikedChecked { track_id, liked } => {
+                    if liked {
+                        liked_track_ids.insert(track_id.clone());
+                    } else {
+                        liked_track_ids.remove(&track_id);
+                    }
+                    if let Some(ref mut tr) = ui.playback.track {
+                        if tr.id == track_id {
+                            tr.liked = liked;
+                        }
+                    }
+                }
+                WorkerEvent::LikeToggled { track_id, liked, ok } => {
+                    if !ok {
+                        let reverted = !liked;
+                        if reverted {
+                            liked_track_ids.insert(track_id.clone());
+                        } else {
+                            liked_track_ids.remove(&track_id);
+                        }
+                        if let Some(ref mut tr) = ui.playback.track {
+                            if tr.id == track_id {
+                                tr.liked = reverted;
+                            }
+                        }
+                    }
+                }
                 WorkerEvent::PlaybackPolled(pb) => {
                     ui.set_offline(false);
                     let mut pb = pb;
@@ -2977,9 +3393,22 @@ pub fn run_tv_app() -> Result<()> {
                                 enqueue_artwork_url(&surface, &img_pool, url);
                             }
                         }
+                        let mut state = state;
+                        if state.context.is_none() && ui.playback.context.is_some() {
+                            state.context = ui.playback.context.clone();
+                        }
+                        if let Some(ref mut tr) = state.track {
+                            if liked_track_ids.contains(&tr.id)
+                                || ui.liked_tracks.iter().any(|lt| lt.id == tr.id)
+                            {
+                                tr.liked = true;
+                            }
+                        }
+                        let polled_ms = state.progress_ms;
                         last_playback_poll_ms = t_ms;
-                        last_polled_progress_ms = state.progress_ms;
+                        last_polled_progress_ms = polled_ms;
                         ui.playback = state;
+                        ui.sync_progress(polled_ms, false);
                     }
                 }
                 WorkerEvent::AuthTokensUpdated(ts) => {
@@ -3004,7 +3433,7 @@ pub fn run_tv_app() -> Result<()> {
                             Some(config_dir.clone()),
                         ));
                     }
-                    ui.set_status("Signed in to Spotify", t_ms, 3_000);
+                    ui.set_status(spotirust_core::i18n::strings(config.language).status_signed_in, t_ms, 3_000);
                     worker.send(WorkerCmd::FetchHomeAndProfile);
                     worker.send(WorkerCmd::FetchDevices);
                 }
@@ -3023,7 +3452,7 @@ pub fn run_tv_app() -> Result<()> {
                             np.send(NativeCmd::AuthenticatePlaybackToken(playback_token));
                         }
                         ui.connection_status = "Connecting to LG TV Audio...".into();
-                        ui.set_status("Активация звука на ТВ...", t_ms, 4_000);
+                        // Silent activation — avoid noisy connecting toast
                     }
                 }
                 WorkerEvent::AuthError(msg) => {
@@ -3073,6 +3502,21 @@ pub fn run_tv_app() -> Result<()> {
                     &format!("Uploading texture #{} tid={:#x} {}x{}", logged_tex_uploads, tid, img.width, img.height),
                 );
             }
+            let accent = extract_dominant_accent(&img);
+            if accent_cache.len() >= 128 {
+                accent_cache.clear();
+            }
+            accent_cache.insert(tid, accent);
+            if let Some(cur_url) = ui
+                .playback
+                .track
+                .as_ref()
+                .and_then(|t| t.album.best_image_url())
+            {
+                if spotirust_ui::render::artwork_texture_id(cur_url) == tid {
+                    ui.now_playing_accent = Some(accent);
+                }
+            }
             surface.upload_rgba_texture(tid, &img);
         }
         if frame_uploads > 0 {
@@ -3104,7 +3548,39 @@ pub fn run_tv_app() -> Result<()> {
                 config.language,
                 &mut draw_list,
             );
-            surface.build_batch_with_atlases(&draw_list.commands, glyph_lookup, icon_lookup);
+            for cmd in &draw_list.commands {
+                if let spotirust_webos::DrawCmd::Text { text, bold, .. } = cmd {
+                    dynamic_font.warm_text(text, *bold);
+                }
+            }
+            if dynamic_font.take_dirty() {
+                surface.upload_font_atlas(
+                    dynamic_font.width(),
+                    dynamic_font.height(),
+                    dynamic_font.pixels(),
+                );
+            }
+            let dyn_inv_w = 1.0 / (dynamic_font.width() as f32);
+            let dyn_inv_h = 1.0 / (dynamic_font.height() as f32);
+            surface.build_batch_with_atlases(
+                &draw_list.commands,
+                |ch, bold, size| {
+                    let g = dynamic_font.lookup_cached(ch, bold)?;
+                    let scale = size / BAKED_SIZE;
+                    Some(GlyphUv {
+                        u0: (g.x as f32) * dyn_inv_w,
+                        v0: (g.y as f32) * dyn_inv_h,
+                        u1: ((g.x + g.w) as f32) * dyn_inv_w,
+                        v1: ((g.y + g.h) as f32) * dyn_inv_h,
+                        xoff: (g.xoff as f32) * scale,
+                        yoff: (g.yoff as f32) * scale,
+                        w: (g.w as f32) * scale,
+                        h: (g.h as f32) * scale,
+                        advance: ((g.adv_16 as f32) / 16.0) * scale,
+                    })
+                },
+                icon_lookup,
+            );
             surface.flush(BG_BASE);
             surface.swap_buffers();
             dirty = false;
@@ -3489,14 +3965,14 @@ mod tests {
             compute_wait_timeout_ms(false, false, false, false, false, ScreenId::Home, 0, 1_030, 1_000, 0),
             30
         );
-        // Playing on Lyrics uses 80ms check interval; NowPlaying uses 100ms
+        // Playing on Lyrics & NowPlaying uses 16ms (60 FPS) for smooth timeline & lyrics interpolation
         assert_eq!(
             compute_wait_timeout_ms(false, false, false, false, true, ScreenId::Lyrics, 0, 0, 1_000, 0),
-            80
+            16
         );
         assert_eq!(
             compute_wait_timeout_ms(false, false, false, false, true, ScreenId::NowPlaying, 0, 0, 1_000, 0),
-            100
+            16
         );
     }
 }

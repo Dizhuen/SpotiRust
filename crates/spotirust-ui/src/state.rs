@@ -237,6 +237,8 @@ pub enum UiAction {
     NextTrack,
     PrevTrack,
     SeekRelativeMs(i32),
+    SeekMs(u32),
+    CycleCrossfade,
     ToggleShuffle,
     CycleRepeat,
     ToggleLike,
@@ -311,6 +313,13 @@ pub struct UiState {
     pub scroll_y: f32,
     pub target_scroll_y: f32,
     pub rail_width: f32,
+    pub crossfade_secs: u8,
+    pub display_progress_ms: f64,
+    pub now_playing_accent: Option<[u8; 3]>,
+    pub screen_enter_anim: f32,
+    pub focus_anim: f32,
+    pub toast_anim: f32,
+    pub collection_total: usize,
 }
 
 impl Default for UiState {
@@ -363,6 +372,13 @@ impl UiState {
             scroll_y: 0.0,
             target_scroll_y: 0.0,
             rail_width: crate::theme::RAIL_COLLAPSED_W,
+            crossfade_secs: 0,
+            display_progress_ms: 0.0,
+            now_playing_accent: None,
+            screen_enter_anim: 1.0,
+            focus_anim: 1.0,
+            toast_anim: 0.0,
+            collection_total: 0,
         }
     }
 
@@ -398,6 +414,8 @@ impl UiState {
             self.focus = Self::default_focus_for(next);
             self.scroll_y = 0.0;
             self.target_scroll_y = 0.0;
+            self.screen_enter_anim = 0.0;
+            self.focus_anim = 0.0;
             if next == ScreenId::Lyrics {
                 self.lyrics_auto_sync = true;
                 self.sync_lyrics_viewport();
@@ -430,6 +448,69 @@ impl UiState {
             self.collection_detail.tracks = tracks;
             self.collection_detail.loading = false;
         }
+    }
+
+    pub fn append_collection_tracks(&mut self, uri: &str, tracks: Vec<Track>, total: usize) {
+        if self.collection_detail.uri == uri {
+            self.collection_detail.loading = false;
+            self.collection_detail.tracks.extend(tracks);
+            self.collection_total = total.max(self.collection_detail.tracks.len());
+        }
+    }
+
+    pub fn clear_lyrics(&mut self) {
+        self.lyrics = Lyrics::default();
+        self.lyrics_active_index = None;
+        self.lyrics_auto_sync = true;
+        if self.screen == ScreenId::Lyrics {
+            self.scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
+        }
+    }
+
+    /// Synchronizes smooth interpolated timeline (`display_progress_ms`) with an authoritative
+    /// playback position. Snaps on seek/track change or >1200ms drift; gently slews otherwise
+    /// so the progress bar and synced lyrics never jump or jitter backwards.
+    pub fn sync_progress(&mut self, authoritative_ms: u32, snap: bool) {
+        self.playback.progress_ms = authoritative_ms;
+        let auth = authoritative_ms as f64;
+        if snap || !self.playback.is_playing || (self.display_progress_ms - auth).abs() > 1200.0 {
+            self.display_progress_ms = auth;
+        } else if auth > self.display_progress_ms {
+            // Gently pull forward without abrupt jump
+            self.display_progress_ms += (auth - self.display_progress_ms) * 0.35;
+        } else if self.display_progress_ms - auth > 350.0 {
+            // Only pull back if significantly ahead (prevents poll jitter bounce)
+            self.display_progress_ms -= (self.display_progress_ms - auth) * 0.25;
+        }
+    }
+
+    pub fn display_progress_u32(&self) -> u32 {
+        let dur = self.playback.track.as_ref().map(|t| t.duration_ms).unwrap_or(u32::MAX);
+        if (self.playback.progress_ms as f64 - self.display_progress_ms).abs() > 1500.0 {
+            self.playback.progress_ms.min(dur)
+        } else if self.display_progress_ms > 0.0 {
+            (self.display_progress_ms.round() as u32).min(dur)
+        } else {
+            self.playback.progress_ms.min(dur)
+        }
+    }
+
+    pub fn display_progress_f32(&self) -> f32 {
+        let dur = self
+            .playback
+            .track
+            .as_ref()
+            .map(|t| t.duration_ms)
+            .unwrap_or(u32::MAX) as f64;
+        let val = if (self.playback.progress_ms as f64 - self.display_progress_ms).abs() > 1500.0
+            || (self.display_progress_ms == 0.0 && self.playback.progress_ms > 0)
+        {
+            self.playback.progress_ms as f64
+        } else {
+            self.display_progress_ms
+        };
+        val.clamp(0.0, dur) as f32
     }
 
     pub fn go_back(&mut self) -> Option<ScreenId> {
@@ -501,7 +582,7 @@ impl UiState {
             .rev()
             .find(|(_, l)| {
                 l.start_ms
-                    .map(|ms| ms <= self.playback.progress_ms)
+                    .map(|ms| ms <= self.display_progress_u32())
                     .unwrap_or(false)
             })
             .map(|(i, _)| i)
@@ -559,15 +640,49 @@ impl UiState {
 
     /// Advances animations/auto-sync only when needed and returns `true` iff any visible UI state changed.
     pub fn tick_changed(&mut self, dt_secs: f32) -> bool {
-        let mut changed = self.sync_lyrics_viewport_changed();
-        let alpha = (dt_secs * 14.0).clamp(0.05, 1.0);
+        let mut changed = false;
+        let clamped_dt = dt_secs.clamp(0.0, 0.1);
+
+        // Smooth 60 FPS timeline interpolation while playing
+        if self.playback.is_playing {
+            let dur = self
+                .playback
+                .track
+                .as_ref()
+                .map(|t| t.duration_ms as f64)
+                .unwrap_or(0.0);
+            if dur > 0.0 {
+                let prev = self.display_progress_ms;
+                if (self.display_progress_ms - self.playback.progress_ms as f64).abs() > 1500.0 {
+                    self.display_progress_ms = self.playback.progress_ms as f64;
+                }
+                self.display_progress_ms =
+                    (self.display_progress_ms + clamped_dt as f64 * 1000.0).min(dur);
+                if matches!(self.screen, ScreenId::NowPlaying | ScreenId::Lyrics)
+                    && (self.display_progress_ms - prev).abs() >= 1.0
+                {
+                    changed = true;
+                }
+            }
+        } else {
+            self.display_progress_ms = self.playback.progress_ms as f64;
+        }
+
+        if self.sync_lyrics_viewport_changed() {
+            changed = true;
+        }
+
+        // Softer exponential ease for lyrics scroll (eliminates abrupt jumps)
+        let scroll_speed = if self.screen == ScreenId::Lyrics { 9.5 } else { 14.0 };
+        let scroll_alpha = (clamped_dt * scroll_speed).clamp(0.05, 1.0);
+        let alpha = (clamped_dt * 14.0).clamp(0.05, 1.0);
 
         let scroll_diff = self.target_scroll_y - self.scroll_y;
         if scroll_diff != 0.0 {
             if scroll_diff.abs() < 0.5 {
                 self.scroll_y = self.target_scroll_y;
             } else {
-                self.scroll_y += scroll_diff * alpha;
+                self.scroll_y += scroll_diff * scroll_alpha;
                 if (self.target_scroll_y - self.scroll_y).abs() < 0.5 {
                     self.scroll_y = self.target_scroll_y;
                 }
@@ -593,18 +708,41 @@ impl UiState {
             changed = true;
         }
 
+        // Subtle screen enter & focus settle micro-animations
+        if self.screen_enter_anim < 1.0 {
+            self.screen_enter_anim = (self.screen_enter_anim + clamped_dt * 5.5).min(1.0);
+            changed = true;
+        }
+        if self.focus_anim < 1.0 {
+            self.focus_anim = (self.focus_anim + clamped_dt * 7.5).min(1.0);
+            changed = true;
+        }
+        let target_toast = if self.status_message.is_some() { 1.0 } else { 0.0 };
+        let toast_diff = target_toast - self.toast_anim;
+        if toast_diff.abs() > 0.01 {
+            self.toast_anim = (self.toast_anim + toast_diff * (clamped_dt * 12.0).clamp(0.08, 1.0)).clamp(0.0, 1.0);
+            if (target_toast - self.toast_anim).abs() <= 0.02 {
+                self.toast_anim = target_toast;
+            }
+            changed = true;
+        }
+
         changed
     }
 
-    /// Returns `true` while smooth scroll or collapsible rail animations are still settling.
+    /// Returns `true` while smooth scroll, rail, screen, focus, or toast animations are still settling.
     pub fn is_animating(&self) -> bool {
         let target_rail = if self.is_rail_expanded() {
             crate::theme::RAIL_EXPANDED_W
         } else {
             crate::theme::RAIL_COLLAPSED_W
         };
+        let target_toast = if self.status_message.is_some() { 1.0 } else { 0.0 };
         (self.target_scroll_y - self.scroll_y).abs() >= 0.5
             || (target_rail - self.rail_width).abs() >= 0.5
+            || self.screen_enter_anim < 1.0
+            || self.focus_anim < 1.0
+            || (target_toast - self.toast_anim).abs() > 0.01
     }
 
     /// Builds up to 8 Quick-Access shortcut tiles for the Spotify TV 2×4 top grid.
@@ -1309,7 +1447,13 @@ impl UiState {
                     self.lyrics_auto_sync = false;
                 }
                 let step = -delta as f32 * 48.0;
-                self.target_scroll_y = (self.target_scroll_y + step).clamp(0.0, 1200.0);
+                let max_scroll = match self.screen {
+                    ScreenId::CollectionDetail => (self.collection_detail.tracks.len() as f32 * 56.0).max(1200.0),
+                    ScreenId::Library => (self.liked_tracks.len() as f32 * 56.0).max(1200.0),
+                    ScreenId::Lyrics => (self.lyrics.lines.len() as f32 * 64.0).max(1200.0),
+                    _ => 1800.0,
+                };
+                self.target_scroll_y = (self.target_scroll_y + step).clamp(0.0, max_scroll);
                 // Do NOT call `ensure_focus_visible()` after wheel scrolling or it would
                 // immediately reset `target_scroll_y` back to the focused item.
             }
@@ -1323,6 +1467,9 @@ impl UiState {
             _ => {}
         }
 
+        if self.focus != prev_focus {
+            self.focus_anim = 0.0;
+        }
         actions.len() != actions_before
             || self.screen != prev_screen
             || self.focus != prev_focus
@@ -1379,6 +1526,76 @@ impl UiState {
             self.lyrics_active_index = Some(active);
             self.focus = FocusZone::LyricsLine(active);
             self.target_scroll_y = (active as f32 * 64.0 - 180.0).max(0.0);
+            return;
+        }
+        // Click directly on any synced lyrics line to seek (Item 10)
+        if self.screen == ScreenId::Lyrics
+            && !self.lyrics.lines.is_empty()
+            && x >= 400.0
+            && x <= 1220.0
+            && y >= 68.0
+            && y <= 664.0
+        {
+            let idx_f = ((y + self.scroll_y - 98.0) / 64.0).floor();
+            if idx_f >= 0.0 {
+                let idx = idx_f as usize;
+                if let Some(line) = self.lyrics.lines.get(idx) {
+                    self.focus = FocusZone::LyricsLine(idx);
+                    self.lyrics_active_index = Some(idx);
+                    if let Some(ms) = line.start_ms {
+                        self.sync_progress(ms, true);
+                        self.lyrics_auto_sync = true;
+                        self.target_scroll_y = (idx as f32 * 64.0 - 180.0).max(0.0);
+                        actions.push(UiAction::SeekMs(ms));
+                    }
+                    return;
+                }
+            }
+        }
+        // Click on NowPlaying top-right "Далее" (Up Next) card -> skip to next track (Item 13)
+        if self.screen == ScreenId::NowPlaying
+            && !self.queue_up_next.is_empty()
+            && x >= 804.0
+            && x <= 1184.0
+            && y >= 18.0
+            && y <= 90.0
+        {
+            actions.push(UiAction::NextTrack);
+            return;
+        }
+        // Click on CollectionDetail Play / Shuffle buttons (Item 15)
+        if self.screen == ScreenId::CollectionDetail && y >= 176.0 && y <= 232.0 {
+            if x >= 312.0 && x <= 496.0 {
+                self.focus = FocusZone::CollectionAction(0);
+                if !self.collection_detail.uri.is_empty() {
+                    actions.push(UiAction::PlayUri(self.collection_detail.uri.clone()));
+                }
+                return;
+            } else if x >= 504.0 && x <= 710.0 {
+                self.focus = FocusZone::CollectionAction(1);
+                if !self.collection_detail.uri.is_empty() {
+                    actions.push(UiAction::PlayCollectionShuffled(
+                        self.collection_detail.uri.clone(),
+                    ));
+                }
+                return;
+            }
+        }
+        // Click on Devices footer buttons (Language / Crossfade / Log Out)
+        if self.screen == ScreenId::Devices && y >= 564.0 && y <= 618.0 {
+            if x >= (crate::theme::RAIL_COLLAPSED_W + crate::theme::CONTENT_PAD_X) && x <= (crate::theme::RAIL_COLLAPSED_W + crate::theme::CONTENT_PAD_X) + 196.0 {
+                self.focus = FocusZone::DeviceFooter(0);
+                actions.push(UiAction::ToggleLanguage);
+                return;
+            } else if x >= (crate::theme::RAIL_COLLAPSED_W + crate::theme::CONTENT_PAD_X) + 206.0 && x <= (crate::theme::RAIL_COLLAPSED_W + crate::theme::CONTENT_PAD_X) + 462.0 {
+                self.focus = FocusZone::DeviceFooter(1);
+                actions.push(UiAction::CycleCrossfade);
+                return;
+            } else if x >= (crate::theme::RAIL_COLLAPSED_W + crate::theme::CONTENT_PAD_X) + 472.0 && x <= (crate::theme::RAIL_COLLAPSED_W + crate::theme::CONTENT_PAD_X) + 636.0 {
+                self.focus = FocusZone::DeviceFooter(2);
+                actions.push(UiAction::Logout);
+                return;
+            }
         }
     }
 
@@ -1537,7 +1754,7 @@ impl UiState {
             ScreenId::Home => self.handle_home_key(key, actions),
             ScreenId::CollectionDetail => self.handle_collection_key(key, actions),
             ScreenId::NowPlaying => self.handle_now_playing_key(key, actions),
-            ScreenId::Lyrics => self.handle_lyrics_key(key),
+            ScreenId::Lyrics => self.handle_lyrics_key(key, actions),
             ScreenId::Queue => self.handle_queue_key(key, actions),
             ScreenId::Library => self.handle_library_key(key, actions),
             ScreenId::Search => self.handle_search_key(key, actions),
@@ -1871,7 +2088,7 @@ impl UiState {
         }
     }
 
-    fn handle_lyrics_key(&mut self, key: RemoteKey) {
+    fn handle_lyrics_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
         let len = self.lyrics.lines.len();
         if len == 0 {
             return;
@@ -1906,6 +2123,15 @@ impl UiState {
                     let next = idx + 1;
                     self.lyrics_active_index = Some(next);
                     self.focus = FocusZone::LyricsLine(next);
+                }
+            }
+            (FocusZone::LyricsLine(idx), RemoteKey::Enter) => {
+                if let Some(ms) = self.lyrics.lines.get(idx).and_then(|l| l.start_ms) {
+                    self.sync_progress(ms, true);
+                    self.lyrics_auto_sync = true;
+                    self.lyrics_active_index = Some(idx);
+                    self.target_scroll_y = (idx as f32 * 64.0 - 180.0).max(0.0);
+                    actions.push(UiAction::SeekMs(ms));
                 }
             }
             (FocusZone::LyricsLine(_), RemoteKey::Right) if !self.lyrics_auto_sync => {
@@ -2312,8 +2538,14 @@ impl UiState {
             (FocusZone::DeviceFooter(1), RemoteKey::Left) => {
                 self.focus = FocusZone::DeviceFooter(0);
             }
+            (FocusZone::DeviceFooter(2), RemoteKey::Left) => {
+                self.focus = FocusZone::DeviceFooter(1);
+            }
             (FocusZone::DeviceFooter(0), RemoteKey::Right) => {
                 self.focus = FocusZone::DeviceFooter(1);
+            }
+            (FocusZone::DeviceFooter(1), RemoteKey::Right) => {
+                self.focus = FocusZone::DeviceFooter(2);
             }
             (FocusZone::DeviceFooter(_), RemoteKey::Up) => {
                 self.focus = FocusZone::DeviceRow(total_rows.saturating_sub(1));
@@ -2322,6 +2554,9 @@ impl UiState {
                 actions.push(UiAction::ToggleLanguage);
             }
             (FocusZone::DeviceFooter(1), RemoteKey::Enter) => {
+                actions.push(UiAction::CycleCrossfade);
+            }
+            (FocusZone::DeviceFooter(2), RemoteKey::Enter) => {
                 actions.push(UiAction::Logout);
             }
             _ => {}
