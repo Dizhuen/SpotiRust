@@ -1358,7 +1358,9 @@ mod imp {
                             let sess = session.clone();
                             let tx = ev_tx.clone();
                             tokio::spawn(async move {
-                                let res = if let Some(aid) = uri.strip_prefix("spotify:album:") {
+                                let res = if uri == "spotify:collection:tracks" {
+                                    crate::session_reads::fetch_liked_tracks(&sess).await
+                                } else if let Some(aid) = uri.strip_prefix("spotify:album:") {
                                     crate::session_reads::fetch_album_tracks(&sess, aid).await
                                 } else if let Some(pid) = uri.strip_prefix("spotify:playlist:") {
                                     crate::session_reads::fetch_playlist_tracks(&sess, pid).await

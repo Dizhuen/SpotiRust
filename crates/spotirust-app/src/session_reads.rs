@@ -21,7 +21,8 @@ use spotirust_core::models::{
 };
 
 const IMAGE_HOST: &str = "https://i.scdn.co/image/";
-const MAX_SESSION_COLLECTION_TRACKS: usize = 100;
+const MAX_SESSION_COLLECTION_TRACKS: usize = 200;
+const MAX_CONCURRENT_METADATA_READS: usize = 6;
 const MAX_SESSION_ARTIST_ALBUMS: usize = 12;
 const MAX_SESSION_ARTIST_SINGLES: usize = 12;
 const MAX_SESSION_ARTIST_APPEARS: usize = 6;
@@ -81,13 +82,94 @@ fn convert_track(t: &SessionTrack) -> Track {
 }
 
 async fn resolve_tracks(session: &Session, uris: &[SpotifyUri], cap: usize) -> Vec<Track> {
-    let mut out = Vec::with_capacity(uris.len().min(cap));
-    for uri in uris.iter().take(cap) {
-        if let Ok(tr) = SessionTrack::get(session, uri).await {
-            out.push(convert_track(&tr));
+    let count = uris.len().min(cap);
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut slots: Vec<Option<Track>> = vec![None; count];
+    let mut set: tokio::task::JoinSet<(usize, Option<Track>)> = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+
+    while next_idx < count && set.len() < MAX_CONCURRENT_METADATA_READS {
+        let idx = next_idx;
+        let uri = uris[idx].clone();
+        let sess = session.clone();
+        set.spawn(async move {
+            let tr = SessionTrack::get(&sess, &uri).await.ok().map(|t| convert_track(&t));
+            (idx, tr)
+        });
+        next_idx += 1;
+    }
+
+    while let Some(joined) = set.join_next().await {
+        if let Ok((idx, tr)) = joined {
+            slots[idx] = tr;
+        }
+        if next_idx < count {
+            let idx = next_idx;
+            let uri = uris[idx].clone();
+            let sess = session.clone();
+            set.spawn(async move {
+                let tr = SessionTrack::get(&sess, &uri).await.ok().map(|t| convert_track(&t));
+                (idx, tr)
+            });
+            next_idx += 1;
         }
     }
-    out
+
+    slots.into_iter().flatten().collect()
+}
+
+/// Fetches the authenticated user's Liked Songs (`spotify:user:<username>:collection`)
+/// over the active `librespot` session with **0 Web API calls**.
+pub async fn fetch_liked_tracks(session: &Session) -> Result<(Vec<Track>, usize), String> {
+    let username = session.username();
+    if username.is_empty() {
+        return Err("empty librespot session username".into());
+    }
+    let ctx_uri = format!("spotify:user:{}:collection", username);
+    let ctx = session
+        .spclient()
+        .get_context(&ctx_uri)
+        .await
+        .map_err(|e| format!("session get_context({}): {}", ctx_uri, e))?;
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut uris: Vec<SpotifyUri> = Vec::new();
+    for page in &ctx.pages {
+        for tr in &page.tracks {
+            let parsed = match tr.uri.as_deref().filter(|u| !u.is_empty()) {
+                Some(uri) => SpotifyUri::from_uri(uri).ok(),
+                None => tr
+                    .gid
+                    .as_deref()
+                    .and_then(|raw| SpotifyId::from_raw(raw).ok())
+                    .map(|id| SpotifyUri::Track { id }),
+            };
+            if let Some(uri) = parsed {
+                if matches!(uri, SpotifyUri::Track { .. }) {
+                    let key = uri.to_uri().unwrap_or_default();
+                    if !key.is_empty() && seen.insert(key) {
+                        uris.push(uri);
+                    }
+                }
+            }
+        }
+    }
+
+    if uris.is_empty() {
+        return Err("liked songs session context returned 0 tracks".into());
+    }
+
+    let total = uris.len();
+    let mut tracks = resolve_tracks(session, &uris, MAX_SESSION_COLLECTION_TRACKS).await;
+    for tr in &mut tracks {
+        tr.liked = true;
+    }
+    if tracks.is_empty() {
+        return Err("failed to resolve liked song metadata".into());
+    }
+    Ok((tracks, total))
 }
 
 async fn resolve_albums(
