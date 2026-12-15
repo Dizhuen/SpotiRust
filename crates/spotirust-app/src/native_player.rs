@@ -20,6 +20,7 @@ pub enum NativeCmd {
     Activate,
     PlayUri(String),
     PlayTrackList(Vec<String>),
+    #[allow(dead_code)]
     QueueUri(String),
     Pause,
     Resume,
@@ -60,6 +61,9 @@ pub enum NativeEvent {
         position_ms: u32,
     },
     Stopped,
+    EndOfTrack {
+        track_id: String,
+    },
     VolumeChanged(u8),
     Error(String),
 }
@@ -161,7 +165,10 @@ mod imp {
         CachedLibrespotBlob, NativeCmd, NativeEvent,
     };
     use crate::tv_log;
-    use librespot_connect::{ConnectConfig, LoadRequest, LoadRequestOptions, Spirc};
+    use librespot_connect::{
+        ConnectConfig, LoadContextOptions, LoadRequest, LoadRequestOptions,
+        Options as LoadOptions, Spirc,
+    };
     use librespot_core::authentication::Credentials;
     use librespot_core::cache::Cache;
     use librespot_core::config::{DeviceType, SessionConfig};
@@ -173,7 +180,7 @@ mod imp {
     };
     use librespot_playback::convert::Converter;
     use librespot_playback::decoder::AudioPacket;
-    use librespot_playback::mixer::{self, MixerConfig};
+    use librespot_playback::mixer::{self, Mixer, MixerConfig};
     use librespot_playback::player::{Player, PlayerEvent};
     use spotirust_audio::backend::{AudioBackend, AudioQuality};
     use spotirust_audio::decoder::{DitherMode, PcmConverter};
@@ -181,7 +188,7 @@ mod imp {
     use spotirust_audio::webos::WebOsAudioBackend;
     use spotirust_core::models::RepeatMode;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, AtomicU8, Ordering as AtomicOrdering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering as AtomicOrdering};
     use std::sync::{mpsc as std_mpsc, Arc};
     use std::thread;
     use std::time::Duration;
@@ -189,13 +196,23 @@ mod imp {
 
     const WEBOS_APP_ID: &str = "com.spotirust.app";
     const SAMPLE_RATE_HZ: u32 = 44_100;
-    const PCM_BACKPRESSURE_SLEEP_MS: u64 = 10;
-    const PCM_BACKPRESSURE_MAX_RETRIES: u32 = 200; // ~2.0s before surfacing a stall error
+    const PCM_BACKPRESSURE_SLEEP_MS: u64 = 20;
+    const PCM_BACKPRESSURE_MAX_RETRIES: u32 = 100; // ~2.0s before surfacing a stall error
     const INITIAL_BACKOFF_SECS: u64 = 1;
     const MAX_BACKOFF_SECS: u64 = 30;
     const POSITION_UPDATE_MS: u64 = 1_000;
     const SINK_SCRATCH_CAPACITY_BYTES: usize = 16_384;
     const DEFAULT_INITIAL_VOLUME_PCT: u8 = 80;
+    /// ~15 ms anti-click stereo-linked fade-in after flush/seek/skip (662 frames @ 44.1 kHz).
+    const ANTI_CLICK_FADE_FRAMES: u32 = 662;
+    const GATED_PACE_MAX_MS: u64 = 50;
+    const GATED_PACE_STEP_MS: u64 = 5;
+
+    #[inline]
+    fn send_native_event(tx: &std_mpsc::Sender<NativeEvent>, ev: NativeEvent) {
+        let _ = tx.send(ev);
+        spotirust_webos::wake_event_loop();
+    }
 
     /// Custom `librespot` audio sink routing decoded PCM through `SoftKneeLimiter` +
     /// TPDF `PcmConverter` (`f64 -> s16le`) directly into LG webOS `WebOsAudioBackend`.
@@ -216,26 +233,91 @@ mod imp {
         }
     }
 
+    /// Lock-free control block shared between the Spirc command/event loop and
+    /// `WebOsLibrespotSink` so explicit skips and seeks under `gapless: true`
+    /// immediately flush SDL2 buffers, gate stale old-decoder packets, reset
+    /// `SoftKneeLimiter`, and arm a 15 ms anti-click fade-in (matches `spotifast`
+    /// `AudioControl::interrupt` / `handle_player_event`).
+    pub(crate) struct SinkControl {
+        pub(crate) waiting_for_track: AtomicBool,
+        pub(crate) flush_and_reset: AtomicBool,
+        pub(crate) fade_in_pending: AtomicBool,
+    }
+
+    impl SinkControl {
+        pub(crate) fn new() -> Self {
+            Self {
+                waiting_for_track: AtomicBool::new(false),
+                flush_and_reset: AtomicBool::new(false),
+                fade_in_pending: AtomicBool::new(false),
+            }
+        }
+
+        /// Called immediately before explicit track loads/skips (`PlayUri`, `PlayTrackList`,
+        /// `Next`, `Prev`): gates stale old-decoder packets, requests immediate buffer flush
+        /// + DSP reset, and arms a short anti-click fade-in for the incoming track.
+        pub(crate) fn interrupt(&self) {
+            self.waiting_for_track.store(true, AtomicOrdering::Release);
+            self.flush_and_reset.store(true, AtomicOrdering::Release);
+            self.fade_in_pending.store(true, AtomicOrdering::Release);
+        }
+
+        /// Called immediately on explicit `SeekMs`: flushes pre-seek buffered PCM,
+        /// resets limiter history, and arms anti-click fade-in without gating packets.
+        pub(crate) fn request_seek_flush(&self) {
+            self.flush_and_reset.store(true, AtomicOrdering::Release);
+            self.fade_in_pending.store(true, AtomicOrdering::Release);
+        }
+
+        /// Releases the packet gate once librespot transitions to the new track.
+        pub(crate) fn on_track_changed(&self) {
+            self.waiting_for_track.store(false, AtomicOrdering::Release);
+        }
+
+        /// Handles confirmed `PlayerEvent::Seeked` (including remote seeks and `Prev`
+        /// rewinding the current track to 0 after `interrupt()`).
+        pub(crate) fn on_seeked(&self) {
+            self.flush_and_reset.store(true, AtomicOrdering::Release);
+            self.fade_in_pending.store(true, AtomicOrdering::Release);
+            self.waiting_for_track.store(false, AtomicOrdering::Release);
+        }
+
+        /// Releases any pending packet gate when playback stops.
+        pub(crate) fn on_stopped(&self) {
+            self.waiting_for_track.store(false, AtomicOrdering::Release);
+        }
+    }
+
     pub(crate) struct WebOsLibrespotSink {
         app_id: String,
         backend: Option<WebOsAudioBackend>,
+        loaded: bool,
+        started: bool,
+        pending_start_err: Option<String>,
         converter: PcmConverter,
         limiter: SoftKneeLimiter,
         pcm_scratch: Vec<u8>,
         crossfade: CrossfadeShared,
+        sink_control: Arc<SinkControl>,
         last_epoch: u32,
-        fade_in_pos: u64,
-        fade_in_len: u64,
+        fade_in_frame: u64,
+        fade_in_frames: u64,
         smooth_gain: f64,
+        anti_click_pos: u32,
+        anti_click_len: u32,
     }
 
     impl WebOsLibrespotSink {
         #[cfg(test)]
         pub(crate) fn new(app_id: &str) -> Self {
-            Self::new_with_crossfade(app_id, CrossfadeShared::new())
+            Self::new_with_controls(app_id, CrossfadeShared::new(), Arc::new(SinkControl::new()))
         }
 
-        pub(crate) fn new_with_crossfade(app_id: &str, crossfade: CrossfadeShared) -> Self {
+        pub(crate) fn new_with_controls(
+            app_id: &str,
+            crossfade: CrossfadeShared,
+            sink_control: Arc<SinkControl>,
+        ) -> Self {
             tv_log::log_line(
                 "NATIVE",
                 &format!(
@@ -246,20 +328,34 @@ mod imp {
             Self {
                 app_id: app_id.to_string(),
                 backend: None,
+                loaded: false,
+                started: false,
+                pending_start_err: None,
                 converter: PcmConverter::new(DitherMode::Tpdf),
                 limiter: SoftKneeLimiter::new(SAMPLE_RATE_HZ as f64),
                 pcm_scratch: Vec::with_capacity(SINK_SCRATCH_CAPACITY_BYTES),
                 last_epoch: crossfade.track_epoch.load(AtomicOrdering::Relaxed),
                 crossfade,
-                fade_in_pos: 0,
-                fade_in_len: 0,
+                sink_control,
+                fade_in_frame: 0,
+                fade_in_frames: 0,
                 smooth_gain: 1.0,
+                anti_click_pos: 0,
+                anti_click_len: 0,
             }
         }
 
         #[cfg(test)]
         pub(crate) fn pcm_scratch_capacity(&self) -> usize {
             self.pcm_scratch.capacity()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn backend_last_pcm_bytes(&self) -> &[u8] {
+            self.backend
+                .as_ref()
+                .map(|b| b.last_pcm_bytes())
+                .unwrap_or(&[])
         }
 
         fn ensure_backend(&mut self) -> &mut WebOsAudioBackend {
@@ -278,6 +374,12 @@ mod imp {
             let mut zero_write_retries = 0u32;
 
             while offset < bytes.len() {
+                // Abort stale packet immediately if a skip/seek interrupt arrived mid-write.
+                if self.sink_control.waiting_for_track.load(AtomicOrdering::Acquire)
+                    || self.sink_control.flush_and_reset.load(AtomicOrdering::Acquire)
+                {
+                    return Ok(());
+                }
                 let res = self.ensure_backend().feed_processed_pcm(&bytes[offset..]);
                 match res {
                     Ok(0) => {
@@ -308,28 +410,40 @@ mod imp {
 
     impl Sink for WebOsLibrespotSink {
         fn start(&mut self) -> SinkResult<()> {
+            // Never return Err from Sink::start (matches spotifast #623): librespot exits
+            // the player process on start() failure. Defer any backend open/play error to write().
             tv_log::log_line("NATIVE", "Sink::start");
+            self.pending_start_err = None;
             self.limiter.reset();
-            let backend = self.ensure_backend();
-            backend
-                .load_stream("pcm://librespot", AudioQuality::High320)
-                .map_err(|e| {
+            if !self.loaded {
+                let backend = self.ensure_backend();
+                if let Err(e) = backend.load_stream("pcm://librespot", AudioQuality::High320) {
                     let msg = format!("load_stream failed: {}", e);
                     tv_log::log_line("NATIVE", &format!("Error: {}", msg));
-                    SinkError::StateChange(msg)
-                })?;
-            let _ = backend.set_sample_rate(SAMPLE_RATE_HZ);
-            let _ = backend.set_volume(1.0);
-            backend.play().map_err(|e| {
+                    self.pending_start_err = Some(msg);
+                    return Ok(());
+                }
+                let _ = backend.set_sample_rate(SAMPLE_RATE_HZ);
+                let _ = backend.set_volume(1.0);
+                self.loaded = true;
+            }
+            if let Err(e) = self.ensure_backend().play() {
                 let msg = format!("play failed: {}", e);
                 tv_log::log_line("NATIVE", &format!("Error: {}", msg));
-                SinkError::StateChange(msg)
-            })?;
+                self.pending_start_err = Some(msg);
+                return Ok(());
+            }
+            self.started = true;
             Ok(())
         }
 
         fn stop(&mut self) -> SinkResult<()> {
+            // Pause and flush SDL2 audio device so paused/stopped playback costs ~0% idle CPU (#636).
             tv_log::log_line("NATIVE", "Sink::stop");
+            self.started = false;
+            self.pending_start_err = None;
+            self.anti_click_pos = 0;
+            self.anti_click_len = 0;
             if let Some(ref mut backend) = self.backend {
                 let _ = backend.pause();
                 backend.flush_buffers();
@@ -339,6 +453,73 @@ mod imp {
         }
 
         fn write(&mut self, packet: AudioPacket, _converter: &mut Converter) -> SinkResult<()> {
+            if let Some(err) = self.pending_start_err.take() {
+                return Err(SinkError::OnWrite(err));
+            }
+            // Handle skip/seek interrupts under `gapless: true` (librespot does not call Sink::stop).
+            if self
+                .sink_control
+                .flush_and_reset
+                .swap(false, AtomicOrdering::AcqRel)
+            {
+                if let Some(ref mut backend) = self.backend {
+                    backend.flush_buffers();
+                }
+                self.limiter.reset();
+                if self
+                    .sink_control
+                    .fade_in_pending
+                    .swap(false, AtomicOrdering::AcqRel)
+                {
+                    self.anti_click_pos = 0;
+                    self.anti_click_len = ANTI_CLICK_FADE_FRAMES;
+                }
+            }
+            // Pace and drop stale old-decoder packets while waiting for the new track.
+            // Without pacing, librespot spin-decodes the cached old track at 100% CPU and
+            // races to EndOfTrack before Connect loads the replacement (spotifast sink.rs:837-845).
+            if self
+                .sink_control
+                .waiting_for_track
+                .load(AtomicOrdering::Acquire)
+            {
+                let frames = match &packet {
+                    AudioPacket::Samples(s) => s.len() / 2,
+                    AudioPacket::Raw(b) => b.len() / 4,
+                };
+                if frames > 0 {
+                    let target = Duration::from_secs_f64(frames as f64 / SAMPLE_RATE_HZ as f64)
+                        .min(Duration::from_millis(GATED_PACE_MAX_MS));
+                    let step = Duration::from_millis(GATED_PACE_STEP_MS);
+                    let mut slept = Duration::ZERO;
+                    while slept < target
+                        && self
+                            .sink_control
+                            .waiting_for_track
+                            .load(AtomicOrdering::Acquire)
+                    {
+                        let chunk = (target - slept).min(step);
+                        thread::sleep(chunk);
+                        slept += chunk;
+                    }
+                }
+                return Ok(());
+            }
+            if !self.started {
+                if !self.loaded {
+                    let backend = self.ensure_backend();
+                    backend
+                        .load_stream("pcm://librespot", AudioQuality::High320)
+                        .map_err(|e| SinkError::OnWrite(format!("load_stream failed: {}", e)))?;
+                    let _ = backend.set_sample_rate(SAMPLE_RATE_HZ);
+                    let _ = backend.set_volume(1.0);
+                    self.loaded = true;
+                }
+                self.ensure_backend()
+                    .play()
+                    .map_err(|e| SinkError::OnWrite(format!("play failed: {}", e)))?;
+                self.started = true;
+            }
             match packet {
                 AudioPacket::Samples(mut samples) => {
                     if samples.is_empty() {
@@ -350,12 +531,12 @@ mod imp {
                         self.last_epoch = cur_epoch;
                         if cf_secs > 0 {
                             let in_secs = (cf_secs as f64 * 0.5).clamp(0.6, 4.0);
-                            self.fade_in_len = (in_secs * SAMPLE_RATE_HZ as f64) as u64 * 2;
-                            self.fade_in_pos = 0;
+                            self.fade_in_frames = (in_secs * SAMPLE_RATE_HZ as f64) as u64;
+                            self.fade_in_frame = 0;
                             self.smooth_gain = 0.0;
                         } else {
-                            self.fade_in_len = 0;
-                            self.fade_in_pos = 0;
+                            self.fade_in_frames = 0;
+                            self.fade_in_frame = 0;
                             self.smooth_gain = 1.0;
                         }
                     }
@@ -366,24 +547,60 @@ mod imp {
                             .load(AtomicOrdering::Relaxed)
                             .min(1000) as f64)
                             * 0.001;
-                        let slew = 1.0 / (SAMPLE_RATE_HZ as f64 * 0.04 * 2.0);
-                        for s in samples.iter_mut() {
-                            let in_gain = if self.fade_in_pos < self.fade_in_len && self.fade_in_len > 0 {
-                                let t = self.fade_in_pos as f64 / self.fade_in_len as f64;
-                                self.fade_in_pos += 1;
-                                (t * std::f64::consts::FRAC_PI_2).sin()
+                        // Unity fast-path: skip crossfade DSP entirely during steady-state playback.
+                        let fading_in = self.fade_in_frame < self.fade_in_frames;
+                        if fading_in
+                            || out_target < 0.9995
+                            || (self.smooth_gain - 1.0).abs() > 1e-6
+                        {
+                            // Stereo-linked per-frame ramp (40ms slew) with polynomial curve
+                            // t*(2-t) instead of 88,200 libm sin() calls/sec on ARMv7.
+                            let slew = 1.0 / (SAMPLE_RATE_HZ as f64 * 0.04);
+                            let inv_len = if self.fade_in_frames > 0 {
+                                1.0 / (self.fade_in_frames as f64)
                             } else {
-                                1.0
+                                0.0
                             };
-                            let target = (in_gain * out_target).clamp(0.0, 1.0);
-                            let diff = target - self.smooth_gain;
-                            if diff.abs() <= slew {
-                                self.smooth_gain = target;
-                            } else {
-                                self.smooth_gain += diff.signum() * slew;
+                            let mut gain = self.smooth_gain;
+                            for frame in samples.chunks_exact_mut(2) {
+                                let in_gain = if self.fade_in_frame < self.fade_in_frames {
+                                    let t = (self.fade_in_frame as f64) * inv_len;
+                                    self.fade_in_frame += 1;
+                                    t * (2.0 - t)
+                                } else {
+                                    1.0
+                                };
+                                let target = (in_gain * out_target).clamp(0.0, 1.0);
+                                let diff = target - gain;
+                                if diff.abs() <= slew {
+                                    gain = target;
+                                } else if diff > 0.0 {
+                                    gain += slew;
+                                } else {
+                                    gain -= slew;
+                                }
+                                frame[0] *= gain;
+                                frame[1] *= gain;
                             }
-                            *s *= self.smooth_gain;
+                            self.smooth_gain = gain;
                         }
+                    }
+                    // Short stereo-linked anti-click fade-in (~15 ms, zero-transcendental)
+                    // after explicit skip/seek flush to eliminate DC step clicks.
+                    if self.anti_click_pos < self.anti_click_len {
+                        let inv_len = 1.0 / (self.anti_click_len as f64);
+                        let mut pos = self.anti_click_pos;
+                        let len = self.anti_click_len;
+                        for frame in samples.chunks_exact_mut(2) {
+                            if pos >= len {
+                                break;
+                            }
+                            let gain = (pos as f64) * inv_len;
+                            frame[0] *= gain;
+                            frame[1] *= gain;
+                            pos += 1;
+                        }
+                        self.anti_click_pos = pos;
                     }
                     self.limiter.process_f64(&mut samples, 1.0);
                     self.pcm_scratch.clear();
@@ -463,6 +680,8 @@ mod imp {
                         let rt = match tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .max_blocking_threads(4)
+                            .thread_stack_size(512 * 1024)
+                            .thread_name("spotirust-blk")
                             .build()
                         {
                             Ok(rt) => {
@@ -475,8 +694,8 @@ mod imp {
                             Err(err) => {
                                 let msg = format!("Failed to start Tokio runtime: {}", err);
                                 tv_log::log_line("NATIVE", &format!("Error: {}", msg));
-                                let _ = ev_tx.send(NativeEvent::Disconnected(msg.clone()));
-                                let _ = ev_tx.send(NativeEvent::Error(msg));
+                                send_native_event(&ev_tx, NativeEvent::Disconnected(msg.clone()));
+                                send_native_event(&ev_tx, NativeEvent::Error(msg));
                                 return;
                             }
                         };
@@ -501,8 +720,8 @@ mod imp {
                         tv_log::record_crash("spotirust-librespot", &detail);
                         let msg = format!("Native player recovered from panic: {}", detail);
                         tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
-                        let _ = ev_tx_err.send(NativeEvent::Disconnected(msg.clone()));
-                        let _ = ev_tx_err.send(NativeEvent::Error(msg));
+                        send_native_event(&ev_tx_err, NativeEvent::Disconnected(msg.clone()));
+                        send_native_event(&ev_tx_err, NativeEvent::Error(msg));
                     }
                 });
 
@@ -588,7 +807,7 @@ mod imp {
                             "NATIVE",
                             "No cached librespot credentials; waiting for Playback activation via local web server",
                         );
-                        let _ = ev_tx.send(NativeEvent::Disconnected(
+                        send_native_event(&ev_tx, NativeEvent::Disconnected(
                             "Откройте http://<TV>:8989/ для активации звука на ТВ".to_string(),
                         ));
                     }
@@ -735,6 +954,7 @@ mod imp {
         ev_tx: &std_mpsc::Sender<NativeEvent>,
     ) -> SessionExit {
         let crossfade = CrossfadeShared::new();
+        let sink_control = Arc::new(SinkControl::new());
         let mut session_config = SessionConfig::default();
         if !device_id.is_empty() {
             session_config.device_id = device_id.to_string();
@@ -748,7 +968,7 @@ mod imp {
                 device_name, resolved_device_id
             ),
         );
-        let _ = ev_tx.send(NativeEvent::Connecting);
+        send_native_event(ev_tx, NativeEvent::Connecting);
 
         let session = Session::new(session_config, cache.clone());
 
@@ -757,8 +977,8 @@ mod imp {
             None => {
                 let msg = "No librespot software mixer available".to_string();
                 tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
-                let _ = ev_tx.send(NativeEvent::Disconnected(msg.clone()));
-                let _ = ev_tx.send(NativeEvent::Error(msg));
+                send_native_event(ev_tx, NativeEvent::Disconnected(msg.clone()));
+                send_native_event(ev_tx, NativeEvent::Error(msg));
                 return SessionExit::ReconnectBackoff;
             }
         };
@@ -773,8 +993,8 @@ mod imp {
             Err(err) => {
                 let msg = format!("Failed to initialize librespot mixer: {}", err);
                 tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
-                let _ = ev_tx.send(NativeEvent::Disconnected(msg.clone()));
-                let _ = ev_tx.send(NativeEvent::Error(msg));
+                send_native_event(ev_tx, NativeEvent::Disconnected(msg.clone()));
+                send_native_event(ev_tx, NativeEvent::Error(msg));
                 return SessionExit::ReconnectBackoff;
             }
         };
@@ -784,9 +1004,16 @@ mod imp {
             session.clone(),
             mixer.get_soft_volume(),
             {
-            let cf = crossfade.clone();
-            move || Box::new(WebOsLibrespotSink::new_with_crossfade(WEBOS_APP_ID, cf.clone()))
-        },
+                let cf = crossfade.clone();
+                let sc = Arc::clone(&sink_control);
+                move || {
+                    Box::new(WebOsLibrespotSink::new_with_controls(
+                        WEBOS_APP_ID,
+                        cf.clone(),
+                        Arc::clone(&sc),
+                    ))
+                }
+            },
         );
 
         let connect_config = ConnectConfig {
@@ -805,8 +1032,8 @@ mod imp {
                     Err(err) => {
                         let msg = format!("Invalid librespot blob credentials: {}", err);
                         tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
-                        let _ = ev_tx.send(NativeEvent::Disconnected(msg.clone()));
-                        let _ = ev_tx.send(NativeEvent::Error(msg));
+                        send_native_event(ev_tx, NativeEvent::Disconnected(msg.clone()));
+                        send_native_event(ev_tx, NativeEvent::Error(msg));
                         return SessionExit::ReconnectBackoff;
                     }
                 }
@@ -848,6 +1075,10 @@ mod imp {
                             &blob_creds.blob,
                             &resolved_device_id,
                         ) {
+                            // Drop the failed primary player/session before spawning the retry
+                            // player so two librespot player threads never coexist on webOS RAM.
+                            drop(player);
+                            drop(session);
                             let retry_session = Session::new(
                                 SessionConfig {
                                     device_id: resolved_device_id.clone(),
@@ -860,9 +1091,16 @@ mod imp {
                                 retry_session.clone(),
                                 mixer.get_soft_volume(),
                                 {
-            let cf = crossfade.clone();
-            move || Box::new(WebOsLibrespotSink::new_with_crossfade(WEBOS_APP_ID, cf.clone()))
-        },
+                                    let cf = crossfade.clone();
+                                    let sc = Arc::clone(&sink_control);
+                                    move || {
+                                        Box::new(WebOsLibrespotSink::new_with_controls(
+                                            WEBOS_APP_ID,
+                                            cf.clone(),
+                                            Arc::clone(&sc),
+                                        ))
+                                    }
+                                },
                             );
                             if let Ok(pair) = Spirc::new(
                                 connect_config,
@@ -884,12 +1122,14 @@ mod imp {
                                     pair.0,
                                     pair.1,
                                     retry_player,
+                                    mixer,
                                     resolved_device_id,
                                     device_name,
                                     config_dir,
                                     cmd_rx,
                                     ev_tx,
                                     crossfade.clone(),
+                                    Arc::clone(&sink_control),
                                 )
                                 .await;
                             }
@@ -900,8 +1140,8 @@ mod imp {
                 let err_str = err.to_string();
                 let msg = format!("Spotify Connect authentication failed: {}", err_str);
                 tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
-                let _ = ev_tx.send(NativeEvent::Disconnected(msg.clone()));
-                let _ = ev_tx.send(NativeEvent::Error(msg));
+                send_native_event(ev_tx, NativeEvent::Disconnected(msg.clone()));
+                send_native_event(ev_tx, NativeEvent::Error(msg));
                 if err_str.contains("INVALID_CREDENTIALS")
                     || err_str.contains("BadCredentials")
                     || err_str.contains("invalid_credentials")
@@ -920,28 +1160,55 @@ mod imp {
             spirc,
             spirc_task,
             player,
+            mixer,
             resolved_device_id,
             device_name,
             config_dir,
             cmd_rx,
             ev_tx,
             crossfade,
+            sink_control,
         )
         .await
+    }
+
+    struct PlaybackOptionsState {
+        shuffle: bool,
+        repeat: RepeatMode,
+    }
+
+    impl PlaybackOptionsState {
+        fn to_context_options(&self) -> Option<LoadContextOptions> {
+            let (repeat, repeat_track) = match self.repeat {
+                RepeatMode::Off => (false, false),
+                RepeatMode::Context => (true, false),
+                RepeatMode::Track => (false, true),
+            };
+            if !self.shuffle && !repeat && !repeat_track {
+                return None;
+            }
+            Some(LoadContextOptions::Options(LoadOptions {
+                shuffle: self.shuffle,
+                repeat,
+                repeat_track,
+            }))
+        }
     }
 
     async fn run_connected_loop<F: std::future::Future<Output = ()>>(
         spirc: Spirc,
         spirc_task: F,
         player: std::sync::Arc<Player>,
+        mixer: Arc<dyn Mixer>,
         resolved_device_id: String,
         device_name: &str,
         config_dir: Option<&std::path::Path>,
         cmd_rx: &mut tokio_mpsc::UnboundedReceiver<NativeCmd>,
         ev_tx: &std_mpsc::Sender<NativeEvent>,
         crossfade: CrossfadeShared,
+        sink_control: Arc<SinkControl>,
     ) -> SessionExit {
-        let _ = ev_tx.send(NativeEvent::Connected {
+        send_native_event(ev_tx, NativeEvent::Connected {
             device_id: resolved_device_id,
             device_name: device_name.to_string(),
         });
@@ -949,6 +1216,11 @@ mod imp {
         let mut player_events = player.get_player_event_channel();
         let mut current_track_duration_ms: u32 = 0;
         let mut is_playing = false;
+        let mut current_play_request_id: Option<u64> = None;
+        let mut playback_opts = PlaybackOptionsState {
+            shuffle: false,
+            repeat: RepeatMode::Off,
+        };
         tokio::pin!(spirc_task);
 
         loop {
@@ -956,19 +1228,27 @@ mod imp {
                 _ = &mut spirc_task => {
                     let msg = "Spotify Connect session closed; reconnecting".to_string();
                     tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
-                    let _ = ev_tx.send(NativeEvent::Stopped);
-                    let _ = ev_tx.send(NativeEvent::Disconnected(msg.clone()));
-                    let _ = ev_tx.send(NativeEvent::Error(msg));
+                    send_native_event(ev_tx, NativeEvent::Stopped);
+                    send_native_event(ev_tx, NativeEvent::Disconnected(msg.clone()));
+                    send_native_event(ev_tx, NativeEvent::Error(msg));
                     return SessionExit::ReconnectBackoff;
                 }
                 maybe_ev = player_events.recv() => {
                     match maybe_ev {
-                        Some(ev) => forward_player_event(ev, &mut is_playing, &mut current_track_duration_ms, &crossfade, ev_tx),
+                        Some(ev) => forward_player_event(
+                            ev,
+                            &mut is_playing,
+                            &mut current_track_duration_ms,
+                            &mut current_play_request_id,
+                            &crossfade,
+                            sink_control.as_ref(),
+                            ev_tx,
+                        ),
                         None => {
                             let msg = "Player event channel closed; reconnecting".to_string();
                             tv_log::log_line("NATIVE", &format!("Disconnected: {}", msg));
-                            let _ = ev_tx.send(NativeEvent::Stopped);
-                            let _ = ev_tx.send(NativeEvent::Disconnected(msg));
+                            send_native_event(ev_tx, NativeEvent::Stopped);
+                            send_native_event(ev_tx, NativeEvent::Disconnected(msg));
                             return SessionExit::ReconnectBackoff;
                         }
                     }
@@ -978,8 +1258,8 @@ mod imp {
                         Some(NativeCmd::Shutdown) | None => {
                             tv_log::log_line("NATIVE", "Disconnected: shutdown requested");
                             let _ = spirc.shutdown();
-                            let _ = ev_tx.send(NativeEvent::Stopped);
-                            let _ = ev_tx.send(NativeEvent::Disconnected("Shutdown".to_string()));
+                            send_native_event(ev_tx, NativeEvent::Stopped);
+                            send_native_event(ev_tx, NativeEvent::Disconnected("Shutdown".to_string()));
                             return SessionExit::Shutdown;
                         }
                         Some(NativeCmd::AuthenticatePlaybackToken(new_token)) => {
@@ -988,7 +1268,7 @@ mod imp {
                                 "Updating playback token; reconnecting Spirc",
                             );
                             let _ = spirc.shutdown();
-                            let _ = ev_tx.send(NativeEvent::Disconnected(
+                            send_native_event(ev_tx, NativeEvent::Disconnected(
                                 "Refreshing playback token".to_string(),
                             ));
                             return SessionExit::ReconnectImmediate(AuthMethod::AccessToken(new_token));
@@ -1007,7 +1287,7 @@ mod imp {
                                 }
                             }
                             let _ = spirc.shutdown();
-                            let _ = ev_tx.send(NativeEvent::Disconnected(
+                            send_native_event(ev_tx, NativeEvent::Disconnected(
                                 "Switching to blob credentials".to_string(),
                             ));
                             return SessionExit::ReconnectImmediate(AuthMethod::Blob {
@@ -1024,7 +1304,15 @@ mod imp {
                             tv_log::log_line("NATIVE", &format!("Cmd::SetCrossfade({}s)", clamped));
                         }
                         Some(cmd) => {
-                            dispatch_spirc_command(&spirc, cmd, ev_tx);
+                            dispatch_spirc_command(
+                                &spirc,
+                                mixer.as_ref(),
+                                &mut playback_opts,
+                                sink_control.as_ref(),
+                                is_playing,
+                                cmd,
+                                ev_tx,
+                            );
                         }
                     }
                 }
@@ -1034,9 +1322,14 @@ mod imp {
 
     fn dispatch_spirc_command(
         spirc: &Spirc,
+        mixer: &dyn Mixer,
+        playback_opts: &mut PlaybackOptionsState,
+        sink_control: &SinkControl,
+        is_playing: bool,
         cmd: NativeCmd,
         ev_tx: &std_mpsc::Sender<NativeEvent>,
     ) {
+        let mut interrupted = false;
         let res = match cmd {
             NativeCmd::Activate => {
                 tv_log::log_line("NATIVE", "Cmd::Activate (acquiring Spotify Connect control)");
@@ -1048,8 +1341,13 @@ mod imp {
                     "NATIVE",
                     &format!("PlayUri uri={} single_item={} (activating Spirc first)", uri, single),
                 );
+                if is_playing {
+                    sink_control.interrupt();
+                    interrupted = true;
+                }
                 let opts = LoadRequestOptions {
                     start_playing: true,
+                    context_options: playback_opts.to_context_options(),
                     ..LoadRequestOptions::default()
                 };
                 let request = if single {
@@ -1071,15 +1369,20 @@ mod imp {
                 if valid_uris.is_empty() {
                     let msg = "PlayTrackList called with no valid Spotify track URIs".to_string();
                     tv_log::log_line("NATIVE", &format!("Error: {}", msg));
-                    let _ = ev_tx.send(NativeEvent::Error(msg));
+                    send_native_event(ev_tx, NativeEvent::Error(msg));
                     return;
                 }
                 tv_log::log_line(
                     "NATIVE",
                     &format!("PlayTrackList count={} (activating Spirc first)", valid_uris.len()),
                 );
+                if is_playing {
+                    sink_control.interrupt();
+                    interrupted = true;
+                }
                 let opts = LoadRequestOptions {
                     start_playing: true,
+                    context_options: playback_opts.to_context_options(),
                     ..LoadRequestOptions::default()
                 };
                 if let Err(e) = spirc.activate() {
@@ -1087,57 +1390,59 @@ mod imp {
                 }
                 spirc.load(LoadRequest::from_tracks(valid_uris, opts))
             }
-            NativeCmd::QueueUri(uri) => match SpotifyUri::from_uri(&uri) {
-                Ok(_) => {
-                    tv_log::log_line("NATIVE", &format!("QueueUri uri={}", uri));
-                    let opts = LoadRequestOptions {
-                        start_playing: true,
-                        ..LoadRequestOptions::default()
-                    };
-                    let _ = spirc.activate();
-                    spirc.load(LoadRequest::from_tracks(vec![uri], opts))
-                }
-                Err(err) => {
-                    let msg = format!("Invalid Spotify URI '{}': {}", uri, err);
-                    tv_log::log_line("NATIVE", &format!("Error: {}", msg));
-                    let _ = ev_tx.send(NativeEvent::Error(msg));
-                    return;
-                }
-            },
+            NativeCmd::QueueUri(uri) => {
+                // Note: librespot-connect 0.8.0 does not expose `Spirc::add_to_queue` publicly.
+                // NEVER interrupt or replace the currently playing track; SmartQueue manages
+                // manual FIFO queuing in app.rs and syncs the updated track list on skip/EndOfTrack.
+                tv_log::log_line(
+                    "NATIVE",
+                    &format!("QueueUri deferred to SmartQueue (no-interrupt): {}", uri),
+                );
+                Ok(())
+            }
             NativeCmd::Pause => {
                 tv_log::log_line("NATIVE", "Cmd::Pause");
                 spirc.pause()
             }
             NativeCmd::Resume => {
                 tv_log::log_line("NATIVE", "Cmd::Resume");
-                let _ = spirc.activate();
                 spirc.play()
             }
             NativeCmd::Next => {
                 tv_log::log_line("NATIVE", "Cmd::Next");
-                let _ = spirc.activate();
+                if is_playing {
+                    sink_control.interrupt();
+                    interrupted = true;
+                }
                 spirc.next()
             }
             NativeCmd::Prev => {
                 tv_log::log_line("NATIVE", "Cmd::Prev");
-                let _ = spirc.activate();
+                if is_playing {
+                    sink_control.interrupt();
+                    interrupted = true;
+                }
                 spirc.prev()
             }
             NativeCmd::SeekMs(position_ms) => {
                 tv_log::log_line("NATIVE", &format!("Cmd::SeekMs({})", position_ms));
-                let _ = spirc.activate();
+                sink_control.request_seek_flush();
                 spirc.set_position_ms(position_ms)
             }
             NativeCmd::SetVolume(vol_pct) => {
                 tv_log::log_line("NATIVE", &format!("Cmd::SetVolume({}%)", vol_pct));
-                spirc.set_volume(volume_u8_to_u16(vol_pct))
+                let vol_u16 = volume_u8_to_u16(vol_pct);
+                // Apply to SoftMixer immediately so local volume responds without waiting
+                // for a Spotify Connect server round-trip (matches spotifast/src/player.rs).
+                mixer.set_volume(vol_u16);
+                spirc.set_volume(vol_u16)
             }
             NativeCmd::SetShuffle(enabled) => {
-                let _ = spirc.activate();
+                playback_opts.shuffle = enabled;
                 spirc.shuffle(enabled)
             }
             NativeCmd::SetRepeat(mode) => {
-                let _ = spirc.activate();
+                playback_opts.repeat = mode;
                 match mode {
                     RepeatMode::Off => {
                         let _ = spirc.repeat_track(false);
@@ -1160,21 +1465,62 @@ mod imp {
         };
 
         if let Err(err) = res {
+            if interrupted {
+                sink_control.on_stopped();
+            }
             let msg = format!("Spotify Connect command failed: {}", err);
             tv_log::log_line("NATIVE", &format!("Error: {}", msg));
-            let _ = ev_tx.send(NativeEvent::Error(msg));
+            send_native_event(ev_tx, NativeEvent::Error(msg));
         }
     }
 
-    fn forward_player_event(
+    fn update_crossfade_out_gain(
+        crossfade: &CrossfadeShared,
+        duration_ms: u32,
+        position_ms: u32,
+    ) {
+        let cf_secs = crossfade.secs.load(AtomicOrdering::Relaxed) as u32;
+        if cf_secs > 0 && duration_ms > cf_secs * 1000 {
+            let rem = duration_ms.saturating_sub(position_ms);
+            let fade_ms = cf_secs * 1000;
+            if rem < fade_ms {
+                let frac = (rem as f32 / fade_ms as f32).clamp(0.0, 1.0);
+                crossfade
+                    .out_gain_permille
+                    .store((frac * 1000.0) as u32, AtomicOrdering::Relaxed);
+                return;
+            }
+        }
+        crossfade
+            .out_gain_permille
+            .store(1000, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn forward_player_event(
         ev: PlayerEvent,
         is_playing: &mut bool,
         current_track_duration_ms: &mut u32,
+        current_play_request_id: &mut Option<u64>,
         crossfade: &CrossfadeShared,
+        sink_control: &SinkControl,
         ev_tx: &std_mpsc::Sender<NativeEvent>,
     ) {
+        // Track the active play request ID and drop stale events from superseded loads
+        // (matches spotifast/src/player.rs:1287-1299).
+        if let PlayerEvent::PlayRequestIdChanged { play_request_id } = ev {
+            *current_play_request_id = Some(play_request_id);
+            return;
+        }
+        if let (Some(active_id), Some(ev_id)) = (*current_play_request_id, ev.get_play_request_id())
+        {
+            if ev_id != active_id {
+                return;
+            }
+        }
+
         match ev {
             PlayerEvent::TrackChanged { audio_item } => {
+                sink_control.on_track_changed();
                 crossfade.out_gain_permille.store(1000, AtomicOrdering::Relaxed);
                 crossfade.track_epoch.fetch_add(1, AtomicOrdering::Relaxed);
                 *current_track_duration_ms = audio_item.duration_ms;
@@ -1211,7 +1557,7 @@ mod imp {
                     ),
                 );
 
-                let _ = ev_tx.send(NativeEvent::TrackChanged {
+                send_native_event(ev_tx, NativeEvent::TrackChanged {
                     track_id: audio_item.track_id.to_id().unwrap_or_default(),
                     uri: audio_item.uri.clone(),
                     name: audio_item.name.clone(),
@@ -1228,19 +1574,9 @@ mod imp {
                 tv_log::log_line("NATIVE", &format!("PlayerEvent::Loading {}", uri_str));
             }
             PlayerEvent::Playing { position_ms, .. } => {
-                let cf_secs = crossfade.secs.load(AtomicOrdering::Relaxed) as u32;
-                if cf_secs > 0 && *current_track_duration_ms > cf_secs * 1000 {
-                    let rem = current_track_duration_ms.saturating_sub(position_ms);
-                    let fade_ms = cf_secs * 1000;
-                    if rem < fade_ms {
-                        let frac = (rem as f32 / fade_ms as f32).clamp(0.0, 1.0);
-                        crossfade.out_gain_permille.store((frac * 1000.0) as u32, AtomicOrdering::Relaxed);
-                    } else {
-                        crossfade.out_gain_permille.store(1000, AtomicOrdering::Relaxed);
-                    }
-                } else {
-                    crossfade.out_gain_permille.store(1000, AtomicOrdering::Relaxed);
-                }
+                // Do NOT ungate waiting_for_track here (matches spotifast/src/sink.rs:140-157):
+                // stale Playing events from the outgoing track would release the gate early.
+                update_crossfade_out_gain(crossfade, *current_track_duration_ms, position_ms);
                 if !*is_playing {
                     tv_log::log_line(
                         "NATIVE",
@@ -1248,35 +1584,61 @@ mod imp {
                     );
                 }
                 *is_playing = true;
-                let _ = ev_tx.send(NativeEvent::Playing { position_ms });
+                send_native_event(ev_tx, NativeEvent::Playing { position_ms });
             }
             PlayerEvent::Paused { position_ms, .. } => {
                 *is_playing = false;
-                let _ = ev_tx.send(NativeEvent::Paused { position_ms });
+                crossfade
+                    .out_gain_permille
+                    .store(1000, AtomicOrdering::Relaxed);
+                send_native_event(ev_tx, NativeEvent::Paused { position_ms });
             }
             PlayerEvent::Stopped { .. } => {
                 *is_playing = false;
-                let _ = ev_tx.send(NativeEvent::Stopped);
+                sink_control.on_stopped();
+                crossfade
+                    .out_gain_permille
+                    .store(1000, AtomicOrdering::Relaxed);
+                send_native_event(ev_tx, NativeEvent::Stopped);
+            }
+            PlayerEvent::Seeked { position_ms, .. } => {
+                // Flush stale pre-seek PCM, reset limiter, arm anti-click fade-in, and
+                // release waiting_for_track (handles Prev rewinding current track to 0).
+                sink_control.on_seeked();
+                if *is_playing {
+                    update_crossfade_out_gain(crossfade, *current_track_duration_ms, position_ms);
+                    send_native_event(ev_tx, NativeEvent::Playing { position_ms });
+                } else {
+                    send_native_event(ev_tx, NativeEvent::Paused { position_ms });
+                }
             }
             PlayerEvent::PositionChanged { position_ms, .. }
-            | PlayerEvent::PositionCorrection { position_ms, .. }
-            | PlayerEvent::Seeked { position_ms, .. } => {
+            | PlayerEvent::PositionCorrection { position_ms, .. } => {
                 if *is_playing {
-                    let _ = ev_tx.send(NativeEvent::Playing { position_ms });
+                    update_crossfade_out_gain(crossfade, *current_track_duration_ms, position_ms);
+                    send_native_event(ev_tx, NativeEvent::Playing { position_ms });
                 } else {
-                    let _ = ev_tx.send(NativeEvent::Paused { position_ms });
+                    send_native_event(ev_tx, NativeEvent::Paused { position_ms });
                 }
             }
             PlayerEvent::VolumeChanged { volume } => {
-                let _ = ev_tx.send(NativeEvent::VolumeChanged(volume_u16_to_u8(volume)));
+                send_native_event(ev_tx, NativeEvent::VolumeChanged(volume_u16_to_u8(volume)));
+            }
+            PlayerEvent::EndOfTrack { track_id, .. } => {
+                *is_playing = false;
+                let id = track_id.to_id().unwrap_or_default();
+                tv_log::log_line("NATIVE", &format!("PlayerEvent::EndOfTrack id={}", id));
+                send_native_event(ev_tx, NativeEvent::EndOfTrack { track_id: id });
             }
             PlayerEvent::Unavailable { track_id, .. } => {
+                *is_playing = false;
+                sink_control.on_stopped();
                 let uri_str = track_id
                     .to_uri()
                     .unwrap_or_else(|_| format!("{:?}", track_id));
                 let msg = format!("Track unavailable: {}", uri_str);
                 tv_log::log_line("NATIVE", &format!("Error: {}", msg));
-                let _ = ev_tx.send(NativeEvent::Error(msg));
+                send_native_event(ev_tx, NativeEvent::Error(msg));
             }
             _ => {}
         }
@@ -1432,5 +1794,207 @@ mod tests {
             cfg.position_update_interval,
             Some(std::time::Duration::from_millis(1_000))
         );
+    }
+
+    #[cfg(feature = "native-playback")]
+    #[test]
+    fn sink_control_interrupt_gates_stale_packets_flushes_and_ungates_on_track_changed() {
+        use librespot_playback::audio_backend::Sink;
+        use librespot_playback::convert::Converter;
+        use librespot_playback::decoder::AudioPacket;
+        use std::sync::Arc;
+
+        let crossfade = imp::CrossfadeShared::new();
+        let control = Arc::new(imp::SinkControl::new());
+        let mut sink = imp::WebOsLibrespotSink::new_with_controls(
+            "com.spotirust.tv",
+            crossfade,
+            Arc::clone(&control),
+        );
+        let mut converter = Converter::new(None);
+        sink.start().expect("start should succeed");
+
+        // 1. Write initial PCM from track A; verify it is queued into the backend.
+        sink.write(AudioPacket::Samples(vec![0.5_f64; 512]), &mut converter)
+            .expect("initial write should succeed");
+        assert!(
+            !sink.backend_last_pcm_bytes().is_empty(),
+            "backend should hold queued PCM before interrupt"
+        );
+
+        // 2. Explicit skip -> interrupt() gates stale packets, flushes, and paces decoder.
+        control.interrupt();
+        let t0 = std::time::Instant::now();
+        // 2048 stereo samples = 1024 frames (~23.2 ms @ 44.1 kHz) -> must pace, not spin at 0 ms.
+        sink.write(AudioPacket::Samples(vec![0.8_f64; 2048]), &mut converter)
+            .expect("gated stale write should return Ok after pacing");
+        assert!(
+            t0.elapsed() >= std::time::Duration::from_millis(15),
+            "gated write must pace decoder instead of spin-returning immediately (elapsed={:?})",
+            t0.elapsed()
+        );
+        assert!(
+            sink.backend_last_pcm_bytes().is_empty(),
+            "stale track A buffer must be flushed and stale packet discarded while gated"
+        );
+
+        // Second stale packet while still gated must also be dropped without queuing.
+        sink.write(AudioPacket::Raw(vec![0x42u8; 256]), &mut converter)
+            .expect("gated stale raw write should return Ok");
+        assert!(sink.backend_last_pcm_bytes().is_empty());
+
+        // 3. TrackChanged arrives -> ungate; new track B PCM passes through with 15ms anti-click fade-in.
+        control.on_track_changed();
+        // Write 1024 stereo frames (2048 f64 samples, > 662 fade frames + 220 limiter look-ahead).
+        sink.write(AudioPacket::Samples(vec![0.5_f64; 2048]), &mut converter)
+            .expect("new track write after ungate should succeed");
+        let pcm = sink.backend_last_pcm_bytes();
+        assert_eq!(pcm.len(), 2048 * 2);
+        // First non-lookahead frames should be attenuated near 0, final frames near full 0.5 (~16384).
+        let first_sample = i16::from_le_bytes([pcm[0], pcm[1]]).abs();
+        let last_sample = i16::from_le_bytes([pcm[pcm.len() - 4], pcm[pcm.len() - 3]]).abs();
+        assert!(
+            first_sample < 64,
+            "first sample after interrupt should be near zero (anti-click fade-in), got {}",
+            first_sample
+        );
+        assert!(
+            last_sample > 12_000,
+            "tail sample after 15ms fade-in should reach full amplitude, got {}",
+            last_sample
+        );
+    }
+
+    #[cfg(feature = "native-playback")]
+    #[test]
+    fn sink_control_seek_flush_resets_buffer_limiter_and_releases_prev_gate() {
+        use librespot_playback::audio_backend::Sink;
+        use librespot_playback::convert::Converter;
+        use librespot_playback::decoder::AudioPacket;
+        use std::sync::Arc;
+
+        let crossfade = imp::CrossfadeShared::new();
+        let control = Arc::new(imp::SinkControl::new());
+        let mut sink = imp::WebOsLibrespotSink::new_with_controls(
+            "com.spotirust.tv",
+            crossfade,
+            Arc::clone(&control),
+        );
+        let mut converter = Converter::new(None);
+        sink.start().expect("start should succeed");
+
+        // Prime backend buffer and limiter with loud pre-seek audio.
+        sink.write(AudioPacket::Samples(vec![0.95_f64; 2048]), &mut converter)
+            .expect("pre-seek write should succeed");
+        let pre_len = sink.backend_last_pcm_bytes().len();
+        assert_eq!(pre_len, 2048 * 2);
+
+        // Explicit SeekMs -> flush pre-seek buffer & reset limiter without gating packets.
+        control.request_seek_flush();
+        sink.write(AudioPacket::Samples(vec![0.4_f64; 2048]), &mut converter)
+            .expect("post-seek write should succeed immediately");
+        let post_pcm = sink.backend_last_pcm_bytes();
+        // Because pre-seek buffer was flushed first, length equals ONLY the post-seek packet.
+        assert_eq!(
+            post_pcm.len(),
+            2048 * 2,
+            "pre-seek PCM must be flushed before queuing post-seek PCM"
+        );
+        let first_sample = i16::from_le_bytes([post_pcm[0], post_pcm[1]]).abs();
+        let last_sample =
+            i16::from_le_bytes([post_pcm[post_pcm.len() - 4], post_pcm[post_pcm.len() - 3]])
+                .abs();
+        assert!(
+            first_sample < 64,
+            "first post-seek sample must be faded near zero, got {}",
+            first_sample
+        );
+        assert!(
+            last_sample > 9_000,
+            "post-seek audio should ramp cleanly to target level, got {}",
+            last_sample
+        );
+
+        // Prev rewind case: interrupt() gates packets, then PlayerEvent::Seeked (on_seeked)
+        // must flush AND release waiting_for_track so rewound track audio plays immediately.
+        control.interrupt();
+        control.on_seeked();
+        sink.write(AudioPacket::Samples(vec![0.3_f64; 512]), &mut converter)
+            .expect("rewound audio after on_seeked should pass through");
+        assert_eq!(sink.backend_last_pcm_bytes().len(), 512 * 2);
+    }
+
+    #[cfg(feature = "native-playback")]
+    #[test]
+    fn sink_control_playing_does_not_ungate_and_unavailable_releases_gate() {
+        use librespot_core::SpotifyUri;
+        use librespot_playback::player::PlayerEvent;
+        use std::sync::atomic::Ordering as AtomicOrdering;
+        use std::sync::mpsc;
+
+        let crossfade = imp::CrossfadeShared::new();
+        let control = imp::SinkControl::new();
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let mut is_playing = true;
+        let mut dur_ms = 180_000u32;
+        let mut req_id = None;
+        let track_id = SpotifyUri::from_uri("spotify:track:4cOdK2wGLETKBW3PvgPWqT").unwrap();
+
+        control.interrupt();
+        assert!(control.waiting_for_track.load(AtomicOrdering::Acquire));
+
+        // Stale Playing event must NOT release waiting_for_track prematurely.
+        imp::forward_player_event(
+            PlayerEvent::Playing {
+                play_request_id: 1,
+                track_id: track_id.clone(),
+                position_ms: 12_000,
+            },
+            &mut is_playing,
+            &mut dur_ms,
+            &mut req_id,
+            &crossfade,
+            &control,
+            &ev_tx,
+        );
+        assert!(
+            control.waiting_for_track.load(AtomicOrdering::Acquire),
+            "PlayerEvent::Playing must not release waiting_for_track"
+        );
+
+        // PlayerEvent::Unavailable must release waiting_for_track and clear is_playing.
+        imp::forward_player_event(
+            PlayerEvent::Unavailable {
+                play_request_id: 1,
+                track_id: track_id.clone(),
+            },
+            &mut is_playing,
+            &mut dur_ms,
+            &mut req_id,
+            &crossfade,
+            &control,
+            &ev_tx,
+        );
+        assert!(
+            !control.waiting_for_track.load(AtomicOrdering::Acquire),
+            "PlayerEvent::Unavailable must release waiting_for_track"
+        );
+        assert!(!is_playing);
+
+        // PlayerEvent::EndOfTrack must clear is_playing.
+        is_playing = true;
+        imp::forward_player_event(
+            PlayerEvent::EndOfTrack {
+                play_request_id: 1,
+                track_id,
+            },
+            &mut is_playing,
+            &mut dur_ms,
+            &mut req_id,
+            &crossfade,
+            &control,
+            &ev_tx,
+        );
+        assert!(!is_playing);
     }
 }

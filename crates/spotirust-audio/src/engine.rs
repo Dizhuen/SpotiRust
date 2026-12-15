@@ -671,8 +671,8 @@ impl SoftKneeLimiter {
 
             let out_l = (due[0] * gain).clamp(-ceiling, ceiling);
             let out_r = (due[1] * gain).clamp(-ceiling, ceiling);
-            let s_l = (out_l * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
-            let s_r = (out_r * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+            let s_l = round_clamp_i16_f64(out_l * 32767.0);
+            let s_r = round_clamp_i16_f64(out_r * 32767.0);
             let lb = s_l.to_le_bytes();
             let rb = s_r.to_le_bytes();
             frame[0] = lb[0];
@@ -688,6 +688,18 @@ impl SoftKneeLimiter {
 // ============================================================================
 // Smooth Volume Ramp & Click-Free Seek/Transport Fade Envelope (`spotifast`)
 // ============================================================================
+
+#[inline]
+fn round_clamp_i16_f64(v: f64) -> i16 {
+    let c = v.clamp(-32768.0, 32767.0);
+    (if c >= 0.0 { c + 0.5 } else { c - 0.5 }) as i16
+}
+
+#[inline]
+fn round_clamp_i16_f32(v: f32) -> i16 {
+    let c = v.clamp(i16::MIN as f32, i16::MAX as f32);
+    (if c >= 0.0 { c + 0.5 } else { c - 0.5 }) as i16
+}
 
 fn duration_ms_to_frames(sample_rate: u32, ms: u32) -> u32 {
     ((sample_rate as u64 * ms as u64) / 1_000).max(1) as u32
@@ -808,12 +820,8 @@ impl VolumeRamp {
             let gain = self.next_gain();
             let l = i16::from_le_bytes([frame[0], frame[1]]);
             let r = i16::from_le_bytes([frame[2], frame[3]]);
-            let sl = ((l as f32) * gain)
-                .round()
-                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-            let sr = ((r as f32) * gain)
-                .round()
-                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let sl = round_clamp_i16_f32((l as f32) * gain);
+            let sr = round_clamp_i16_f32((r as f32) * gain);
             let lb = sl.to_le_bytes();
             let rb = sr.to_le_bytes();
             frame[0] = lb[0];
@@ -924,12 +932,8 @@ impl FadeEnvelope {
             let gain = self.next_gain();
             let l = i16::from_le_bytes([frame[0], frame[1]]);
             let r = i16::from_le_bytes([frame[2], frame[3]]);
-            let sl = ((l as f32) * gain)
-                .round()
-                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-            let sr = ((r as f32) * gain)
-                .round()
-                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let sl = round_clamp_i16_f32((l as f32) * gain);
+            let sr = round_clamp_i16_f32((r as f32) * gain);
             let lb = sl.to_le_bytes();
             let rb = sr.to_le_bytes();
             frame[0] = lb[0];

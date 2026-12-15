@@ -26,24 +26,26 @@ impl QrCode {
         let final_codewords = add_ec_and_interleave(&data_codewords, spec);
 
         let size = (spec.version as usize) * 4 + 17;
-        let mut base = vec![false; size * size];
-        let mut is_function = vec![false; size * size];
+        let area = size * size;
+        let mut base = vec![false; area];
+        let mut is_function = vec![false; area];
 
         draw_function_patterns(spec.version, size, &mut base, &mut is_function);
         draw_codewords(&final_codewords, size, &mut base, &is_function);
 
-        // Evaluate all 8 mask patterns and pick the lowest penalty score
+        // Evaluate all 8 mask patterns reusing a single candidate buffer (2 allocs instead of 8).
         let mut best_penalty = u32::MAX;
-        let mut best_grid = Vec::new();
+        let mut best_grid = vec![false; area];
+        let mut candidate = vec![false; area];
 
         for mask in 0u8..8u8 {
-            let mut candidate = base.clone();
+            candidate.copy_from_slice(&base);
             apply_mask(mask, size, &mut candidate, &is_function);
             draw_format_bits(mask, size, &mut candidate);
             let penalty = compute_penalty(&candidate, size);
             if penalty < best_penalty {
                 best_penalty = penalty;
-                best_grid = candidate;
+                std::mem::swap(&mut best_grid, &mut candidate);
             }
         }
 
@@ -56,17 +58,17 @@ impl QrCode {
 
 #[derive(Clone, Copy)]
 struct VersionSpec {
+    max_bytes: u16,
+    total_data_cw: u16,
     version: u8,
-    max_bytes: usize,
-    total_data_cw: usize,
-    ec_cw_per_block: usize,
-    g1_blocks: usize,
-    g1_data_cw: usize,
-    g2_blocks: usize,
-    g2_data_cw: usize,
+    ec_cw_per_block: u8,
+    g1_blocks: u8,
+    g1_data_cw: u8,
+    g2_blocks: u8,
+    g2_data_cw: u8,
 }
 
-// ISO/IEC 18004 Table 9 — ECC Level L, Versions 1..=10
+// ISO/IEC 18004 Table 9 — ECC Level L, Versions 1..=10 (10 bytes/entry = 100 bytes total)
 const VERSION_SPECS: [VersionSpec; 10] = [
     VersionSpec { version: 1,  max_bytes: 17,  total_data_cw: 19,  ec_cw_per_block: 7,  g1_blocks: 1, g1_data_cw: 19,  g2_blocks: 0, g2_data_cw: 0 },
     VersionSpec { version: 2,  max_bytes: 32,  total_data_cw: 34,  ec_cw_per_block: 10, g1_blocks: 1, g1_data_cw: 34,  g2_blocks: 0, g2_data_cw: 0 },
@@ -82,7 +84,7 @@ const VERSION_SPECS: [VersionSpec; 10] = [
 
 fn select_version(byte_len: usize) -> Result<VersionSpec> {
     for spec in &VERSION_SPECS {
-        if byte_len <= spec.max_bytes {
+        if byte_len <= spec.max_bytes as usize {
             return Ok(*spec);
         }
     }
@@ -98,9 +100,9 @@ struct BitBuffer {
 }
 
 impl BitBuffer {
-    fn new() -> Self {
+    fn with_capacity(byte_cap: usize) -> Self {
         Self {
-            bytes: Vec::new(),
+            bytes: Vec::with_capacity(byte_cap),
             bit_len: 0,
         }
     }
@@ -122,7 +124,8 @@ impl BitBuffer {
 }
 
 fn build_data_codewords(payload: &[u8], spec: VersionSpec) -> Vec<u8> {
-    let mut bb = BitBuffer::new();
+    let total_data_cw = spec.total_data_cw as usize;
+    let mut bb = BitBuffer::with_capacity(total_data_cw);
     // Mode indicator: Byte mode = 0100
     bb.push_bits(0b0100, 4);
     // Character count indicator: 8 bits for V1..=9, 16 bits for V10
@@ -132,7 +135,7 @@ fn build_data_codewords(payload: &[u8], spec: VersionSpec) -> Vec<u8> {
         bb.push_bits(b as u32, 8);
     }
 
-    let capacity_bits = spec.total_data_cw * 8;
+    let capacity_bits = total_data_cw * 8;
     // Terminator (up to 4 zero bits)
     let term_len = (capacity_bits - bb.bit_len).min(4);
     bb.push_bits(0, term_len);
@@ -141,7 +144,7 @@ fn build_data_codewords(payload: &[u8], spec: VersionSpec) -> Vec<u8> {
     bb.push_bits(0, pad_bits);
     // Pad codewords 0xEC, 0x11 alternating
     let mut pad_idx = 0usize;
-    while bb.bytes.len() < spec.total_data_cw {
+    while bb.bytes.len() < total_data_cw {
         let pad_byte = if pad_idx % 2 == 0 { 0xEC } else { 0x11 };
         bb.bytes.push(pad_byte);
         pad_idx += 1;
@@ -186,8 +189,8 @@ fn rs_generator_poly(degree: usize) -> Vec<u8> {
     gen
 }
 
-fn rs_compute_ec(data: &[u8], ec_len: usize) -> Vec<u8> {
-    let gen = rs_generator_poly(ec_len);
+fn rs_compute_ec_with_gen(data: &[u8], gen: &[u8]) -> Vec<u8> {
+    let ec_len = gen.len();
     let mut rem = vec![0u8; ec_len];
     for &b in data {
         let factor = b ^ rem[0];
@@ -200,26 +203,33 @@ fn rs_compute_ec(data: &[u8], ec_len: usize) -> Vec<u8> {
 }
 
 fn add_ec_and_interleave(data: &[u8], spec: VersionSpec) -> Vec<u8> {
-    let mut data_blocks: Vec<&[u8]> = Vec::new();
-    let mut ec_blocks: Vec<Vec<u8>> = Vec::new();
+    let g1_blocks = spec.g1_blocks as usize;
+    let g2_blocks = spec.g2_blocks as usize;
+    let g1_data_cw = spec.g1_data_cw as usize;
+    let g2_data_cw = spec.g2_data_cw as usize;
+    let ec_cw_per_block = spec.ec_cw_per_block as usize;
+    let total_blocks = g1_blocks + g2_blocks;
+
+    let gen = rs_generator_poly(ec_cw_per_block);
+    let mut data_blocks: Vec<&[u8]> = Vec::with_capacity(total_blocks);
+    let mut ec_blocks: Vec<Vec<u8>> = Vec::with_capacity(total_blocks);
     let mut offset = 0usize;
 
-    for _ in 0..spec.g1_blocks {
-        let slice = &data[offset..offset + spec.g1_data_cw];
-        offset += spec.g1_data_cw;
-        ec_blocks.push(rs_compute_ec(slice, spec.ec_cw_per_block));
+    for _ in 0..g1_blocks {
+        let slice = &data[offset..offset + g1_data_cw];
+        offset += g1_data_cw;
+        ec_blocks.push(rs_compute_ec_with_gen(slice, &gen));
         data_blocks.push(slice);
     }
-    for _ in 0..spec.g2_blocks {
-        let slice = &data[offset..offset + spec.g2_data_cw];
-        offset += spec.g2_data_cw;
-        ec_blocks.push(rs_compute_ec(slice, spec.ec_cw_per_block));
+    for _ in 0..g2_blocks {
+        let slice = &data[offset..offset + g2_data_cw];
+        offset += g2_data_cw;
+        ec_blocks.push(rs_compute_ec_with_gen(slice, &gen));
         data_blocks.push(slice);
     }
 
-    let max_data_len = spec.g1_data_cw.max(spec.g2_data_cw);
-    let total_blocks = spec.g1_blocks + spec.g2_blocks;
-    let mut out = Vec::with_capacity(spec.total_data_cw + total_blocks * spec.ec_cw_per_block);
+    let max_data_len = g1_data_cw.max(g2_data_cw);
+    let mut out = Vec::with_capacity(spec.total_data_cw as usize + total_blocks * ec_cw_per_block);
 
     for i in 0..max_data_len {
         for blk in &data_blocks {
@@ -228,7 +238,7 @@ fn add_ec_and_interleave(data: &[u8], spec: VersionSpec) -> Vec<u8> {
             }
         }
     }
-    for i in 0..spec.ec_cw_per_block {
+    for i in 0..ec_cw_per_block {
         for ec in &ec_blocks {
             out.push(ec[i]);
         }
@@ -284,7 +294,7 @@ fn draw_alignment_pattern(
     }
 }
 
-fn alignment_positions(version: u8) -> &'static [usize] {
+fn alignment_positions(version: u8) -> &'static [u8] {
     match version {
         1 => &[],
         2 => &[6, 18],
@@ -333,11 +343,14 @@ fn draw_function_patterns(version: u8, size: usize, grid: &mut [bool], is_func: 
 
     // Alignment patterns (skip corners occupied by finder patterns)
     let pos = alignment_positions(version);
-    for &cy in pos {
-        for &cx in pos {
+    for &cy_u8 in pos {
+        let cy = cy_u8 as usize;
+        for &cx_u8 in pos {
+            let cx = cx_u8 as usize;
+            let last = pos[pos.len() - 1] as usize;
             let top_left = cx == 6 && cy == 6;
-            let top_right = cx == pos[pos.len() - 1] && cy == 6;
-            let bot_left = cx == 6 && cy == pos[pos.len() - 1];
+            let top_right = cx == last && cy == 6;
+            let bot_left = cx == 6 && cy == last;
             if !top_left && !top_right && !bot_left {
                 draw_alignment_pattern(grid, is_func, size, cx, cy);
             }
@@ -579,6 +592,8 @@ mod tests {
 
     #[test]
     fn test_qr_versions_sizes_and_finder_patterns() {
+        assert_eq!(std::mem::size_of::<VersionSpec>(), 10);
+
         // V1 (21x21)
         let qr1 = QrCode::encode("https://sp.co/1").unwrap();
         assert_eq!(qr1.size, 21);

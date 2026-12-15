@@ -923,7 +923,7 @@ fn encode_dns_name(out: &mut Vec<u8>, name: &str) {
 }
 
 fn decode_dns_name(packet: &[u8], offset: &mut usize) -> Result<String> {
-    let mut labels: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(64);
     let mut pos = *offset;
     let mut jumped = false;
     let mut hops = 0usize;
@@ -960,14 +960,18 @@ fn decode_dns_name(packet: &[u8], offset: &mut usize) -> Result<String> {
         if pos + label_len > packet.len() {
             return Err(Error::Decode("Truncated DNS label".into()));
         }
-        let label = String::from_utf8_lossy(&packet[pos..pos + label_len]).into_owned();
-        labels.push(label);
+        match std::str::from_utf8(&packet[pos..pos + label_len]) {
+            Ok(s) => out.push_str(s),
+            Err(_) => out.push_str(&String::from_utf8_lossy(&packet[pos..pos + label_len])),
+        }
+        out.push('.');
         pos += label_len;
     }
 
-    let mut joined = labels.join(".");
-    joined.push('.');
-    Ok(joined)
+    if out.is_empty() {
+        out.push('.');
+    }
+    Ok(out)
 }
 
 fn write_rr_header(out: &mut Vec<u8>, name: &str, rtype: u16, rclass: u16, ttl: u32, rdata: &[u8]) {

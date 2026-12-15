@@ -8,12 +8,13 @@ use std::os::raw::{c_char, c_int, c_ulong};
 #[cfg(unix)]
 use std::sync::OnceLock;
 
-/// Strict maximum decoded dimension for PNG/WebP to stay well within webOS 3.5 RAM ceiling.
-pub const MAX_IMAGE_DIM: usize = 1280;
-/// Strict maximum decoded dimension for JPEG SOF0/SOF1/SOF2 to prevent OOM on 512 MB TVs.
-pub const MAX_JPEG_DIM: usize = 2048;
-/// Strict cap on progressive JPEG coefficient buffers (24 MB) to stay inside webOS 50 MB RSS budget.
-const MAX_PROG_COEFF_BYTES: usize = 24 * 1024 * 1024;
+/// Strict maximum decoded dimension for PNG/WebP clamped to Spotify CDN max cover size (640x640).
+pub const MAX_IMAGE_DIM: usize = 640;
+/// Strict maximum decoded dimension for JPEG SOF0/SOF1/SOF2 clamped to Spotify CDN max cover size (640x640).
+pub const MAX_JPEG_DIM: usize = 640;
+/// Strict cap on progressive JPEG coefficient buffers (1.5 MiB; 640x640 4:2:0 needs ~1.23 MiB) to stay
+/// inside LG webOS 3.5's 50 MB unified-RAM RSS budget even under concurrent cover decoding.
+pub const MAX_PROG_COEFF_BYTES: usize = 1_572_864;
 /// Strict cap on accumulated PNG IDAT payload (8 MB, matching spotifast's MAX_ART_BYTES).
 const MAX_PNG_IDAT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -489,18 +490,73 @@ fn write_mcu_rgba(
         let p0 = &planes[0];
         let p1 = &planes[1];
         let p2 = &planes[2];
-        for py in 0..y_end {
-            let row_off = ((base_y + py) * width + base_x) * 4;
-            for px in 0..x_end {
-                let yv = sample_plane(p0, h0, v0, px, py, max_h, max_v);
-                let cb = sample_plane(p1, h1, v1, px, py, max_h, max_v);
-                let cr = sample_plane(p2, h2, v2, px, py, max_h, max_v);
-                let (r, g, b) = ycbcr_to_rgb(yv, cb, cr);
-                let di = row_off + px * 4;
-                rgba[di] = r;
-                rgba[di + 1] = g;
-                rgba[di + 2] = b;
-                rgba[di + 3] = 255;
+        if max_h == 2
+            && max_v == 2
+            && h0 == 2
+            && v0 == 2
+            && h1 == 1
+            && v1 == 1
+            && h2 == 1
+            && v2 == 1
+            && p0.len() >= 256
+            && p1.len() >= 64
+            && p2.len() >= 64
+        {
+            // 4:2:0 fast path (~95% of Spotify album JPEGs): zero integer divisions per pixel.
+            for py in 0..y_end {
+                let row_off = ((base_y + py) * width + base_x) * 4;
+                let y_row = py * 16;
+                let c_row = (py >> 1) * 8;
+                for px in 0..x_end {
+                    let ci = c_row + (px >> 1);
+                    let (r, g, b) = ycbcr_to_rgb(p0[y_row + px], p1[ci], p2[ci]);
+                    let di = row_off + px * 4;
+                    rgba[di] = r;
+                    rgba[di + 1] = g;
+                    rgba[di + 2] = b;
+                    rgba[di + 3] = 255;
+                }
+            }
+        } else if max_h == 1
+            && max_v == 1
+            && h0 == 1
+            && v0 == 1
+            && h1 == 1
+            && v1 == 1
+            && h2 == 1
+            && v2 == 1
+            && p0.len() >= 64
+            && p1.len() >= 64
+            && p2.len() >= 64
+        {
+            // 4:4:4 fast path: direct indexing, zero integer divisions per pixel.
+            for py in 0..y_end {
+                let row_off = ((base_y + py) * width + base_x) * 4;
+                let p_row = py * 8;
+                for px in 0..x_end {
+                    let idx = p_row + px;
+                    let (r, g, b) = ycbcr_to_rgb(p0[idx], p1[idx], p2[idx]);
+                    let di = row_off + px * 4;
+                    rgba[di] = r;
+                    rgba[di + 1] = g;
+                    rgba[di + 2] = b;
+                    rgba[di + 3] = 255;
+                }
+            }
+        } else {
+            for py in 0..y_end {
+                let row_off = ((base_y + py) * width + base_x) * 4;
+                for px in 0..x_end {
+                    let yv = sample_plane(p0, h0, v0, px, py, max_h, max_v);
+                    let cb = sample_plane(p1, h1, v1, px, py, max_h, max_v);
+                    let cr = sample_plane(p2, h2, v2, px, py, max_h, max_v);
+                    let (r, g, b) = ycbcr_to_rgb(yv, cb, cr);
+                    let di = row_off + px * 4;
+                    rgba[di] = r;
+                    rgba[di + 1] = g;
+                    rgba[di + 2] = b;
+                    rgba[di + 3] = 255;
+                }
             }
         }
     } else {
@@ -1136,10 +1192,11 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
     let mut color_type = 0u8;
     let mut palette: Vec<[u8; 3]> = Vec::new();
     let mut trns: Vec<u8> = Vec::new();
-    let mut idat = Vec::new();
+    let mut first_idat: Option<&[u8]> = None;
+    let mut idat_owned: Vec<u8> = Vec::new();
 
     let mut pos = 8usize;
-    while pos.checked_add(12).is_some_and(|hdr_end| hdr_end <= data.len()) {
+    while pos.checked_add(12).map_or(false, |hdr_end| hdr_end <= data.len()) {
         let len =
             u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let kind = &data[pos + 4..pos + 8];
@@ -1177,21 +1234,45 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
             }
             b"tRNS" => trns.extend_from_slice(body),
             b"IDAT" => {
-                if idat
-                    .len()
-                    .checked_add(body.len())
-                    .map_or(true, |n| n > MAX_PNG_IDAT_BYTES)
-                {
-                    return None;
+                if idat_owned.is_empty() {
+                    if let Some(prev) = first_idat {
+                        let combined = prev.len().checked_add(body.len())?;
+                        if combined > MAX_PNG_IDAT_BYTES {
+                            return None;
+                        }
+                        idat_owned.reserve(combined);
+                        idat_owned.extend_from_slice(prev);
+                        idat_owned.extend_from_slice(body);
+                    } else {
+                        if body.len() > MAX_PNG_IDAT_BYTES {
+                            return None;
+                        }
+                        first_idat = Some(body);
+                    }
+                } else {
+                    if idat_owned
+                        .len()
+                        .checked_add(body.len())
+                        .map_or(true, |n| n > MAX_PNG_IDAT_BYTES)
+                    {
+                        return None;
+                    }
+                    idat_owned.extend_from_slice(body);
                 }
-                idat.extend_from_slice(body);
             }
             b"IEND" => break,
             _ => {}
         }
         pos = next_pos;
     }
-    if width == 0 || height == 0 || idat.is_empty() {
+    let idat_slice: &[u8] = if !idat_owned.is_empty() {
+        &idat_owned
+    } else if let Some(s) = first_idat {
+        s
+    } else {
+        return None;
+    };
+    if width == 0 || height == 0 || idat_slice.is_empty() {
         return None;
     }
     let bpp: usize = match color_type {
@@ -1206,7 +1287,9 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
     let row_bytes = stride.checked_add(1)?;
     let expected = height.checked_mul(row_bytes)?;
     let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
-    let raw = zlib_decompress(&idat, expected)?;
+    let raw = zlib_decompress(idat_slice, expected)?;
+    // Free multi-IDAT staging buffer before allocating the full-frame RGBA output.
+    drop(idat_owned);
     if raw.len() < expected {
         return None;
     }
@@ -1309,6 +1392,9 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
 
         std::mem::swap(&mut prev_row, &mut curr_row);
     }
+    drop(raw);
+    drop(prev_row);
+    drop(curr_row);
 
     Some(RgbaImage {
         width: width as u32,

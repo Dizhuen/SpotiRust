@@ -1,4 +1,4 @@
-//! Persistent application configuration with atomic save (`0o600` `.tmp` + rename),
+//! Persistent application configuration with atomic save (`0o600` `.tmp` + rename + dir fsync),
 //! orphan cleanup on failure, `persistent_dir()` helper, and redacted `Debug` output.
 
 use crate::error::Result;
@@ -203,18 +203,20 @@ impl AppConfig {
         cfg
     }
 
-    /// Atomically writes configuration to `path` via `<path>.tmp` (`0o600` on Unix) + `rename`.
+    /// Atomically writes configuration to `path` via `<path>.tmp` (`0o600` on Unix) + `rename`
+    /// + parent directory `sync_all` for power-loss durability on LG webOS flash.
     /// Removes `<path>.tmp` on any write, sync, or rename failure.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        let parent_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent_dir {
+            fs::create_dir_all(parent)?;
         }
         let tmp_path = tmp_path_for(path);
         let serialized = self.to_json().to_json_string();
 
         let write_result: std::io::Result<()> = (|| {
+            // Unlink any stale temp file or symlink before creating a fresh 0o600 file.
+            let _ = fs::remove_file(&tmp_path);
             let mut f = open_private_file(&tmp_path)?;
             #[cfg(unix)]
             {
@@ -224,6 +226,11 @@ impl AppConfig {
             f.sync_all()?;
             drop(f);
             fs::rename(&tmp_path, path)?;
+            #[cfg(unix)]
+            {
+                let dir = parent_dir.unwrap_or_else(|| Path::new("."));
+                let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+            }
             Ok(())
         })();
 
@@ -251,8 +258,7 @@ impl AppConfig {
 fn open_private_file(path: &Path) -> std::io::Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)
 }
@@ -261,8 +267,7 @@ fn open_private_file(path: &Path) -> std::io::Result<fs::File> {
 fn open_private_file(path: &Path) -> std::io::Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(path)
 }
 

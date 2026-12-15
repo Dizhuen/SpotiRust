@@ -171,9 +171,10 @@ pub fn parse_lrc_lines(lrc: &str) -> Vec<LyricLine> {
     }
 
     let mut lines = Vec::new();
+    let mut times: Vec<u32> = Vec::with_capacity(4);
     for raw in lrc.lines() {
         let mut rest = raw.trim_start();
-        let mut times = Vec::new();
+        times.clear();
         while let Some((ms, consumed)) = leading_stamp(rest) {
             times.push(apply_lrc_offset(ms, offset_ms));
             rest = &rest[consumed..];
@@ -182,7 +183,7 @@ pub fn parse_lrc_lines(lrc: &str) -> Vec<LyricLine> {
             continue;
         }
         let body = rest.trim();
-        for start_ms in times {
+        for &start_ms in &times {
             lines.push(LyricLine {
                 start_ms: Some(start_ms),
                 text: body.to_string(),
@@ -683,17 +684,33 @@ impl LrclibRecord {
     }
 }
 
-fn score_candidate(record: &LrclibRecord, query: &LyricsQuery) -> Option<i64> {
-    if !loose_match(&record.track_name, &clean_title(&query.title)) {
+fn loose_match_normalized(left: &str, right_norm: &str) -> bool {
+    if right_norm.is_empty() {
+        return false;
+    }
+    let a = normalize(left);
+    if a.is_empty() {
+        return false;
+    }
+    a == right_norm || a.contains(right_norm) || right_norm.contains(&a)
+}
+
+fn score_candidate(
+    record: &LrclibRecord,
+    norm_title: &str,
+    norm_artist: &str,
+    duration_ms: u32,
+) -> Option<i64> {
+    if !loose_match_normalized(&record.track_name, norm_title) {
         return None;
     }
     let mut score: i64 = 0;
-    if loose_match(&record.artist_name, &clean_artist(&query.artist)) {
+    if loose_match_normalized(&record.artist_name, norm_artist) {
         score += 1000;
     }
-    if query.duration_ms > 0 {
+    if duration_ms > 0 {
         if let Some(duration) = record.duration.filter(|d| *d > 0.0) {
-            let drift = (duration - (query.duration_ms as f64) / 1000.0).abs();
+            let drift = (duration - (duration_ms as f64) / 1000.0).abs();
             if drift > MAX_DRIFT_SECS {
                 return None;
             }
@@ -709,12 +726,19 @@ fn score_candidate(record: &LrclibRecord, query: &LyricsQuery) -> Option<i64> {
 }
 
 fn pick_best_candidate(records: Vec<LrclibRecord>, query: &LyricsQuery) -> Option<LrclibRecord> {
+    if records.is_empty() {
+        return None;
+    }
+    // Hoist query cleaning + normalization out of candidate loop.
+    let norm_title = normalize(&clean_title(&query.title));
+    let norm_artist = normalize(&clean_artist(&query.artist));
     let mut best: Option<(i64, LrclibRecord)> = None;
     for record in records {
-        let candidate_score = match score_candidate(&record, query) {
-            Some(s) => s,
-            None => continue,
-        };
+        let candidate_score =
+            match score_candidate(&record, &norm_title, &norm_artist, query.duration_ms) {
+                Some(s) => s,
+                None => continue,
+            };
         let is_better = match &best {
             None => true,
             Some((held, _)) => candidate_score > *held,
@@ -768,20 +792,51 @@ fn is_disposable(c: char) -> bool {
     matches!(c, '\u{200b}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
 }
 
-fn has_phrase(text: &str, phrase: &str) -> bool {
-    let words: Vec<String> = text
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric() && c != '-')
-        .filter(|word| !word.is_empty())
-        .map(|word| word.trim_matches('-').to_string())
-        .collect();
-    let wanted: Vec<&str> = phrase.split(' ').collect();
-    if wanted.is_empty() || words.len() < wanted.len() {
+fn words_match_phrase(words: &[&str], phrase: &str) -> bool {
+    let mut wanted = phrase.split(' ');
+    let first = match wanted.next() {
+        Some(w) if !w.is_empty() => w,
+        _ => return false,
+    };
+    let rest_count = phrase.bytes().filter(|&b| b == b' ').count();
+    let total = 1 + rest_count;
+    if words.len() < total {
         return false;
     }
-    words
-        .windows(wanted.len())
-        .any(|window| window.iter().zip(&wanted).all(|(a, b)| a == b))
+    for i in 0..=words.len() - total {
+        if words[i] == first {
+            if total == 1 {
+                return true;
+            }
+            if words[i + 1..i + total]
+                .iter()
+                .zip(phrase.split(' ').skip(1))
+                .all(|(&a, b)| a == b)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_any_phrase(text: &str, phrases: &[&str], extra: Option<&str>) -> bool {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .filter(|word| !word.is_empty())
+        .map(|word| word.trim_matches('-'))
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+    if phrases.iter().any(|&p| words_match_phrase(&words, p)) {
+        return true;
+    }
+    if let Some(p) = extra {
+        return words_match_phrase(&words, p);
+    }
+    false
 }
 
 /// Strips remaster/live/featuring suffixes that Spotify includes and LRCLIB omits.
@@ -800,7 +855,7 @@ pub fn clean_title(title: &str) -> String {
             None => break,
         };
         let inner = &rest[open + 1..open + close];
-        let noisy = BRACKET_NOISE.iter().any(|word| has_phrase(inner, word));
+        let noisy = has_any_phrase(inner, BRACKET_NOISE, None);
         if noisy {
             cleaned.push_str(rest[..open].trim_end());
         } else {
@@ -818,8 +873,8 @@ pub fn clean_title(title: &str) -> String {
             Some(word) => word.len() == 4 && word.chars().all(|c| c.is_ascii_digit()),
             None => false,
         };
-        if SUFFIX_NOISE.iter().any(|phrase| has_phrase(tail, phrase))
-            || (first_word_is_year && has_phrase(tail, "version"))
+        let extra = if first_word_is_year { Some("version") } else { None };
+        if has_any_phrase(tail, SUFFIX_NOISE, extra)
         {
             cut = Some(index);
             break;

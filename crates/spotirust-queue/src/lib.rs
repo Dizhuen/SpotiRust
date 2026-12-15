@@ -31,7 +31,7 @@ use std::path::Path;
 pub const MAX_HISTORY: usize = 50;
 
 /// Maximum number of tracks retained in `context_tracks` and `next_up` for webOS 3.5 RAM ceiling.
-pub const MAX_CONTEXT_TRACKS: usize = 500;
+pub const MAX_CONTEXT_TRACKS: usize = 10_000;
 
 /// Default double-click deduplication window in milliseconds.
 pub const DEFAULT_DEDUP_WINDOW_MS: u64 = 400;
@@ -363,15 +363,14 @@ impl SmartQueue {
                 self.playing_next.clear();
             }
             OptimisticAction::JumpTo { target_uid } => {
+                // Single O(n) drain(0..=pos).last() instead of two O(n) shifts (drain + remove(0)).
                 let chosen = if let Some(pos) =
                     self.playing_next.iter().position(|q| q.uid == *target_uid)
                 {
-                    self.playing_next.drain(0..pos);
-                    Some(self.playing_next.remove(0))
+                    self.playing_next.drain(0..=pos).last()
                 } else if let Some(pos) = self.next_up.iter().position(|q| q.uid == *target_uid) {
                     self.playing_next.clear();
-                    self.next_up.drain(0..pos);
-                    Some(self.next_up.remove(0))
+                    self.next_up.drain(0..=pos).last()
                 } else {
                     None
                 };
@@ -554,6 +553,14 @@ impl SmartQueue {
         track: Track,
         now_ms: u64,
     ) -> Option<OptimisticOp<bool>> {
+        // Check double-click dedup guard BEFORE cloning the entire queue into a checkpoint.
+        if let Some(ref last_id) = self.last_add_track_id {
+            if last_id == &track.id
+                && Self::is_within_dedup(self.last_add_timestamp_ms, now_ms, self.dedup_window_ms)
+            {
+                return None;
+            }
+        }
         let cp = self.checkpoint();
         if !self.add_to_queue(track.clone(), now_ms) {
             return None;
@@ -582,6 +589,9 @@ impl SmartQueue {
 
     /// Optimistically removes a row from `playing_next` with replayable rollback.
     pub fn optimistic_remove(&mut self, idx: usize) -> Option<OptimisticOp<QueuedTrack>> {
+        if idx >= self.playing_next.len() {
+            return None;
+        }
         let cp = self.checkpoint();
         let removed = self.remove_user_queue_index(idx)?;
         let cp = self.record_optimistic(cp, OptimisticAction::RemoveByUid { uid: removed.uid });
@@ -661,6 +671,170 @@ impl SmartQueue {
         self.playing_next.len() + self.next_up.len()
     }
 
+    /// Returns upcoming tracks in exact play order (`playing_next` followed by `next_up`),
+    /// capped to `max_items` for UI display.
+    pub fn display_tracks(&self, max_items: usize) -> Vec<Track> {
+        let cap = max_items.min(self.playing_next.len() + self.next_up.len());
+        let mut out = Vec::with_capacity(cap);
+        for item in self
+            .playing_next
+            .iter()
+            .chain(self.next_up.iter())
+            .take(max_items)
+        {
+            out.push(item.track.clone());
+        }
+        out
+    }
+
+    /// Returns `[current, playing_next..., next_up...]` Spotify URIs in exact playback order,
+    /// capped to `max_items`, for syncing into native `librespot` `Spirc::load`.
+    pub fn playback_uris_from_current(&self, max_items: usize) -> Vec<String> {
+        if max_items == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(
+            max_items.min(
+                self.current.is_some() as usize + self.playing_next.len() + self.next_up.len(),
+            ),
+        );
+        if let Some(ref cur) = self.current {
+            if !cur.uri.is_empty() {
+                out.push(cur.uri.clone());
+            }
+        }
+        for item in self.playing_next.iter().chain(self.next_up.iter()) {
+            if out.len() >= max_items {
+                break;
+            }
+            if !item.track.uri.is_empty() {
+                out.push(item.track.uri.clone());
+            }
+        }
+        out
+    }
+
+    /// Mixes `seed` into the internal xorshift64 RNG and picks a uniform random index in `0..len`.
+    pub fn pick_random_index(&mut self, len: usize, seed: u64) -> usize {
+        if len <= 1 {
+            return 0;
+        }
+        if seed != 0 {
+            self.shuffle_seed ^= seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        (self.next_random() as usize) % len
+    }
+
+    /// Merges newly paginated context tracks into the active queue without interrupting playback.
+    ///
+    /// - Deduplicates against already-known `context_tracks` by `(uri/id, track_number)` so
+    ///   re-fetches or overlapping pages never create duplicates, up to `MAX_CONTEXT_TRACKS`.
+    /// - When `self.shuffle == false`, appends new tracks to `self.next_up` in exact sequential order.
+    /// - When `self.shuffle == true`, inserts each new track at a uniform random index in
+    ///   `0..=self.next_up.len()` using xorshift64 seeded from `seed` / `self.shuffle_seed`, so
+    ///   tracks loaded past page 1 immediately participate in the active shuffle queue.
+    pub fn extend_context_tracks(&mut self, more_tracks: Vec<Track>, seed: u64) -> usize {
+        if more_tracks.is_empty() || self.context_tracks.len() >= MAX_CONTEXT_TRACKS {
+            return 0;
+        }
+        if seed != 0 {
+            self.shuffle_seed ^= seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+
+        let mut seen: std::collections::HashSet<(String, u32)> =
+            std::collections::HashSet::with_capacity(self.context_tracks.len() + more_tracks.len());
+        for t in &self.context_tracks {
+            let key_id = if !t.uri.is_empty() {
+                t.uri.clone()
+            } else {
+                t.id.clone()
+            };
+            seen.insert((key_id, t.track_number));
+        }
+
+        let remaining_cap = MAX_CONTEXT_TRACKS.saturating_sub(self.context_tracks.len());
+        let mut added = 0usize;
+
+        for t in more_tracks {
+            if added >= remaining_cap {
+                break;
+            }
+            let key_id = if !t.uri.is_empty() {
+                t.uri.clone()
+            } else {
+                t.id.clone()
+            };
+            if !seen.insert((key_id, t.track_number)) {
+                continue;
+            }
+            self.context_tracks.push(t.clone());
+            if self.next_up.len() < MAX_CONTEXT_TRACKS {
+                let entry = self.make_entry(t, QueueSource::Context);
+                if self.shuffle {
+                    let insert_idx = (self.next_random() as usize) % (self.next_up.len() + 1);
+                    self.next_up.insert(insert_idx, entry);
+                } else {
+                    self.next_up.push(entry);
+                }
+            }
+            added += 1;
+        }
+
+        if added > 0 {
+            self.sync_base_non_user_queue();
+            self.bump_seq();
+        }
+        added
+    }
+
+    /// Synchronizes the queue cursor when native `librespot` advances naturally to `track_id`
+    /// (e.g. gapless transition along the track list sent via `playback_uris_from_current`).
+    ///
+    /// Returns `true` if `SmartQueue` advanced its `current` / upcoming queue to match `track_id`.
+    pub fn sync_native_track_changed(&mut self, track_id: &str) -> bool {
+        if track_id.is_empty() {
+            return false;
+        }
+        if self.current.as_ref().map(|t| t.id.as_str()) == Some(track_id) {
+            return false;
+        }
+        // Only consume `playing_next[0]` when it is the exact next manual track.
+        if self
+            .playing_next
+            .first()
+            .map(|q| q.track.id.as_str() == track_id)
+            .unwrap_or(false)
+        {
+            let chosen = self.playing_next.remove(0);
+            if let Some(prev) = self.current.take() {
+                self.push_history(prev);
+            }
+            self.current = Some(chosen.track);
+            self.sync_base_after_pop_user_queue(chosen.uid);
+            self.bump_seq();
+            return true;
+        }
+        // NEVER wipe `playing_next` when a stale `next_up` track_id arrives while manual
+        // queued tracks are still waiting at the front.
+        if !self.playing_next.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.next_up.iter().position(|q| q.track.id == track_id) {
+            let chosen = self.next_up.drain(0..=pos).last().unwrap();
+            if let Some(prev) = self.current.take() {
+                self.push_history(prev);
+            }
+            if chosen.source == QueueSource::Context {
+                self.advance_cursor_for(&chosen.track.id);
+            }
+            self.current = Some(chosen.track);
+            self.sync_base_non_user_queue();
+            self.bump_seq();
+            return true;
+        }
+        false
+    }
+
     /// Starts playing a single track immediately, preserving `playing_next` and `repeat`.
     pub fn play_track(&mut self, track: Track) {
         if let Some(prev) = self.current.take() {
@@ -710,30 +884,35 @@ impl SmartQueue {
     }
 
     fn start_context_inner(&mut self, tracks: Vec<Track>, idx: usize) -> Option<Track> {
-        self.context_tracks = tracks.clone();
+        self.context_tracks = tracks;
         self.context_cursor = idx;
 
         if let Some(prev) = self.current.take() {
             self.push_history(prev);
         }
 
-        let chosen = tracks[idx].clone();
+        let chosen = self.context_tracks[idx].clone();
         self.current = Some(chosen.clone());
 
         if self.shuffle {
-            let mut rest: Vec<Track> = tracks
-                .into_iter()
-                .enumerate()
-                .filter(|(i, _)| *i != idx)
-                .map(|(_, t)| t)
+            // Shuffle index vector instead of cloning all Tracks into a temporary Vec first.
+            let mut indices: Vec<usize> = (0..self.context_tracks.len())
+                .filter(|&i| i != idx)
                 .collect();
-            self.shuffle_slice(&mut rest);
-            for t in rest.into_iter().take(MAX_CONTEXT_TRACKS) {
+            self.shuffle_slice(&mut indices);
+            let count = indices.len().min(MAX_CONTEXT_TRACKS);
+            self.next_up.reserve(count);
+            for i in indices.into_iter().take(count) {
+                let t = self.context_tracks[i].clone();
                 let entry = self.make_entry(t, QueueSource::Context);
                 self.next_up.push(entry);
             }
         } else {
-            for t in tracks.into_iter().skip(idx + 1).take(MAX_CONTEXT_TRACKS) {
+            let start = idx + 1;
+            let end = self.context_tracks.len().min(start + MAX_CONTEXT_TRACKS);
+            self.next_up.reserve(end.saturating_sub(start));
+            for i in start..end {
+                let t = self.context_tracks[i].clone();
                 let entry = self.make_entry(t, QueueSource::Context);
                 self.next_up.push(entry);
             }
@@ -795,11 +974,14 @@ impl SmartQueue {
         if tracks.is_empty() {
             return 0;
         }
-        let key = tracks
-            .iter()
-            .map(|t| t.id.as_str())
-            .collect::<Vec<&str>>()
-            .join("|");
+        let key_cap: usize = tracks.iter().map(|t| t.id.len() + 1).sum();
+        let mut key = String::with_capacity(key_cap);
+        for (i, t) in tracks.iter().enumerate() {
+            if i > 0 {
+                key.push('|');
+            }
+            key.push_str(&t.id);
+        }
         if let Some(ref last_key) = self.last_album_add_key {
             if last_key == &key
                 && Self::is_within_dedup(
@@ -815,6 +997,7 @@ impl SmartQueue {
         self.last_album_add_timestamp_ms = Some(now_ms);
 
         let count = tracks.len();
+        self.playing_next.reserve(count);
         for t in tracks {
             let entry = self.make_entry(t, QueueSource::User);
             self.playing_next.push(entry);
@@ -1005,17 +1188,16 @@ impl SmartQueue {
     /// to `history`, so `skip_previous` returns to the track that was actually playing.
     pub fn skip_to_queue_index(&mut self, idx: usize) -> Option<Track> {
         let user_len = self.playing_next.len();
+        // Single O(n) drain(0..=idx).last() instead of two O(n) shifts.
         let chosen = if idx < user_len {
-            self.playing_next.drain(0..idx);
-            self.playing_next.remove(0)
+            self.playing_next.drain(0..=idx).last()?
         } else {
             let ctx_idx = idx - user_len;
             if ctx_idx >= self.next_up.len() {
                 return None;
             }
             self.playing_next.clear();
-            self.next_up.drain(0..ctx_idx);
-            self.next_up.remove(0)
+            self.next_up.drain(0..=ctx_idx).last()?
         };
 
         if let Some(prev) = self.current.take() {
@@ -1091,19 +1273,34 @@ impl SmartQueue {
             return;
         }
         self.shuffle = enabled;
+        // Resolve the authoritative index of `current` inside `context_tracks` so toggling
+        // shuffle after skips or pagination never duplicates `current` or resumes at a stale index.
+        let resolved_cur = self.current.as_ref().and_then(|cur| {
+            if self.context_cursor < self.context_tracks.len()
+                && self.context_tracks[self.context_cursor].id == cur.id
+            {
+                Some(self.context_cursor)
+            } else {
+                self.context_tracks.iter().position(|t| t.id == cur.id)
+            }
+        });
+        if let Some(idx) = resolved_cur {
+            self.context_cursor = idx;
+        }
+
         if enabled {
             if !self.context_tracks.is_empty() {
-                let cur_idx = self.context_cursor.min(self.context_tracks.len());
-                let mut rest: Vec<Track> = self
-                    .context_tracks
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != cur_idx)
-                    .map(|(_, t)| t.clone())
+                let exclude_idx = resolved_cur
+                    .unwrap_or_else(|| self.context_cursor.min(self.context_tracks.len()));
+                let mut indices: Vec<usize> = (0..self.context_tracks.len())
+                    .filter(|&i| i != exclude_idx)
                     .collect();
-                self.shuffle_slice(&mut rest);
+                self.shuffle_slice(&mut indices);
+                let count = indices.len().min(MAX_CONTEXT_TRACKS);
                 self.next_up.clear();
-                for t in rest.into_iter().take(MAX_CONTEXT_TRACKS) {
+                self.next_up.reserve(count);
+                for i in indices.into_iter().take(count) {
+                    let t = self.context_tracks[i].clone();
                     let entry = self.make_entry(t, QueueSource::Context);
                     self.next_up.push(entry);
                 }
@@ -1113,16 +1310,16 @@ impl SmartQueue {
                 self.next_up = items;
             }
         } else if !self.context_tracks.is_empty() {
-            let start_after = (self.context_cursor + 1).min(self.context_tracks.len());
-            self.next_up.clear();
-            let remaining: Vec<Track> = self
+            let cur_idx = resolved_cur.unwrap_or(self.context_cursor);
+            let start_after = (cur_idx + 1).min(self.context_tracks.len());
+            let end = self
                 .context_tracks
-                .iter()
-                .skip(start_after)
-                .take(MAX_CONTEXT_TRACKS)
-                .cloned()
-                .collect();
-            for t in remaining {
+                .len()
+                .min(start_after + MAX_CONTEXT_TRACKS);
+            self.next_up.clear();
+            self.next_up.reserve(end.saturating_sub(start_after));
+            for i in start_after..end {
+                let t = self.context_tracks[i].clone();
                 let entry = self.make_entry(t, QueueSource::Context);
                 self.next_up.push(entry);
             }
@@ -1169,7 +1366,7 @@ impl SmartQueue {
             self.context_cursor = 0;
         }
 
-        let mut reflected_uids: Vec<u64> = Vec::new();
+        let mut reflected_uids: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
         let track_changed = match (&self.current, &current) {
             (Some(old_cur), Some(new_cur)) => old_cur.id != new_cur.id,
@@ -1189,7 +1386,7 @@ impl SmartQueue {
                     .position(|q| q.track.id == new_cur.id)
                 {
                     for drained in self.playing_next.drain(0..=k) {
-                        reflected_uids.push(drained.uid);
+                        reflected_uids.insert(drained.uid);
                     }
                 } else {
                     self.advance_cursor_for(&new_cur.id);
@@ -1234,7 +1431,7 @@ impl SmartQueue {
         }
 
         for matched in &self.playing_next[..matched_prefix] {
-            reflected_uids.push(matched.uid);
+            reflected_uids.insert(matched.uid);
         }
 
         // Trim any unmatched tail in `playing_next` (e.g. removed on another client),
@@ -1257,7 +1454,9 @@ impl SmartQueue {
         self.repeat = repeat;
         self.shuffle = shuffle;
         self.next_up.clear();
-        for t in next_up_tracks.into_iter().take(MAX_CONTEXT_TRACKS) {
+        let cap = next_up_tracks.len().min(MAX_CONTEXT_TRACKS);
+        self.next_up.reserve(cap);
+        for t in next_up_tracks.into_iter().take(cap) {
             let entry = self.make_entry(t, QueueSource::Context);
             self.next_up.push(entry);
         }
@@ -1285,7 +1484,7 @@ impl SmartQueue {
 
     /// Atomically persists the full queue snapshot as JSON to `path` (Rule 9).
     pub fn save_snapshot(&self, path: &Path) -> Result<()> {
-        let json = snapshot::queue_to_json(self).to_json_string();
+        let json = snapshot::queue_to_json_string(self);
         snapshot::atomic_write(path, json.as_bytes())
     }
 
@@ -1952,5 +2151,194 @@ mod tests {
         assert!(q.rollback_optimistic(op_pending.mutation_seq));
         let ids3: Vec<&str> = q.playing_next.iter().map(|e| e.track.id.as_str()).collect();
         assert_eq!(ids3, vec!["u1"]);
+    }
+
+    #[test]
+    fn full_list_300_track_shuffle_and_sequential_toggle() {
+        let mut q = SmartQueue::new();
+        let tracks: Vec<Track> = (0..300)
+            .map(|i| {
+                let mut t = track(&format!("t{:03}", i));
+                t.track_number = (i + 1) as u32;
+                t
+            })
+            .collect();
+
+        // Start at track #42 in sequential mode and add two manual queue items.
+        q.start_context(playlist_ctx("PL300"), tracks, 42);
+        assert_eq!(q.current.as_ref().unwrap().id, "t042");
+        assert_eq!(q.next_up.len(), 257);
+        q.add_to_queue(track("manual_a"), 1000);
+        q.add_to_queue(track("manual_b"), 2000);
+
+        let seq0 = q.mutation_seq;
+        // Toggle shuffle ON: current preserved, manual queue untouched at front, all 299 remaining tracks shuffled with 0 duplicates.
+        q.set_shuffle(true);
+        assert!(q.mutation_seq > seq0);
+        assert_eq!(q.current.as_ref().unwrap().id, "t042");
+        assert_eq!(
+            q.playing_next
+                .iter()
+                .map(|e| e.track.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["manual_a", "manual_b"]
+        );
+        assert_eq!(q.next_up.len(), 299);
+        let shuffled_ids: std::collections::HashSet<&str> =
+            q.next_up.iter().map(|e| e.track.id.as_str()).collect();
+        assert_eq!(shuffled_ids.len(), 299);
+        assert!(!shuffled_ids.contains("t042"));
+        // Verify playback_uris_from_current and display_tracks align with [current, playing_next..., next_up...]
+        let display = q.display_tracks(50);
+        assert_eq!(display.len(), 50);
+        assert_eq!(display[0].id, "manual_a");
+        assert_eq!(display[1].id, "manual_b");
+        assert_eq!(display[2].id, q.next_up[0].track.id);
+        let uris = q.playback_uris_from_current(10);
+        assert_eq!(uris.len(), 10);
+        assert_eq!(uris[0], "spotify:track:t042");
+        assert_eq!(uris[1], "spotify:track:manual_a");
+        assert_eq!(uris[2], "spotify:track:manual_b");
+        assert_eq!(uris[3], q.next_up[0].track.uri);
+
+        // Toggle shuffle OFF: current preserved, manual queue untouched, next_up resumes sequentially at t043..=t299.
+        let seq1 = q.mutation_seq;
+        q.set_shuffle(false);
+        assert!(q.mutation_seq > seq1);
+        assert_eq!(q.current.as_ref().unwrap().id, "t042");
+        assert_eq!(
+            q.playing_next
+                .iter()
+                .map(|e| e.track.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["manual_a", "manual_b"]
+        );
+        let expected_seq: Vec<String> = (43..300).map(|i| format!("t{:03}", i)).collect();
+        let actual_seq: Vec<String> = q.next_up.iter().map(|e| e.track.id.clone()).collect();
+        assert_eq!(actual_seq, expected_seq);
+
+        // Toggle shuffle ON again: all 299 remaining tracks present with 0 duplicates.
+        let seq2 = q.mutation_seq;
+        q.set_shuffle(true);
+        assert!(q.mutation_seq > seq2);
+        assert_eq!(q.current.as_ref().unwrap().id, "t042");
+        assert_eq!(q.next_up.len(), 299);
+        let shuffled_ids_2: std::collections::HashSet<&str> =
+            q.next_up.iter().map(|e| e.track.id.as_str()).collect();
+        assert_eq!(shuffled_ids_2.len(), 299);
+        assert!(!shuffled_ids_2.contains("t042"));
+    }
+
+    #[test]
+    fn extend_context_tracks_merges_pages_51_to_300_sequential_and_shuffled() {
+        let make_page = |range: std::ops::Range<usize>| -> Vec<Track> {
+            range
+                .map(|i| {
+                    let mut t = track(&format!("p{:03}", i));
+                    t.track_number = (i + 1) as u32;
+                    t
+                })
+                .collect()
+        };
+
+        // 1. Sequential mode: start with 50 tracks, extend with overlapping + new tracks up to 300.
+        let mut q_seq = SmartQueue::new();
+        q_seq.start_context(playlist_ctx("PL_SEQ"), make_page(0..50), 0);
+        assert_eq!(q_seq.context_tracks.len(), 50);
+        assert_eq!(q_seq.next_up.len(), 49);
+
+        // Overlap 40..50 + new 50..150, then 150..300.
+        let added1 = q_seq.extend_context_tracks(make_page(40..150), 12345);
+        assert_eq!(added1, 100);
+        let added2 = q_seq.extend_context_tracks(make_page(150..300), 67890);
+        assert_eq!(added2, 150);
+        assert_eq!(q_seq.context_tracks.len(), 300);
+        let expected_seq: Vec<String> = (1..300).map(|i| format!("p{:03}", i)).collect();
+        let actual_seq: Vec<String> = q_seq.next_up.iter().map(|e| e.track.id.clone()).collect();
+        assert_eq!(actual_seq, expected_seq);
+
+        // 2. Shuffled mode: start with 50 tracks shuffled, extend with 50..300.
+        let mut q_shuf = SmartQueue::new();
+        q_shuf.shuffle = true;
+        q_shuf.start_context(playlist_ctx("PL_SHUF"), make_page(0..50), 0);
+        assert_eq!(q_shuf.current.as_ref().unwrap().id, "p000");
+        assert_eq!(q_shuf.next_up.len(), 49);
+
+        let added_s = q_shuf.extend_context_tracks(make_page(50..300), 0xCAFE_BABE);
+        assert_eq!(added_s, 250);
+        assert_eq!(q_shuf.context_tracks.len(), 300);
+        assert_eq!(q_shuf.next_up.len(), 299);
+
+        let unique_ids: std::collections::HashSet<&str> =
+            q_shuf.next_up.iter().map(|e| e.track.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), 299);
+        assert!(!unique_ids.contains("p000"));
+        // Verify tracks beyond #50 were mixed into the front portion (not just appended at tail).
+        let beyond_50_in_first_50 = q_shuf
+            .next_up
+            .iter()
+            .take(50)
+            .filter(|e| e.track.track_number > 50)
+            .count();
+        assert!(
+            beyond_50_in_first_50 > 0,
+            "expected newly loaded tracks > #50 to be mixed into active shuffle queue"
+        );
+    }
+
+    #[test]
+    fn sync_native_track_changed_preserves_playing_next_on_stale_next_up_event() {
+        let mut q = SmartQueue::new();
+        q.start_context(
+            playlist_ctx("PL_SYNC"),
+            vec![track("c1"), track("c2"), track("c3")],
+            0,
+        );
+        q.add_to_queue(track("u1"), 1000);
+        q.add_to_queue(track("u2"), 2000);
+        assert_eq!(q.current.as_ref().unwrap().id, "c1");
+
+        // Stale gapless event for `c2` (in `next_up`) arrives while `playing_next = [u1, u2]`:
+        // must be ignored without wiping `playing_next` or advancing `current`.
+        assert!(!q.sync_native_track_changed("c2"));
+        assert_eq!(q.current.as_ref().unwrap().id, "c1");
+        assert_eq!(
+            q.playing_next
+                .iter()
+                .map(|e| e.track.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u1", "u2"]
+        );
+        assert_eq!(
+            q.next_up
+                .iter()
+                .map(|e| e.track.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c2", "c3"]
+        );
+
+        // Matching `playing_next[0]` (`u1`) consumes only `u1`, leaving `u2` intact.
+        assert!(q.sync_native_track_changed("u1"));
+        assert_eq!(q.current.as_ref().unwrap().id, "u1");
+        assert_eq!(
+            q.playing_next
+                .iter()
+                .map(|e| e.track.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u2"]
+        );
+
+        // Matching `u2` empties `playing_next`, after which `c2` from `next_up` advances normally.
+        assert!(q.sync_native_track_changed("u2"));
+        assert!(q.playing_next.is_empty());
+        assert!(q.sync_native_track_changed("c2"));
+        assert_eq!(q.current.as_ref().unwrap().id, "c2");
+        assert_eq!(
+            q.next_up
+                .iter()
+                .map(|e| e.track.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c3"]
+        );
     }
 }

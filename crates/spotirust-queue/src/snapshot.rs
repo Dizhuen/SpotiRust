@@ -60,12 +60,33 @@ fn parse_u64_lossless(v: &JsonValue) -> Option<u64> {
     }
 }
 
-fn image_to_json(img: &ImageRef) -> JsonValue {
-    JsonValue::object(vec![
-        ("url", JsonValue::String(img.url.clone())),
-        ("width", JsonValue::Number(img.width as f64)),
-        ("height", JsonValue::Number(img.height as f64)),
-    ])
+/// Appends a JSON-escaped string literal (including surrounding quotes) directly to `out`.
+fn write_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write;
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn write_image_json(out: &mut String, img: &ImageRef) {
+    use std::fmt::Write;
+    out.push_str("{\"url\":");
+    write_json_str(out, &img.url);
+    let _ = write!(out, ",\"width\":{},\"height\":{}}}", img.width, img.height);
 }
 
 fn image_from_json(v: &JsonValue) -> ImageRef {
@@ -80,12 +101,14 @@ fn image_from_json(v: &JsonValue) -> ImageRef {
     }
 }
 
-fn artist_to_json(a: &ArtistSummary) -> JsonValue {
-    JsonValue::object(vec![
-        ("id", JsonValue::String(a.id.clone())),
-        ("uri", JsonValue::String(a.uri.clone())),
-        ("name", JsonValue::String(a.name.clone())),
-    ])
+fn write_artist_json(out: &mut String, a: &ArtistSummary) {
+    out.push_str("{\"id\":");
+    write_json_str(out, &a.id);
+    out.push_str(",\"uri\":");
+    write_json_str(out, &a.uri);
+    out.push_str(",\"name\":");
+    write_json_str(out, &a.name);
+    out.push('}');
 }
 
 fn artist_from_json(v: &JsonValue) -> ArtistSummary {
@@ -108,22 +131,31 @@ fn artist_from_json(v: &JsonValue) -> ArtistSummary {
     }
 }
 
-fn album_to_json(a: &AlbumSummary) -> JsonValue {
-    JsonValue::object(vec![
-        ("id", JsonValue::String(a.id.clone())),
-        ("uri", JsonValue::String(a.uri.clone())),
-        ("name", JsonValue::String(a.name.clone())),
-        ("release_date", JsonValue::String(a.release_date.clone())),
-        ("total_tracks", JsonValue::Number(a.total_tracks as f64)),
-        (
-            "images",
-            JsonValue::Array(a.images.iter().map(image_to_json).collect()),
-        ),
-        (
-            "artists",
-            JsonValue::Array(a.artists.iter().map(artist_to_json).collect()),
-        ),
-    ])
+fn write_album_json(out: &mut String, a: &AlbumSummary) {
+    use std::fmt::Write;
+    out.push_str("{\"id\":");
+    write_json_str(out, &a.id);
+    out.push_str(",\"uri\":");
+    write_json_str(out, &a.uri);
+    out.push_str(",\"name\":");
+    write_json_str(out, &a.name);
+    out.push_str(",\"release_date\":");
+    write_json_str(out, &a.release_date);
+    let _ = write!(out, ",\"total_tracks\":{},\"images\":[", a.total_tracks);
+    for (i, img) in a.images.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_image_json(out, img);
+    }
+    out.push_str("],\"artists\":[");
+    for (i, art) in a.artists.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_artist_json(out, art);
+    }
+    out.push_str("]}");
 }
 
 fn album_from_json(v: &JsonValue) -> AlbumSummary {
@@ -162,29 +194,37 @@ fn album_from_json(v: &JsonValue) -> AlbumSummary {
     }
 }
 
-pub(crate) fn track_to_json(t: &Track) -> JsonValue {
-    JsonValue::object(vec![
-        ("id", JsonValue::String(t.id.clone())),
-        ("uri", JsonValue::String(t.uri.clone())),
-        ("name", JsonValue::String(t.name.clone())),
-        (
-            "artists",
-            JsonValue::Array(t.artists.iter().map(artist_to_json).collect()),
-        ),
-        ("album", album_to_json(&t.album)),
-        ("duration_ms", JsonValue::Number(t.duration_ms as f64)),
-        ("explicit", JsonValue::Bool(t.explicit)),
-        ("is_playable", JsonValue::Bool(t.is_playable)),
-        (
-            "preview_url",
-            match &t.preview_url {
-                Some(u) => JsonValue::String(u.clone()),
-                None => JsonValue::Null,
-            },
-        ),
-        ("track_number", JsonValue::Number(t.track_number as f64)),
-        ("liked", JsonValue::Bool(t.liked)),
-    ])
+fn write_track_json(out: &mut String, t: &Track) {
+    use std::fmt::Write;
+    out.push_str("{\"id\":");
+    write_json_str(out, &t.id);
+    out.push_str(",\"uri\":");
+    write_json_str(out, &t.uri);
+    out.push_str(",\"name\":");
+    write_json_str(out, &t.name);
+    out.push_str(",\"artists\":[");
+    for (i, art) in t.artists.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_artist_json(out, art);
+    }
+    out.push_str("],\"album\":");
+    write_album_json(out, &t.album);
+    let _ = write!(
+        out,
+        ",\"duration_ms\":{},\"explicit\":{},\"is_playable\":{},\"preview_url\":",
+        t.duration_ms, t.explicit, t.is_playable
+    );
+    match &t.preview_url {
+        Some(u) => write_json_str(out, u),
+        None => out.push_str("null"),
+    }
+    let _ = write!(
+        out,
+        ",\"track_number\":{},\"liked\":{}}}",
+        t.track_number, t.liked
+    );
 }
 
 pub(crate) fn track_from_json(v: &JsonValue) -> Option<Track> {
@@ -225,15 +265,13 @@ pub(crate) fn track_from_json(v: &JsonValue) -> Option<Track> {
     })
 }
 
-fn queued_track_to_json(q: &QueuedTrack) -> JsonValue {
-    JsonValue::object(vec![
-        ("uid", JsonValue::String(q.uid.to_string())),
-        ("track", track_to_json(&q.track)),
-        (
-            "source",
-            JsonValue::String(queue_source_to_str(q.source).to_string()),
-        ),
-    ])
+fn write_queued_track_json(out: &mut String, q: &QueuedTrack) {
+    use std::fmt::Write;
+    let _ = write!(out, "{{\"uid\":\"{}\",\"track\":", q.uid);
+    write_track_json(out, &q.track);
+    out.push_str(",\"source\":");
+    write_json_str(out, queue_source_to_str(q.source));
+    out.push('}');
 }
 
 fn queued_track_from_json(v: &JsonValue) -> Option<QueuedTrack> {
@@ -247,15 +285,14 @@ fn queued_track_from_json(v: &JsonValue) -> Option<QueuedTrack> {
     Some(QueuedTrack { uid, track, source })
 }
 
-fn context_to_json(ctx: &PlaybackContext) -> JsonValue {
-    JsonValue::object(vec![
-        ("uri", JsonValue::String(ctx.uri.clone())),
-        (
-            "kind",
-            JsonValue::String(content_kind_to_str(ctx.kind).to_string()),
-        ),
-        ("title", JsonValue::String(ctx.title.clone())),
-    ])
+fn write_context_json(out: &mut String, ctx: &PlaybackContext) {
+    out.push_str("{\"uri\":");
+    write_json_str(out, &ctx.uri);
+    out.push_str(",\"kind\":");
+    write_json_str(out, content_kind_to_str(ctx.kind));
+    out.push_str(",\"title\":");
+    write_json_str(out, &ctx.title);
+    out.push('}');
 }
 
 fn context_from_json(v: &JsonValue) -> Option<PlaybackContext> {
@@ -273,63 +310,61 @@ fn context_from_json(v: &JsonValue) -> Option<PlaybackContext> {
     Some(PlaybackContext { uri, kind, title })
 }
 
-pub(crate) fn queue_to_json(q: &SmartQueue) -> JsonValue {
-    JsonValue::object(vec![
-        ("version", JsonValue::Number(1.0)),
-        (
-            "playing_next",
-            JsonValue::Array(q.playing_next.iter().map(queued_track_to_json).collect()),
-        ),
-        (
-            "next_up",
-            JsonValue::Array(q.next_up.iter().map(queued_track_to_json).collect()),
-        ),
-        (
-            "history",
-            JsonValue::Array(q.history.iter().map(track_to_json).collect()),
-        ),
-        (
-            "context_tracks",
-            JsonValue::Array(q.context_tracks.iter().map(track_to_json).collect()),
-        ),
-        (
-            "context_cursor",
-            JsonValue::String(q.context_cursor.to_string()),
-        ),
-        (
-            "current",
-            match &q.current {
-                Some(t) => track_to_json(t),
-                None => JsonValue::Null,
-            },
-        ),
-        (
-            "context",
-            match &q.context {
-                Some(c) => context_to_json(c),
-                None => JsonValue::Null,
-            },
-        ),
-        (
-            "repeat",
-            JsonValue::String(q.repeat.as_spotify_str().to_string()),
-        ),
-        ("shuffle", JsonValue::Bool(q.shuffle)),
-        ("autoplay", JsonValue::Bool(q.autoplay)),
-        (
-            "mutation_seq",
-            JsonValue::String(q.mutation_seq.to_string()),
-        ),
-        (
-            "dedup_window_ms",
-            JsonValue::String(q.dedup_window_ms.to_string()),
-        ),
-        ("next_uid", JsonValue::String(q.next_uid.to_string())),
-        (
-            "shuffle_seed",
-            JsonValue::String(q.shuffle_seed.to_string()),
-        ),
-    ])
+/// Streams the full queue snapshot directly to a pre-sized JSON `String` without
+/// allocating an intermediate `JsonValue` DOM tree (eliminates thousands of heap
+/// allocations on webOS 3.5 when saving 500-track queues).
+pub(crate) fn queue_to_json_string(q: &SmartQueue) -> String {
+    use std::fmt::Write;
+    let total_tracks =
+        q.playing_next.len() + q.next_up.len() + q.history.len() + q.context_tracks.len() + 1;
+    let mut out = String::with_capacity(512 + total_tracks * 320);
+
+    out.push_str("{\"version\":1,\"playing_next\":[");
+    for (i, item) in q.playing_next.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_queued_track_json(&mut out, item);
+    }
+    out.push_str("],\"next_up\":[");
+    for (i, item) in q.next_up.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_queued_track_json(&mut out, item);
+    }
+    out.push_str("],\"history\":[");
+    for (i, t) in q.history.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_track_json(&mut out, t);
+    }
+    out.push_str("],\"context_tracks\":[");
+    for (i, t) in q.context_tracks.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_track_json(&mut out, t);
+    }
+    let _ = write!(out, "],\"context_cursor\":\"{}\",\"current\":", q.context_cursor);
+    match &q.current {
+        Some(t) => write_track_json(&mut out, t),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"context\":");
+    match &q.context {
+        Some(c) => write_context_json(&mut out, c),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"repeat\":");
+    write_json_str(&mut out, q.repeat.as_spotify_str());
+    let _ = write!(
+        out,
+        ",\"shuffle\":{},\"autoplay\":{},\"mutation_seq\":\"{}\",\"dedup_window_ms\":\"{}\",\"next_uid\":\"{}\",\"shuffle_seed\":\"{}\"}}",
+        q.shuffle, q.autoplay, q.mutation_seq, q.dedup_window_ms, q.next_uid, q.shuffle_seed
+    );
+    out
 }
 
 pub(crate) fn queue_from_json(v: &JsonValue) -> Result<SmartQueue> {

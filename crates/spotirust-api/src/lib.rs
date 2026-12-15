@@ -14,12 +14,13 @@
 //! - Track Radio with automatic fallback to artist top tracks + related artists on 404/403
 //! - Adaptive playback polling scheduler (`polling::PollingScheduler`)
 
+pub mod account_cache;
 pub mod parser;
 pub mod polling;
 
 use spotirust_auth::{now_epoch_secs, TokenManager};
 use spotirust_core::error::{Error, Result};
-use spotirust_core::http::{url_encode, HttpMethod, HttpRequest, HttpTransport, QueryBuilder};
+use spotirust_core::http::{url_encode, url_encode_into, HttpMethod, HttpRequest, HttpTransport, QueryBuilder};
 use spotirust_core::json::JsonValue;
 use spotirust_core::models::{
     AlbumSummary, ArtistProfile, ArtistSummary, ConnectDevice, ContentKind, EpisodeSummary,
@@ -28,8 +29,9 @@ use spotirust_core::models::{
     ShowSummary, Track, UserProfile,
 };
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -241,12 +243,42 @@ struct CachedHome {
     feed: HomeFeed,
 }
 
+struct HomeCacheState {
+    cached: Option<CachedHome>,
+    in_flight: bool,
+    active_account_id: Option<String>,
+}
+
+struct HomeInFlightGuard<'a> {
+    state: &'a Mutex<HomeCacheState>,
+    cvar: &'a Condvar,
+    active: bool,
+}
+
+impl<'a> HomeInFlightGuard<'a> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl<'a> Drop for HomeInFlightGuard<'a> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.in_flight = false;
+            self.cvar.notify_all();
+        }
+    }
+}
+
 /// Authenticated Spotify Web API client parameterized over any [`HttpTransport`].
 pub struct SpotifyApi<T: HttpTransport> {
     transport: T,
     tokens: Arc<TokenManager>,
     base_url: String,
-    home_cache: Mutex<Option<CachedHome>>,
+    home_cache: Mutex<HomeCacheState>,
+    home_cvar: Condvar,
+    cache_dir: Option<PathBuf>,
     cooldown_until: Mutex<Option<Instant>>,
     queue_write_lock: Mutex<()>,
     retry_sleep_enabled: bool,
@@ -259,12 +291,39 @@ impl<T: HttpTransport> SpotifyApi<T> {
             transport,
             tokens,
             base_url: SPOTIFY_API_BASE.to_string(),
-            home_cache: Mutex::new(None),
+            home_cache: Mutex::new(HomeCacheState {
+                cached: None,
+                in_flight: false,
+                active_account_id: None,
+            }),
+            home_cvar: Condvar::new(),
+            cache_dir: None,
             cooldown_until: Mutex::new(None),
             queue_write_lock: Mutex::new(()),
             retry_sleep_enabled: true,
             last_retry_after_secs: AtomicU64::new(0),
         }
+    }
+
+    /// Configures an optional directory for persistent account-scoped disk cache snapshots.
+    pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cache_dir = Some(dir.into());
+        self
+    }
+
+    /// Updates the persistent account-scoped disk cache directory at runtime.
+    pub fn set_cache_dir(&mut self, dir: Option<PathBuf>) {
+        self.cache_dir = dir;
+    }
+
+    pub fn cache_dir(&self) -> Option<&Path> {
+        self.cache_dir.as_deref()
+    }
+
+    /// Records the verified Spotify account ID used to scope persistent disk snapshots.
+    pub fn set_active_account_id(&self, account_id: Option<String>) {
+        let mut guard = self.home_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active_account_id = account_id.filter(|s| !s.is_empty());
     }
 
     /// Overrides the API base URL (useful for custom proxies or tests).
@@ -336,7 +395,7 @@ impl<T: HttpTransport> SpotifyApi<T> {
     /// Clears the in-memory Home feed cache.
     pub fn invalidate_home_cache(&self) {
         let mut guard = self.home_cache.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+        guard.cached = None;
     }
 
     // ========================================================================
@@ -358,6 +417,20 @@ impl<T: HttpTransport> SpotifyApi<T> {
         path: &str,
         body: Option<&JsonValue>,
     ) -> Result<JsonValue> {
+        self.request_json_mode(method, path, body, false)
+    }
+
+    /// Internal request executor. When `fail_fast_429` is `true` (used by background paginator
+    /// `*_bg` methods), never waits on or extends the shared `cooldown_until` and never sleeps
+    /// on 429/5xx, returning `Err(Error::RateLimited { retry_after_secs })` immediately so
+    /// foreground `AppWorker` requests are never stalled by background pagination.
+    fn request_json_mode(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        body: Option<&JsonValue>,
+        fail_fast_429: bool,
+    ) -> Result<JsonValue> {
         let url = if path.starts_with("http://") || path.starts_with("https://") {
             path.to_string()
         } else if path.starts_with('/') {
@@ -367,28 +440,33 @@ impl<T: HttpTransport> SpotifyApi<T> {
         };
 
         let (mut token, mut gen) = self.tokens.ensure_valid_token(&self.transport)?;
+        let serialized_body: Option<Vec<u8>> = body.map(|v| v.to_json_string().into_bytes());
         let mut auth_retried = false;
         let mut server_retried = false;
         let mut rate_limit_retries: u32 = 0;
 
         loop {
-            self.wait_for_cooldown();
+            if !fail_fast_429 {
+                self.wait_for_cooldown();
+            }
 
             let mut req = match method {
                 HttpMethod::Get => HttpRequest::get(&url),
-                HttpMethod::Post => match body {
-                    Some(v) => HttpRequest::post_json(&url, v.to_json_string()),
+                HttpMethod::Post => match &serialized_body {
+                    Some(bytes) => HttpRequest::post(&url, bytes.clone())
+                        .with_header("Content-Type", "application/json"),
                     None => HttpRequest::post(&url, Vec::new()),
                 },
-                HttpMethod::Put => match body {
-                    Some(v) => HttpRequest::put_json(&url, v.to_json_string()),
+                HttpMethod::Put => match &serialized_body {
+                    Some(bytes) => HttpRequest::put(&url, Some(bytes.clone()))
+                        .with_header("Content-Type", "application/json"),
                     None => HttpRequest::put(&url, None),
                 },
                 HttpMethod::Delete => {
                     let r = HttpRequest::delete(&url);
-                    match body {
-                        Some(v) => r
-                            .with_body(v.to_json_string().into_bytes())
+                    match &serialized_body {
+                        Some(bytes) => r
+                            .with_body(bytes.clone())
                             .with_header("Content-Type", "application/json"),
                         None => r,
                     }
@@ -424,6 +502,11 @@ impl<T: HttpTransport> SpotifyApi<T> {
                 }
                 let raw_wait = resp.retry_after_secs().unwrap_or(1);
                 let wait_secs = raw_wait.max(1).min(MAX_RETRY_AFTER_SECS);
+                if fail_fast_429 {
+                    return Err(Error::RateLimited {
+                        retry_after_secs: wait_secs,
+                    });
+                }
                 self.last_retry_after_secs
                     .store(wait_secs, Ordering::SeqCst);
                 self.extend_cooldown(Duration::from_secs(wait_secs));
@@ -437,7 +520,8 @@ impl<T: HttpTransport> SpotifyApi<T> {
             }
 
             // Spotifast pattern: 1 automatic retry on transient 5xx for idempotent GET
-            if method == HttpMethod::Get
+            if !fail_fast_429
+                && method == HttpMethod::Get
                 && (500..=504).contains(&resp.status)
                 && !server_retried
             {
@@ -480,35 +564,179 @@ impl<T: HttpTransport> SpotifyApi<T> {
 
     pub fn get_me(&self) -> Result<UserProfile> {
         let json = self.request_json(HttpMethod::Get, "/me", None)?;
-        Ok(parser::parse_user_profile(&json))
+        let profile = parser::parse_user_profile(&json);
+        if !profile.id.is_empty() {
+            self.set_active_account_id(Some(profile.id.clone()));
+            if let Some(dir) = &self.cache_dir {
+                let _ = account_cache::save_user_profile(dir, &profile.id, &profile);
+            }
+        }
+        Ok(profile)
     }
 
     // ========================================================================
-    // Home Recommendations + 10-min Cache + Cross-Account Generation Guard
+    // Persistent Account-Scoped Disk Cache Helpers
     // ========================================================================
 
-    /// Fetches the personalized Home feed, serving a 10-minute in-memory cache
+    /// Pure disk-only read of the account-scoped `home.json` snapshot (never hits the network).
+    pub fn load_cached_home_feed(&self, account_id: &str) -> Option<HomeFeed> {
+        if !account_id.is_empty() {
+            self.set_active_account_id(Some(account_id.to_string()));
+        }
+        let dir = self.cache_dir.as_deref()?;
+        account_cache::load_home_feed(dir, account_id)
+    }
+
+    pub fn load_cached_profile(&self, account_id: &str) -> Option<UserProfile> {
+        let dir = self.cache_dir.as_deref()?;
+        account_cache::load_user_profile(dir, account_id)
+    }
+
+    pub fn save_cached_profile(&self, account_id: &str, profile: &UserProfile) {
+        if let Some(dir) = self.cache_dir.as_deref() {
+            let _ = account_cache::save_user_profile(dir, account_id, profile);
+        }
+    }
+
+    pub fn load_cached_playlists(&self, account_id: &str) -> Option<Vec<PlaylistSummary>> {
+        let dir = self.cache_dir.as_deref()?;
+        account_cache::load_playlists(dir, account_id)
+    }
+
+    pub fn save_cached_playlists(&self, account_id: &str, playlists: &[PlaylistSummary]) {
+        if let Some(dir) = self.cache_dir.as_deref() {
+            let _ = account_cache::save_playlists(dir, account_id, playlists);
+        }
+    }
+
+    pub fn load_cached_albums(&self, account_id: &str) -> Option<Vec<AlbumSummary>> {
+        let dir = self.cache_dir.as_deref()?;
+        account_cache::load_albums(dir, account_id)
+    }
+
+    pub fn save_cached_albums(&self, account_id: &str, albums: &[AlbumSummary]) {
+        if let Some(dir) = self.cache_dir.as_deref() {
+            let _ = account_cache::save_albums(dir, account_id, albums);
+        }
+    }
+
+    pub fn load_cached_artists(&self, account_id: &str) -> Option<Vec<ArtistSummary>> {
+        let dir = self.cache_dir.as_deref()?;
+        account_cache::load_artists(dir, account_id)
+    }
+
+    pub fn save_cached_artists(&self, account_id: &str, artists: &[ArtistSummary]) {
+        if let Some(dir) = self.cache_dir.as_deref() {
+            let _ = account_cache::save_artists(dir, account_id, artists);
+        }
+    }
+
+    pub fn load_cached_shows(&self, account_id: &str) -> Option<Vec<ShowSummary>> {
+        let dir = self.cache_dir.as_deref()?;
+        account_cache::load_shows(dir, account_id)
+    }
+
+    pub fn save_cached_shows(&self, account_id: &str, shows: &[ShowSummary]) {
+        if let Some(dir) = self.cache_dir.as_deref() {
+            let _ = account_cache::save_shows(dir, account_id, shows);
+        }
+    }
+
+    pub fn load_cached_liked_tracks(&self, account_id: &str) -> Option<Vec<Track>> {
+        let dir = self.cache_dir.as_deref()?;
+        account_cache::load_liked_tracks(dir, account_id)
+    }
+
+    pub fn save_cached_liked_tracks(&self, account_id: &str, tracks: &[Track]) {
+        if let Some(dir) = self.cache_dir.as_deref() {
+            let _ = account_cache::save_liked_tracks(dir, account_id, tracks);
+        }
+    }
+
+    // ========================================================================
+    // Home Recommendations + Single-Flight Coalescing + Account Disk Cache
+    // ========================================================================
+
+    /// Hydrates `home_cache` from the persistent account-scoped disk cache when cold,
+    /// returning the verified snapshot immediately (Spotifast instant-startup pattern).
+    /// Falls back to a single-flight network `fetch_home_feed()` when no valid disk snapshot exists.
+    pub fn fetch_home_feed_cached_disk(&self, account_id: &str) -> Result<HomeFeed> {
+        if !account_id.is_empty() {
+            self.set_active_account_id(Some(account_id.to_string()));
+        }
+        let start_gen = self.tokens.generation();
+        let now = now_epoch_secs();
+
+        // Fast path: check in-memory cache first.
+        {
+            let guard = self.home_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.cached.as_ref() {
+                if entry.generation == start_gen {
+                    let age = now.saturating_sub(entry.feed.fetched_epoch_secs);
+                    if age < HOME_CACHE_TTL_SECS {
+                        return Ok(entry.feed.clone());
+                    }
+                }
+            }
+        }
+
+        // Cold in-memory cache: attempt to hydrate from verified account-scoped disk snapshot.
+        if let Some(dir) = self.cache_dir.as_deref() {
+            if let Some(disk_feed) = account_cache::load_home_feed(dir, account_id) {
+                if self.tokens.generation() == start_gen {
+                    let mut guard = self.home_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.cached.as_ref().map_or(true, |e| e.generation != start_gen) {
+                        guard.cached = Some(CachedHome {
+                            generation: start_gen,
+                            feed: disk_feed.clone(),
+                        });
+                    }
+                    return Ok(disk_feed);
+                }
+            }
+        }
+
+        self.fetch_home_feed_force(false)
+    }
+
+    /// Fetches the personalized Home feed, serving a 10-minute in-memory cache,
+    /// coalescing concurrent cold/expired requests via single-flight `Condvar`,
     /// and falling back to stale cached data if a refresh fails.
     pub fn fetch_home_feed(&self) -> Result<HomeFeed> {
         self.fetch_home_feed_force(false)
     }
 
     pub fn fetch_home_feed_force(&self, force_refresh: bool) -> Result<HomeFeed> {
-        let start_gen = self.tokens.generation();
-        let now = now_epoch_secs();
-
-        let stale_fallback: Option<HomeFeed> = {
-            let guard = self.home_cache.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.as_ref() {
+        let mut waited = false;
+        let (start_gen, now, stale_fallback) = {
+            let mut guard = self.home_cache.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.in_flight {
+                waited = true;
+                guard = self.home_cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            let start_gen = self.tokens.generation();
+            let now = now_epoch_secs();
+            let stale_fallback = match guard.cached.as_ref() {
                 Some(entry) if entry.generation == start_gen => {
                     let age = now.saturating_sub(entry.feed.fetched_epoch_secs);
-                    if !force_refresh && age < HOME_CACHE_TTL_SECS {
+                    if (!force_refresh && age < HOME_CACHE_TTL_SECS)
+                        || (waited && age < HOME_CACHE_TTL_SECS)
+                    {
                         return Ok(entry.feed.clone());
                     }
                     Some(entry.feed.clone())
                 }
                 _ => None,
-            }
+            };
+            guard.in_flight = true;
+            (start_gen, now, stale_fallback)
+        };
+
+        // RAII guard ensures `in_flight` is cleared and all waiters are notified even on panic.
+        let mut flight_guard = HomeInFlightGuard {
+            state: &self.home_cache,
+            cvar: &self.home_cvar,
+            active: true,
         };
 
         match self.build_home_feed(now) {
@@ -518,14 +746,24 @@ impl<T: HttpTransport> SpotifyApi<T> {
                 if self.tokens.generation() != start_gen {
                     return Err(Error::SignInExpired);
                 }
-                let mut guard = self.home_cache.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(CachedHome {
-                    generation: start_gen,
-                    feed: feed.clone(),
-                });
+                let account_id = {
+                    let mut guard = self.home_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.cached = Some(CachedHome {
+                        generation: start_gen,
+                        feed: feed.clone(),
+                    });
+                    guard.in_flight = false;
+                    flight_guard.disarm();
+                    self.home_cvar.notify_all();
+                    guard.active_account_id.clone()
+                };
+                if let (Some(dir), Some(aid)) = (self.cache_dir.as_deref(), account_id.as_deref()) {
+                    let _ = account_cache::save_home_feed(dir, aid, &feed);
+                }
                 Ok(feed)
             }
             Err(err) => {
+                drop(flight_guard);
                 if self.tokens.generation() != start_gen || err == Error::SignInExpired {
                     return Err(Error::SignInExpired);
                 }
@@ -855,7 +1093,7 @@ impl<T: HttpTransport> SpotifyApi<T> {
             if i > 0 {
                 path.push(',');
             }
-            path.push_str(&url_encode(id));
+            url_encode_into(id, &mut path);
         }
         path
     }
@@ -903,10 +1141,15 @@ impl<T: HttpTransport> SpotifyApi<T> {
 
     // ---- Liked Songs (`/me/tracks`) ----------------------------------------
 
-    pub fn fetch_liked_songs(&self, limit: u32, offset: u32) -> Result<PagedItems<Track>> {
+    fn fetch_liked_songs_inner(
+        &self,
+        limit: u32,
+        offset: u32,
+        fail_fast_429: bool,
+    ) -> Result<PagedItems<Track>> {
         let lim = limit.max(1).min(50);
         let path = format!("/me/tracks?limit={}&offset={}", lim, offset);
-        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        let json = self.request_json_mode(HttpMethod::Get, &path, None, fail_fast_429)?;
         Ok(parse_paged(&json, |entry| {
             let mut track = entry.get("track").and_then(parser::parse_track)?;
             track.liked = true;
@@ -914,8 +1157,18 @@ impl<T: HttpTransport> SpotifyApi<T> {
         }))
     }
 
+    pub fn fetch_liked_songs(&self, limit: u32, offset: u32) -> Result<PagedItems<Track>> {
+        self.fetch_liked_songs_inner(limit, offset, false)
+    }
+
+    /// Fail-fast background variant of [`Self::fetch_liked_songs`]: never sleeps or poisons
+    /// shared `cooldown_until` on HTTP 429.
+    pub fn fetch_liked_songs_bg(&self, limit: u32, offset: u32) -> Result<PagedItems<Track>> {
+        self.fetch_liked_songs_inner(limit, offset, true)
+    }
+
     fn build_library_uris_path(endpoint: &str, kind: &str, ids: &[&str]) -> String {
-        let mut path = String::with_capacity(endpoint.len() + 6 + ids.len() * 38);
+        let mut path = String::with_capacity(endpoint.len() + 6 + ids.len() * (14 + kind.len() + 24));
         path.push_str(endpoint);
         path.push_str("?uris=");
         for (idx, raw) in ids.iter().enumerate() {
@@ -923,29 +1176,42 @@ impl<T: HttpTransport> SpotifyApi<T> {
                 path.push(',');
             }
             if raw.starts_with("spotify:") {
-                path.push_str(&url_encode(raw));
+                url_encode_into(raw, &mut path);
             } else {
-                let mut uri = String::with_capacity(9 + kind.len() + raw.len());
-                uri.push_str("spotify:");
-                uri.push_str(kind);
-                uri.push(':');
-                uri.push_str(raw);
-                path.push_str(&url_encode(&uri));
+                path.push_str("spotify%3A");
+                url_encode_into(kind, &mut path);
+                path.push_str("%3A");
+                url_encode_into(raw, &mut path);
             }
         }
         path
     }
 
-    pub fn check_saved_tracks(&self, track_ids: &[&str]) -> Result<Vec<bool>> {
-        if track_ids.is_empty() {
+    /// Unified Spotify 2026 `/me/library/contains?uris=...` checker (matching Spotifast)
+    /// with sticky fallback to legacy `/me/<type>/contains` on HTTP 400/404 so subsequent
+    /// chunks do not repeat doomed `/me/library/contains` round-trips.
+    fn check_library_uris_or_legacy(
+        &self,
+        kind: &str,
+        legacy_endpoint: &str,
+        legacy_extra: Option<&str>,
+        ids: &[&str],
+        lib_chunk: usize,
+        legacy_chunk: usize,
+    ) -> Result<Vec<bool>> {
+        if ids.is_empty() {
             return Ok(Vec::new());
         }
-        // Spotify 2026 Web API: prefer `/me/library/contains?uris=spotify:track:...`
-        // (avoids 403 on Dev Mode apps), falling back to legacy `/me/tracks/contains`.
-        let step = 40usize;
-        let mut results = Vec::with_capacity(track_ids.len());
-        for chunk in track_ids.chunks(step) {
-            let lib_path = Self::build_library_uris_path("/me/library/contains", "track", chunk);
+        let step = lib_chunk.max(1);
+        let mut results = Vec::with_capacity(ids.len());
+        let mut use_legacy = false;
+        for chunk in ids.chunks(step) {
+            if use_legacy {
+                let legacy = self.check_saved_ids(legacy_endpoint, legacy_extra, chunk, legacy_chunk)?;
+                results.extend(legacy);
+                continue;
+            }
+            let lib_path = Self::build_library_uris_path("/me/library/contains", kind, chunk);
             match self.request_json(HttpMethod::Get, &lib_path, None) {
                 Ok(json) => {
                     let mut batch = parser::parse_bool_array(&json);
@@ -953,12 +1219,8 @@ impl<T: HttpTransport> SpotifyApi<T> {
                     results.extend(batch);
                 }
                 Err(Error::HttpStatus { status: 400 | 404, .. }) => {
-                    let legacy = self.check_saved_ids(
-                        "/me/tracks/contains",
-                        None,
-                        chunk,
-                        MAX_LIBRARY_BATCH_IDS,
-                    )?;
+                    use_legacy = true;
+                    let legacy = self.check_saved_ids(legacy_endpoint, legacy_extra, chunk, legacy_chunk)?;
                     results.extend(legacy);
                 }
                 Err(e) => return Err(e),
@@ -967,23 +1229,34 @@ impl<T: HttpTransport> SpotifyApi<T> {
         Ok(results)
     }
 
-    pub fn save_tracks(&self, track_ids: &[&str]) -> Result<()> {
-        if track_ids.is_empty() {
+    /// Unified Spotify 2026 `/me/library?uris=...` mutator (matching Spotifast)
+    /// with sticky fallback to legacy `/me/<type>` on HTTP 400/404.
+    fn mutate_library_uris_or_legacy(
+        &self,
+        method: HttpMethod,
+        kind: &str,
+        legacy_endpoint: &str,
+        legacy_extra: Option<&str>,
+        ids: &[&str],
+        lib_chunk: usize,
+        legacy_chunk: usize,
+    ) -> Result<()> {
+        if ids.is_empty() {
             return Ok(());
         }
-        let step = 40usize;
-        for chunk in track_ids.chunks(step) {
-            let lib_path = Self::build_library_uris_path("/me/library", "track", chunk);
-            match self.request_json(HttpMethod::Put, &lib_path, None) {
+        let step = lib_chunk.max(1);
+        let mut use_legacy = false;
+        for chunk in ids.chunks(step) {
+            if use_legacy {
+                self.mutate_saved_ids(method, legacy_endpoint, legacy_extra, chunk, legacy_chunk)?;
+                continue;
+            }
+            let lib_path = Self::build_library_uris_path("/me/library", kind, chunk);
+            match self.request_json(method, &lib_path, None) {
                 Ok(_) => {}
                 Err(Error::HttpStatus { status: 400 | 404, .. }) => {
-                    self.mutate_saved_ids(
-                        HttpMethod::Put,
-                        "/me/tracks",
-                        None,
-                        chunk,
-                        MAX_LIBRARY_BATCH_IDS,
-                    )?;
+                    use_legacy = true;
+                    self.mutate_saved_ids(method, legacy_endpoint, legacy_extra, chunk, legacy_chunk)?;
                 }
                 Err(e) => return Err(e),
             }
@@ -991,28 +1264,39 @@ impl<T: HttpTransport> SpotifyApi<T> {
         Ok(())
     }
 
+    pub fn check_saved_tracks(&self, track_ids: &[&str]) -> Result<Vec<bool>> {
+        self.check_library_uris_or_legacy(
+            "track",
+            "/me/tracks/contains",
+            None,
+            track_ids,
+            40,
+            MAX_LIBRARY_BATCH_IDS,
+        )
+    }
+
+    pub fn save_tracks(&self, track_ids: &[&str]) -> Result<()> {
+        self.mutate_library_uris_or_legacy(
+            HttpMethod::Put,
+            "track",
+            "/me/tracks",
+            None,
+            track_ids,
+            40,
+            MAX_LIBRARY_BATCH_IDS,
+        )
+    }
+
     pub fn remove_saved_tracks(&self, track_ids: &[&str]) -> Result<()> {
-        if track_ids.is_empty() {
-            return Ok(());
-        }
-        let step = 40usize;
-        for chunk in track_ids.chunks(step) {
-            let lib_path = Self::build_library_uris_path("/me/library", "track", chunk);
-            match self.request_json(HttpMethod::Delete, &lib_path, None) {
-                Ok(_) => {}
-                Err(Error::HttpStatus { status: 400 | 404, .. }) => {
-                    self.mutate_saved_ids(
-                        HttpMethod::Delete,
-                        "/me/tracks",
-                        None,
-                        chunk,
-                        MAX_LIBRARY_BATCH_IDS,
-                    )?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
+        self.mutate_library_uris_or_legacy(
+            HttpMethod::Delete,
+            "track",
+            "/me/tracks",
+            None,
+            track_ids,
+            40,
+            MAX_LIBRARY_BATCH_IDS,
+        )
     }
 
     pub fn set_track_liked(&self, track_id: &str, liked: bool) -> Result<()> {
@@ -1039,11 +1323,12 @@ impl<T: HttpTransport> SpotifyApi<T> {
             .ok_or_else(|| Error::Decode("Playlist response missing id/name".into()))
     }
 
-    fn fetch_playlist_tracks_json(
+    fn fetch_playlist_tracks_json_mode(
         &self,
         playlist_id: &str,
         limit: u32,
         offset: u32,
+        fail_fast_429: bool,
     ) -> Result<JsonValue> {
         let lim = limit.max(1).min(100);
         let encoded_id = url_encode(playlist_id);
@@ -1051,17 +1336,26 @@ impl<T: HttpTransport> SpotifyApi<T> {
             "/playlists/{}/items?limit={}&offset={}&additional_types=track,episode",
             encoded_id, lim, offset
         );
-        match self.request_json(HttpMethod::Get, &items_path, None) {
+        match self.request_json_mode(HttpMethod::Get, &items_path, None, fail_fast_429) {
             Ok(json) => Ok(json),
             Err(Error::HttpStatus { status: 404, .. }) => {
                 let legacy_path = format!(
                     "/playlists/{}/tracks?limit={}&offset={}&additional_types=track,episode",
                     encoded_id, lim, offset
                 );
-                self.request_json(HttpMethod::Get, &legacy_path, None)
+                self.request_json_mode(HttpMethod::Get, &legacy_path, None, fail_fast_429)
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn fetch_playlist_tracks_json(
+        &self,
+        playlist_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<JsonValue> {
+        self.fetch_playlist_tracks_json_mode(playlist_id, limit, offset, false)
     }
 
     pub fn fetch_playlist_tracks(
@@ -1082,6 +1376,18 @@ impl<T: HttpTransport> SpotifyApi<T> {
         offset: u32,
     ) -> Result<PagedItems<Track>> {
         self.fetch_playlist_tracks(playlist_id, limit, offset)
+    }
+
+    /// Fail-fast background variant of [`Self::get_playlist_tracks`]: never sleeps or poisons
+    /// shared `cooldown_until` on HTTP 429.
+    pub fn get_playlist_tracks_bg(
+        &self,
+        playlist_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedItems<Track>> {
+        let json = self.fetch_playlist_tracks_json_mode(playlist_id, limit, offset, true)?;
+        Ok(parse_paged(&json, parser::parse_playlist_track_item))
     }
 
     /// Fetches playlist tracks while preserving each row's true 0-based `position` in the
@@ -1134,18 +1440,23 @@ impl<T: HttpTransport> SpotifyApi<T> {
         }))
     }
 
-    pub fn fetch_album(&self, album_id: &str) -> Result<AlbumSummary> {
+    fn fetch_album_mode(&self, album_id: &str, fail_fast_429: bool) -> Result<AlbumSummary> {
         let path = format!("/albums/{}", url_encode(album_id));
-        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        let json = self.request_json_mode(HttpMethod::Get, &path, None, fail_fast_429)?;
         parser::parse_album_summary(&json)
             .ok_or_else(|| Error::Decode("Album response missing id/name".into()))
     }
 
-    pub fn fetch_album_tracks(
+    pub fn fetch_album(&self, album_id: &str) -> Result<AlbumSummary> {
+        self.fetch_album_mode(album_id, false)
+    }
+
+    fn fetch_album_tracks_mode(
         &self,
         album_id: &str,
         limit: u32,
         offset: u32,
+        fail_fast_429: bool,
     ) -> Result<PagedItems<Track>> {
         let lim = limit.max(1).min(50);
         let path = format!(
@@ -1154,25 +1465,44 @@ impl<T: HttpTransport> SpotifyApi<T> {
             lim,
             offset
         );
-        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        let json = self.request_json_mode(HttpMethod::Get, &path, None, fail_fast_429)?;
         Ok(parse_paged(&json, parser::parse_track))
     }
 
-    /// Fetches album tracks and enriches simplified track items with the parent album's
-    /// metadata and cover art URL (since `/albums/{id}/tracks` omits `album.images`).
-    pub fn get_album_tracks(
+    pub fn fetch_album_tracks(
         &self,
         album_id: &str,
         limit: u32,
         offset: u32,
     ) -> Result<PagedItems<Track>> {
-        let mut page = self.fetch_album_tracks(album_id, limit, offset)?;
+        self.fetch_album_tracks_mode(album_id, limit, offset, false)
+    }
+
+    /// Fail-fast background variant of [`Self::fetch_album_tracks`]: never sleeps or poisons
+    /// shared `cooldown_until` on HTTP 429.
+    pub fn fetch_album_tracks_bg(
+        &self,
+        album_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedItems<Track>> {
+        self.fetch_album_tracks_mode(album_id, limit, offset, true)
+    }
+
+    fn get_album_tracks_mode(
+        &self,
+        album_id: &str,
+        limit: u32,
+        offset: u32,
+        fail_fast_429: bool,
+    ) -> Result<PagedItems<Track>> {
+        let mut page = self.fetch_album_tracks_mode(album_id, limit, offset, fail_fast_429)?;
         let needs_album_meta = page
             .items
             .iter()
             .any(|t| t.album.images.is_empty() || t.album.id.is_empty());
         if needs_album_meta {
-            if let Ok(album) = self.fetch_album(album_id) {
+            if let Ok(album) = self.fetch_album_mode(album_id, fail_fast_429) {
                 for track in &mut page.items {
                     if track.album.images.is_empty() || track.album.id.is_empty() {
                         track.album = album.clone();
@@ -1183,16 +1513,61 @@ impl<T: HttpTransport> SpotifyApi<T> {
         Ok(page)
     }
 
+    /// Fetches album tracks and enriches simplified track items with the parent album's
+    /// metadata and cover art URL (since `/albums/{id}/tracks` omits `album.images`).
+    pub fn get_album_tracks(
+        &self,
+        album_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedItems<Track>> {
+        self.get_album_tracks_mode(album_id, limit, offset, false)
+    }
+
+    /// Fail-fast background variant of [`Self::get_album_tracks`]: never sleeps or poisons
+    /// shared `cooldown_until` on HTTP 429.
+    pub fn get_album_tracks_bg(
+        &self,
+        album_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PagedItems<Track>> {
+        self.get_album_tracks_mode(album_id, limit, offset, true)
+    }
+
     pub fn check_saved_albums(&self, album_ids: &[&str]) -> Result<Vec<bool>> {
-        self.check_saved_ids("/me/albums/contains", None, album_ids, MAX_ALBUM_BATCH_IDS)
+        self.check_library_uris_or_legacy(
+            "album",
+            "/me/albums/contains",
+            None,
+            album_ids,
+            MAX_ALBUM_BATCH_IDS,
+            MAX_ALBUM_BATCH_IDS,
+        )
     }
 
     pub fn save_albums(&self, album_ids: &[&str]) -> Result<()> {
-        self.mutate_saved_ids(HttpMethod::Put, "/me/albums", None, album_ids, MAX_ALBUM_BATCH_IDS)
+        self.mutate_library_uris_or_legacy(
+            HttpMethod::Put,
+            "album",
+            "/me/albums",
+            None,
+            album_ids,
+            MAX_ALBUM_BATCH_IDS,
+            MAX_ALBUM_BATCH_IDS,
+        )
     }
 
     pub fn remove_saved_albums(&self, album_ids: &[&str]) -> Result<()> {
-        self.mutate_saved_ids(HttpMethod::Delete, "/me/albums", None, album_ids, MAX_ALBUM_BATCH_IDS)
+        self.mutate_library_uris_or_legacy(
+            HttpMethod::Delete,
+            "album",
+            "/me/albums",
+            None,
+            album_ids,
+            MAX_ALBUM_BATCH_IDS,
+            MAX_ALBUM_BATCH_IDS,
+        )
     }
 
     // ---- Followed Artists & Artist Catalog (`/me/following`, `/artists/{id}`) ----
@@ -1260,19 +1635,36 @@ impl<T: HttpTransport> SpotifyApi<T> {
     }
 
     pub fn check_following_artists(&self, artist_ids: &[&str]) -> Result<Vec<bool>> {
-        self.check_saved_ids("/me/following/contains", Some("type=artist"), artist_ids, MAX_LIBRARY_BATCH_IDS)
+        self.check_library_uris_or_legacy(
+            "artist",
+            "/me/following/contains",
+            Some("type=artist"),
+            artist_ids,
+            40,
+            MAX_LIBRARY_BATCH_IDS,
+        )
     }
 
     pub fn follow_artists(&self, artist_ids: &[&str]) -> Result<()> {
-        self.mutate_saved_ids(HttpMethod::Put, "/me/following", Some("type=artist"), artist_ids, MAX_LIBRARY_BATCH_IDS)
-    }
-
-    pub fn unfollow_artists(&self, artist_ids: &[&str]) -> Result<()> {
-        self.mutate_saved_ids(
-            HttpMethod::Delete,
+        self.mutate_library_uris_or_legacy(
+            HttpMethod::Put,
+            "artist",
             "/me/following",
             Some("type=artist"),
             artist_ids,
+            40,
+            MAX_LIBRARY_BATCH_IDS,
+        )
+    }
+
+    pub fn unfollow_artists(&self, artist_ids: &[&str]) -> Result<()> {
+        self.mutate_library_uris_or_legacy(
+            HttpMethod::Delete,
+            "artist",
+            "/me/following",
+            Some("type=artist"),
+            artist_ids,
+            40,
             MAX_LIBRARY_BATCH_IDS,
         )
     }
@@ -1326,27 +1718,73 @@ impl<T: HttpTransport> SpotifyApi<T> {
     }
 
     pub fn check_saved_shows(&self, show_ids: &[&str]) -> Result<Vec<bool>> {
-        self.check_saved_ids("/me/shows/contains", None, show_ids, MAX_LIBRARY_BATCH_IDS)
+        self.check_library_uris_or_legacy(
+            "show",
+            "/me/shows/contains",
+            None,
+            show_ids,
+            40,
+            MAX_LIBRARY_BATCH_IDS,
+        )
     }
 
     pub fn save_shows(&self, show_ids: &[&str]) -> Result<()> {
-        self.mutate_saved_ids(HttpMethod::Put, "/me/shows", None, show_ids, MAX_LIBRARY_BATCH_IDS)
+        self.mutate_library_uris_or_legacy(
+            HttpMethod::Put,
+            "show",
+            "/me/shows",
+            None,
+            show_ids,
+            40,
+            MAX_LIBRARY_BATCH_IDS,
+        )
     }
 
     pub fn remove_saved_shows(&self, show_ids: &[&str]) -> Result<()> {
-        self.mutate_saved_ids(HttpMethod::Delete, "/me/shows", None, show_ids, MAX_LIBRARY_BATCH_IDS)
+        self.mutate_library_uris_or_legacy(
+            HttpMethod::Delete,
+            "show",
+            "/me/shows",
+            None,
+            show_ids,
+            40,
+            MAX_LIBRARY_BATCH_IDS,
+        )
     }
 
     pub fn check_saved_episodes(&self, episode_ids: &[&str]) -> Result<Vec<bool>> {
-        self.check_saved_ids("/me/episodes/contains", None, episode_ids, MAX_LIBRARY_BATCH_IDS)
+        self.check_library_uris_or_legacy(
+            "episode",
+            "/me/episodes/contains",
+            None,
+            episode_ids,
+            40,
+            MAX_LIBRARY_BATCH_IDS,
+        )
     }
 
     pub fn save_episodes(&self, episode_ids: &[&str]) -> Result<()> {
-        self.mutate_saved_ids(HttpMethod::Put, "/me/episodes", None, episode_ids, MAX_LIBRARY_BATCH_IDS)
+        self.mutate_library_uris_or_legacy(
+            HttpMethod::Put,
+            "episode",
+            "/me/episodes",
+            None,
+            episode_ids,
+            40,
+            MAX_LIBRARY_BATCH_IDS,
+        )
     }
 
     pub fn remove_saved_episodes(&self, episode_ids: &[&str]) -> Result<()> {
-        self.mutate_saved_ids(HttpMethod::Delete, "/me/episodes", None, episode_ids, MAX_LIBRARY_BATCH_IDS)
+        self.mutate_library_uris_or_legacy(
+            HttpMethod::Delete,
+            "episode",
+            "/me/episodes",
+            None,
+            episode_ids,
+            40,
+            MAX_LIBRARY_BATCH_IDS,
+        )
     }
 
     // ---- Recently Played, Top Items & Recommendations ----------------------
@@ -2471,7 +2909,7 @@ mod tests {
         assert_eq!(err, Error::SignInExpired);
 
         // Cache MUST remain empty after cross-account generation mismatch
-        assert!(api.home_cache.lock().unwrap().is_none());
+        assert!(api.home_cache.lock().unwrap().cached.is_none());
     }
 
     #[test]
@@ -2744,16 +3182,12 @@ mod tests {
     #[test]
     fn test_full_library_mutations_checks_catalog_and_recents() {
         let mock = MockHttpClient::new();
-        mock.stub("/me/library/contains", 200, vec![], b"[true,false]".to_vec());
+        mock.stub("/me/library/contains?uris=spotify%3Atrack", 200, vec![], b"[true,false]".to_vec());
+        mock.stub("/me/library/contains?uris=spotify%3Aalbum", 200, vec![], b"[false,true]".to_vec());
+        mock.stub("/me/library/contains?uris=spotify%3Aartist", 200, vec![], b"[true]".to_vec());
+        mock.stub("/me/library/contains?uris=spotify%3Ashow", 200, vec![], b"[true]".to_vec());
+        mock.stub("/me/library/contains?uris=spotify%3Aepisode", 200, vec![], b"[false]".to_vec());
         mock.stub("/me/library?uris=", 200, vec![], Vec::new());
-        mock.stub("/me/albums/contains", 200, vec![], b"[false,true]".to_vec());
-        mock.stub("/me/albums?ids=", 200, vec![], Vec::new());
-        mock.stub("/me/following/contains", 200, vec![], b"[true]".to_vec());
-        mock.stub("/me/following?type=artist&ids=", 204, vec![], Vec::new());
-        mock.stub("/me/shows/contains", 200, vec![], b"[true]".to_vec());
-        mock.stub("/me/shows?ids=", 200, vec![], Vec::new());
-        mock.stub("/me/episodes/contains", 200, vec![], b"[false]".to_vec());
-        mock.stub("/me/episodes?ids=", 200, vec![], Vec::new());
         mock.stub(
             "/me/episodes?limit=",
             200,
@@ -3215,5 +3649,300 @@ mod tests {
             "expected parallel home feed (<160ms), took {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn test_account_cache_roundtrip_cross_account_version_and_corrupt() {
+        let root = std::env::temp_dir().join(format!(
+            "spotirust-acct-cache-test-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let feed = HomeFeed {
+            hero: Some(ShortcutCard {
+                id: "t1".into(),
+                uri: "spotify:track:t1".into(),
+                title: "Midnight City".into(),
+                subtitle: "M83".into(),
+                kind: ContentKind::Track,
+                image_url: "https://i.scdn.co/image/hero".into(),
+                accent_rgb: [29, 185, 84],
+            }),
+            shortcuts: vec![ShortcutCard {
+                id: "liked".into(),
+                uri: "spotify:collection:tracks".into(),
+                title: "Liked Songs".into(),
+                subtitle: "120 tracks".into(),
+                kind: ContentKind::LikedSongs,
+                image_url: String::new(),
+                accent_rgb: [80, 56, 160],
+            }],
+            shelves: vec![HomeShelf {
+                id: "recent".into(),
+                title: "Recently Played".into(),
+                items: vec![ShortcutCard {
+                    id: "al1".into(),
+                    uri: "spotify:album:al1".into(),
+                    title: "Hurry Up".into(),
+                    subtitle: "M83".into(),
+                    kind: ContentKind::Album,
+                    image_url: "https://i.scdn.co/image/al1".into(),
+                    accent_rgb: [10, 20, 30],
+                }],
+            }],
+            fetched_epoch_secs: 1_797_300_000,
+        };
+        let profile = UserProfile {
+            id: "alice".into(),
+            display_name: "Alice".into(),
+            country: "MD".into(),
+            product: "premium".into(),
+            avatar_url: "https://i.scdn.co/image/alice".into(),
+        };
+        let playlists = vec![PlaylistSummary {
+            id: "p1".into(),
+            uri: "spotify:playlist:p1".into(),
+            name: "Morning".into(),
+            description: "Chill".into(),
+            owner_name: "Alice".into(),
+            total_tracks: 12,
+            images: vec![spotirust_core::models::ImageRef {
+                url: "https://i.scdn.co/image/p1".into(),
+                width: 300,
+                height: 300,
+            }],
+            collaborative: true,
+        }];
+        let albums = vec![AlbumSummary {
+            id: "al1".into(),
+            uri: "spotify:album:al1".into(),
+            name: "Discovery".into(),
+            release_date: "2001-03-12".into(),
+            total_tracks: 14,
+            images: vec![],
+            artists: vec![ArtistSummary {
+                id: "ar1".into(),
+                uri: "spotify:artist:ar1".into(),
+                name: "Daft Punk".into(),
+            }],
+        }];
+        let artists = vec![ArtistSummary {
+            id: "ar1".into(),
+            uri: "spotify:artist:ar1".into(),
+            name: "Daft Punk".into(),
+        }];
+        let shows = vec![ShowSummary {
+            id: "sh1".into(),
+            uri: "spotify:show:sh1".into(),
+            name: "Tech Talk".into(),
+            publisher: "Studio".into(),
+            description: "Weekly".into(),
+            total_episodes: 42,
+            images: vec![],
+        }];
+
+        // Round-trip for owner account
+        account_cache::save_home_feed(&root, "alice", &feed).unwrap();
+        account_cache::save_user_profile(&root, "alice", &profile).unwrap();
+        account_cache::save_playlists(&root, "alice", &playlists).unwrap();
+        account_cache::save_albums(&root, "alice", &albums).unwrap();
+        account_cache::save_artists(&root, "alice", &artists).unwrap();
+        account_cache::save_shows(&root, "alice", &shows).unwrap();
+
+        assert_eq!(account_cache::load_home_feed(&root, "alice"), Some(feed));
+        assert_eq!(account_cache::load_user_profile(&root, "alice"), Some(profile));
+        assert_eq!(account_cache::load_playlists(&root, "alice"), Some(playlists));
+        assert_eq!(account_cache::load_albums(&root, "alice"), Some(albums));
+        assert_eq!(account_cache::load_artists(&root, "alice"), Some(artists));
+        assert_eq!(account_cache::load_shows(&root, "alice"), Some(shows));
+        assert!(!root.join("home.json.tmp").exists());
+
+        // Cross-account rejection
+        assert_eq!(account_cache::load_home_feed(&root, "bob"), None);
+        assert_eq!(account_cache::load_user_profile(&root, "bob"), None);
+        assert_eq!(account_cache::load_playlists(&root, "bob"), None);
+
+        // Version mismatch rejection
+        std::fs::write(
+            root.join("home.json"),
+            br#"{"version":99,"account_id":"alice","data":{"hero":null,"shortcuts":[],"shelves":[],"fetched_epoch_secs":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(account_cache::load_home_feed(&root, "alice"), None);
+
+        // Corrupt JSON recovery (returns None without panicking)
+        std::fs::write(root.join("home.json"), br#"{"version":1,"account_id":"alice","#).unwrap();
+        assert_eq!(account_cache::load_home_feed(&root, "alice"), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_home_feed_disk_hydration_and_atomic_save() {
+        let root = std::env::temp_dir().join(format!(
+            "spotirust-home-disk-hydrate-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 1. Cold fetch populates disk cache atomically
+        let mock = MockHttpClient::new();
+        mock.stub(
+            "/me/player/recently-played",
+            200,
+            vec![],
+            br#"{"items":[{"track":{"id":"t1","uri":"spotify:track:t1","name":"One More Time","artists":[{"id":"ar1","uri":"spotify:artist:ar1","name":"Daft Punk"}],"album":{"id":"al1","uri":"spotify:album:al1","name":"Discovery","images":[]}}}]}"#.to_vec(),
+        );
+        mock.stub("/me/top/tracks", 200, vec![], br#"{"items":[]}"#.to_vec());
+        mock.stub("/me/top/artists", 200, vec![], br#"{"items":[]}"#.to_vec());
+        mock.stub("/me/playlists", 200, vec![], br#"{"items":[],"next":null}"#.to_vec());
+        mock.stub("/me/tracks", 200, vec![], br#"{"items":[]}"#.to_vec());
+        mock.stub("/me/albums", 200, vec![], br#"{"items":[]}"#.to_vec());
+
+        let api = SpotifyApi::new(mock, valid_token_manager("TOK")).with_cache_dir(&root);
+        let built = api.fetch_home_feed_cached_disk("alice").expect("cold build");
+        assert!(built.hero.is_some());
+        assert!(root.join("home.json").exists());
+        assert!(!root.join("home.json.tmp").exists());
+
+        // 2. Restart with fresh SpotifyApi & failing transport hydrates directly from disk for "alice"
+        struct FailingTransport;
+        impl HttpTransport for FailingTransport {
+            fn execute(&self, _req: &HttpRequest) -> Result<HttpResponse> {
+                Err(Error::Network("should not hit network on disk hydrate".into()))
+            }
+        }
+        let api_restarted =
+            SpotifyApi::new(FailingTransport, valid_token_manager("TOK")).with_cache_dir(&root);
+        let hydrated = api_restarted
+            .fetch_home_feed_cached_disk("alice")
+            .expect("disk hydrate");
+        assert_eq!(hydrated.hero, built.hero);
+
+        // 2b. Pure disk-only load_cached_home_feed hits disk for owner and returns None on miss/cross-account without network
+        assert_eq!(api_restarted.load_cached_home_feed("alice"), Some(built.clone()));
+
+        // 3. Cross-account restart ("bob") ignores alice's disk snapshot: pure disk-only returns None (no network),
+        // while fetch_home_feed_cached_disk falls back to network.
+        let api_bob =
+            SpotifyApi::new(FailingTransport, valid_token_manager("TOK")).with_cache_dir(&root);
+        assert_eq!(api_bob.load_cached_home_feed("bob"), None);
+        assert!(api_bob.fetch_home_feed_cached_disk("bob").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_home_feed_single_flight_coalescing() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingSlowTransport {
+            calls: AtomicUsize,
+        }
+        impl HttpTransport for CountingSlowTransport {
+            fn execute(&self, _req: &HttpRequest) -> Result<HttpResponse> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(45));
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"{"items":[]}"#.to_vec(),
+                })
+            }
+        }
+
+        let api = Arc::new(SpotifyApi::new(
+            CountingSlowTransport {
+                calls: AtomicUsize::new(0),
+            },
+            valid_token_manager("TOK"),
+        ));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let api_ref = Arc::clone(&api);
+            handles.push(thread::spawn(move || api_ref.fetch_home_feed()));
+        }
+        for h in handles {
+            let res = h.join().expect("thread join");
+            assert!(res.is_ok(), "coalesced fetch should succeed");
+        }
+
+        // 1 leader executes 6 endpoints; 3 concurrent waiters coalesce on Condvar (6 calls, NOT 24).
+        let total_calls = api.transport().calls.load(Ordering::SeqCst);
+        assert_eq!(
+            total_calls, 6,
+            "expected single-flight coalescing (6 HTTP calls), got {}",
+            total_calls
+        );
+    }
+
+    #[test]
+    fn test_liked_tracks_account_cache_roundtrip_cap_and_isolation() {
+        let root = std::env::temp_dir().join(format!(
+            "spotirust-liked-cache-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let tracks: Vec<Track> = (0..225)
+            .map(|i| Track {
+                id: format!("tr{}", i),
+                uri: format!("spotify:track:tr{}", i),
+                name: format!("Track {}", i),
+                artists: vec![ArtistSummary {
+                    id: "ar1".into(),
+                    uri: "spotify:artist:ar1".into(),
+                    name: "Daft Punk".into(),
+                }],
+                album: AlbumSummary {
+                    id: "al1".into(),
+                    uri: "spotify:album:al1".into(),
+                    name: "Discovery".into(),
+                    release_date: "2001-03-12".into(),
+                    total_tracks: 14,
+                    images: vec![],
+                    artists: vec![],
+                },
+                duration_ms: 180_000 + i,
+                explicit: i % 2 == 0,
+                is_playable: true,
+                preview_url: if i == 0 {
+                    Some("https://p.scdn.co/mp3-preview/0".into())
+                } else {
+                    None
+                },
+                track_number: i + 1,
+                liked: true,
+            })
+            .collect();
+
+        let api = SpotifyApi::new(MockHttpClient::new(), valid_token_manager("TOK"))
+            .with_cache_dir(&root);
+        api.save_cached_liked_tracks("alice", &tracks);
+        assert!(root.join("liked.json").exists());
+        assert!(!root.join("liked.json.tmp").exists());
+
+        // Capped at 200 tracks and lossless for the first 200
+        let loaded = api
+            .load_cached_liked_tracks("alice")
+            .expect("liked tracks should load for owner");
+        assert_eq!(loaded.len(), account_cache::MAX_CACHED_LIKED_TRACKS);
+        assert_eq!(loaded[0], tracks[0]);
+        assert_eq!(loaded[199], tracks[199]);
+
+        // Cross-account rejection
+        assert_eq!(api.load_cached_liked_tracks("bob"), None);
+
+        // Clearing removes liked.json cleanly
+        account_cache::clear_account_cache(&root);
+        assert!(!root.join("liked.json").exists());
+        assert_eq!(api.load_cached_liked_tracks("alice"), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

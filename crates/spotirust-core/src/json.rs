@@ -238,8 +238,6 @@ struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    arr_stack: Vec<JsonValue>,
-    obj_stack: Vec<(String, JsonValue)>,
 }
 
 impl<'a> Parser<'a> {
@@ -249,8 +247,6 @@ impl<'a> Parser<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
-            arr_stack: Vec::new(),
-            obj_stack: Vec::new(),
         }
     }
 
@@ -578,19 +574,60 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             return Ok(JsonValue::Array(Vec::new()));
         }
-        let base = self.arr_stack.len();
+        let first = self.parse_value(depth)?;
+        self.skip_ws();
+        match self.peek() {
+            Some(b']') => {
+                self.pos += 1;
+                let mut items = Vec::with_capacity(1);
+                items.push(first);
+                return Ok(JsonValue::Array(items));
+            }
+            Some(b',') => self.pos += 1,
+            _ => {
+                return Err(Error::Decode(format!(
+                    "JSON expected ',' or ']' at {}",
+                    self.pos
+                )));
+            }
+        }
+        let mut buf: [Option<JsonValue>; 8] = [None, None, None, None, None, None, None, None];
+        buf[0] = Some(first);
+        let mut count = 1usize;
+        let mut spilled: Option<Vec<JsonValue>> = None;
         loop {
             let item = self.parse_value(depth)?;
-            self.arr_stack.push(item);
+            if let Some(ref mut vec) = spilled {
+                vec.push(item);
+            } else if count < 8 {
+                buf[count] = Some(item);
+                count += 1;
+            } else {
+                let mut vec = Vec::with_capacity(16);
+                for slot in &mut buf {
+                    if let Some(v) = slot.take() {
+                        vec.push(v);
+                    }
+                }
+                vec.push(item);
+                spilled = Some(vec);
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
-                    let items = if depth == 1 {
-                        std::mem::take(&mut self.arr_stack)
-                    } else {
-                        self.arr_stack.split_off(base)
+                    let items = match spilled {
+                        Some(vec) => vec,
+                        None => {
+                            let mut vec = Vec::with_capacity(count);
+                            for slot in &mut buf[..count] {
+                                if let Some(v) = slot.take() {
+                                    vec.push(v);
+                                }
+                            }
+                            vec
+                        }
                     };
                     return Ok(JsonValue::Array(items));
                 }
@@ -611,7 +648,37 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             return Ok(JsonValue::Object(Vec::new()));
         }
-        let base = self.obj_stack.len();
+        let first_key = self.parse_string()?;
+        self.skip_ws();
+        if self.peek() != Some(b':') {
+            return Err(Error::Decode(format!(
+                "JSON expected ':' at {}",
+                self.pos
+            )));
+        }
+        self.pos += 1;
+        let first_val = self.parse_value(depth)?;
+        self.skip_ws();
+        match self.peek() {
+            Some(b'}') => {
+                self.pos += 1;
+                let mut pairs = Vec::with_capacity(1);
+                pairs.push((first_key, first_val));
+                return Ok(JsonValue::Object(pairs));
+            }
+            Some(b',') => self.pos += 1,
+            _ => {
+                return Err(Error::Decode(format!(
+                    "JSON expected ',' or '}}' at {}",
+                    self.pos
+                )));
+            }
+        }
+        let mut buf: [Option<(String, JsonValue)>; 8] =
+            [None, None, None, None, None, None, None, None];
+        buf[0] = Some((first_key, first_val));
+        let mut count = 1usize;
+        let mut spilled: Option<Vec<(String, JsonValue)>> = None;
         loop {
             self.skip_ws();
             let key = self.parse_string()?;
@@ -624,16 +691,37 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value(depth)?;
-            self.obj_stack.push((key, val));
+            if let Some(ref mut vec) = spilled {
+                vec.push((key, val));
+            } else if count < 8 {
+                buf[count] = Some((key, val));
+                count += 1;
+            } else {
+                let mut vec = Vec::with_capacity(16);
+                for slot in &mut buf {
+                    if let Some(pair) = slot.take() {
+                        vec.push(pair);
+                    }
+                }
+                vec.push((key, val));
+                spilled = Some(vec);
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    let pairs = if depth == 1 {
-                        std::mem::take(&mut self.obj_stack)
-                    } else {
-                        self.obj_stack.split_off(base)
+                    let pairs = match spilled {
+                        Some(vec) => vec,
+                        None => {
+                            let mut vec = Vec::with_capacity(count);
+                            for slot in &mut buf[..count] {
+                                if let Some(pair) = slot.take() {
+                                    vec.push(pair);
+                                }
+                            }
+                            vec
+                        }
                     };
                     return Ok(JsonValue::Object(pairs));
                 }

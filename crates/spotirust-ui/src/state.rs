@@ -1,12 +1,54 @@
 //! SpotiRust TV — Clean-slate 10-foot TV UI state machine & unbreakable 4-way D-pad navigation.
 
 use spotirust_api::SearchGeneration;
+use spotirust_core::i18n::Lang;
 use spotirust_core::models::{
     AlbumSummary, ArtistSummary, ConnectDevice, ContentKind, HomeFeed, HomeShelf, ImageRef,
     JamGuest, JamSession, LyricLine, Lyrics, PlaybackState, PlaylistSummary, RadioStation,
     RepeatMode, SearchResults, ShortcutCard, ShowSummary, Track, UserProfile,
 };
-use spotirust_webos::{PlatformEvent, RemoteKey};
+use spotirust_webos::{PlatformEvent, RemoteKey, LOGICAL_HEIGHT};
+
+/// Shared scrolling layout constants (single source of truth for `state.rs` & `render.rs`).
+pub const COLLECTION_LIST_TOP: f32 = 226.0;
+pub const TRACK_ROW_H: f32 = 54.0;
+pub const TRACK_ROW_STRIDE: f32 = 56.0;
+pub const QUEUE_LIST_TOP: f32 = 236.0;
+pub const LIKED_LIST_TOP: f32 = 172.0;
+pub const LIB_GRID_TOP: f32 = 148.0;
+pub const LIB_GRID_CARD_H: f32 = 262.0;
+pub const LIB_GRID_ROW_STEP: f32 = 282.0;
+pub const SEARCH_LIST_TOP: f32 = 144.0;
+pub const SEARCH_ROW_H: f32 = 56.0;
+pub const SEARCH_ROW_STRIDE: f32 = 58.0;
+pub const RADIO_LIST_TOP: f32 = 210.0;
+pub const LYRICS_LIST_TOP: f32 = 108.0;
+pub const LYRICS_ROW_STRIDE: f32 = 64.0;
+
+#[inline]
+fn scroll_item_into_view(target_scroll_y: &mut f32, y: f32, item_h: f32, visible_h: f32) {
+    let vis = visible_h.max(item_h);
+    if y < *target_scroll_y {
+        *target_scroll_y = y.max(0.0);
+    } else if y + item_h > *target_scroll_y + vis {
+        *target_scroll_y = (y + item_h - vis).max(0.0);
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle` must be lowercase ASCII).
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if h.len() < n {
+        return false;
+    }
+    h.windows(n)
+        .any(|w| w.iter().zip(needle_lower).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
 
 /// All screens in SpotiRust TV.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,8 +107,8 @@ impl ScreenId {
             ScreenId::Search => Some(1),
             ScreenId::Library | ScreenId::CollectionDetail => Some(2),
             ScreenId::NowPlaying | ScreenId::Lyrics | ScreenId::Queue => Some(3),
-            ScreenId::Devices | ScreenId::Radio | ScreenId::Jam => Some(4),
-            ScreenId::Login => None,
+            ScreenId::Devices | ScreenId::Jam => Some(4),
+            ScreenId::Radio | ScreenId::Login => None,
         }
     }
 }
@@ -209,7 +251,7 @@ pub enum FocusZone {
     SearchResult(usize),
     /// Devices list rows: `0 = LG webOS TV (Native Player)`, `1..=N = Spotify Connect devices`.
     DeviceRow(usize),
-    /// Devices footer utility pills: `0 = Language (EN/RU)`, `1 = Logout`.
+    /// Devices footer utility pills: `0 = Language (EN/RU)`, `1 = Crossfade`, `2 = Logout`.
     DeviceFooter(usize),
     /// Login actions: `0 = Refresh QR`, `1 = Language (EN/RU)`.
     LoginAction(usize),
@@ -243,6 +285,7 @@ pub enum UiAction {
     CycleRepeat,
     ToggleLike,
     PlayUri(String),
+    JumpToQueueIndex(usize),
     QueueUri(String),
     StartRadio(String),
     TransferDevice(String),
@@ -320,6 +363,7 @@ pub struct UiState {
     pub focus_anim: f32,
     pub toast_anim: f32,
     pub collection_total: usize,
+    pub ui_lang: Lang,
 }
 
 impl Default for UiState {
@@ -333,7 +377,7 @@ impl UiState {
     pub fn new() -> Self {
         Self {
             screen: ScreenId::Login,
-            history: Vec::new(),
+            history: Vec::with_capacity(24),
             focus: Self::default_focus_for(ScreenId::Login),
             user: UserProfile::default(),
             home: HomeFeed::default(),
@@ -379,6 +423,7 @@ impl UiState {
             focus_anim: 1.0,
             toast_anim: 0.0,
             collection_total: 0,
+            ui_lang: Lang::En,
         }
     }
 
@@ -405,10 +450,10 @@ impl UiState {
     pub fn navigate(&mut self, next: ScreenId) {
         if self.screen != next {
             if self.screen != ScreenId::Login {
-                self.history.push(self.screen);
-                if self.history.len() > 24 {
+                if self.history.len() >= 24 {
                     self.history.remove(0);
                 }
+                self.history.push(self.screen);
             }
             self.screen = next;
             self.focus = Self::default_focus_for(next);
@@ -440,6 +485,7 @@ impl UiState {
             tracks: Vec::new(),
             loading: true,
         };
+        self.collection_total = 0;
         self.navigate(ScreenId::CollectionDetail);
     }
 
@@ -447,6 +493,43 @@ impl UiState {
         if self.collection_detail.uri == uri || self.collection_detail.uri.is_empty() {
             self.collection_detail.tracks = tracks;
             self.collection_detail.loading = false;
+            self.collection_total = self.collection_total.max(self.collection_detail.tracks.len());
+            if let FocusZone::CollectionTrack(idx) = self.focus {
+                let len = self.collection_detail.tracks.len();
+                if len == 0 {
+                    self.focus = FocusZone::CollectionAction(0);
+                } else if idx >= len {
+                    self.focus = FocusZone::CollectionTrack(len - 1);
+                }
+            }
+            if self.screen == ScreenId::CollectionDetail {
+                let max_s = self.max_scroll_for_screen();
+                self.scroll_y = self.scroll_y.min(max_s);
+                self.target_scroll_y = self.target_scroll_y.min(max_s);
+                self.ensure_focus_visible();
+                self.scroll_y = self.scroll_y.min(max_s);
+                self.target_scroll_y = self.target_scroll_y.min(max_s);
+            }
+        }
+    }
+
+    /// Clamps Library focus and scroll bounds safely when `liked_tracks` or grid collections shrink.
+    pub fn clamp_library_focus(&mut self) {
+        let count = self.library_item_count();
+        if let FocusZone::LibraryItem(idx) = self.focus {
+            if count == 0 {
+                self.focus = FocusZone::LibraryTab(self.library_tab.index());
+            } else if idx >= count {
+                self.focus = FocusZone::LibraryItem(count - 1);
+            }
+        }
+        if self.screen == ScreenId::Library {
+            let max_s = self.max_scroll_for_screen();
+            self.scroll_y = self.scroll_y.min(max_s);
+            self.target_scroll_y = self.target_scroll_y.min(max_s);
+            self.ensure_focus_visible();
+            self.scroll_y = self.scroll_y.min(max_s);
+            self.target_scroll_y = self.target_scroll_y.min(max_s);
         }
     }
 
@@ -575,16 +658,13 @@ impl UiState {
 
     /// Returns the currently active synced lyric line index for `playback.progress_ms`.
     pub fn active_lyric_index(&self) -> Option<usize> {
+        let progress = self.display_progress_u32();
         self.lyrics
             .lines
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, l)| {
-                l.start_ms
-                    .map(|ms| ms <= self.display_progress_u32())
-                    .unwrap_or(false)
-            })
+            .find(|(_, l)| l.start_ms.map(|ms| ms <= progress).unwrap_or(false))
             .map(|(i, _)| i)
     }
 
@@ -1318,8 +1398,62 @@ impl UiState {
         }
     }
 
+    /// Bottom Y coordinate of the scrollable content viewport (shared with `render.rs`).
+    #[inline]
+    pub fn content_bottom_limit(&self) -> f32 {
+        LOGICAL_HEIGHT - 8.0
+    }
+
+    /// Exact maximum scroll offset for the active screen based on item count and shared stride.
+    pub fn max_scroll_for_screen(&self) -> f32 {
+        let limit_y = self.content_bottom_limit();
+        match self.screen {
+            ScreenId::CollectionDetail => {
+                let vis = (limit_y - COLLECTION_LIST_TOP).max(TRACK_ROW_H);
+                let total_h = self.collection_detail.tracks.len() as f32 * TRACK_ROW_STRIDE;
+                (total_h - vis).max(0.0)
+            }
+            ScreenId::Library => {
+                if self.library_tab == LibraryTab::LikedSongs {
+                    let vis = (limit_y - LIKED_LIST_TOP).max(TRACK_ROW_H);
+                    let total_h = self.liked_tracks.len() as f32 * TRACK_ROW_STRIDE;
+                    (total_h - vis).max(0.0)
+                } else {
+                    let vis = (limit_y - LIB_GRID_TOP).max(LIB_GRID_CARD_H);
+                    let count = self.library_item_count();
+                    let rows = (count + 4) / 5;
+                    let total_h = rows as f32 * LIB_GRID_ROW_STEP;
+                    (total_h - vis).max(0.0)
+                }
+            }
+            ScreenId::Queue => {
+                let vis = (limit_y - QUEUE_LIST_TOP).max(TRACK_ROW_H);
+                let total_h = self.queue_up_next.len() as f32 * TRACK_ROW_STRIDE;
+                (total_h - vis).max(0.0)
+            }
+            ScreenId::Search => {
+                let vis = (limit_y - SEARCH_LIST_TOP).max(SEARCH_ROW_H);
+                let total_h = self.resolved_search_item_count() as f32 * SEARCH_ROW_STRIDE;
+                (total_h - vis).max(0.0)
+            }
+            ScreenId::Radio => {
+                let vis = (limit_y - RADIO_LIST_TOP).max(TRACK_ROW_H);
+                let total_h = self.radio.tracks.len() as f32 * TRACK_ROW_STRIDE;
+                (total_h - vis).max(0.0)
+            }
+            ScreenId::Lyrics => {
+                let vis = (limit_y - LYRICS_LIST_TOP).max(LYRICS_ROW_STRIDE);
+                let total_h = self.lyrics.lines.len() as f32 * LYRICS_ROW_STRIDE;
+                (total_h - vis).max(0.0)
+            }
+            ScreenId::Home => 640.0,
+            _ => 0.0,
+        }
+    }
+
     /// Keeps the currently focused item cleanly within the visible 10-foot viewport.
     pub fn ensure_focus_visible(&mut self) {
+        let limit_y = self.content_bottom_limit();
         match (self.screen, self.focus) {
             (ScreenId::Home, FocusZone::HomeShortcut(_)) => {
                 self.target_scroll_y = 0.0;
@@ -1332,70 +1466,76 @@ impl UiState {
                 };
                 self.target_scroll_y = desired;
             }
+            (ScreenId::CollectionDetail, FocusZone::CollectionAction(_)) => {
+                self.target_scroll_y = 0.0;
+            }
             (ScreenId::CollectionDetail, FocusZone::CollectionTrack(idx)) => {
-                let row_h = 54.0;
-                let y = idx as f32 * row_h;
-                let visible_h = 444.0;
-                if y < self.target_scroll_y {
-                    self.target_scroll_y = y;
-                } else if y + row_h > self.target_scroll_y + visible_h {
-                    self.target_scroll_y = (y + row_h - visible_h).max(0.0);
-                }
+                let visible_h = (limit_y - COLLECTION_LIST_TOP).max(TRACK_ROW_H);
+                scroll_item_into_view(
+                    &mut self.target_scroll_y,
+                    idx as f32 * TRACK_ROW_STRIDE,
+                    TRACK_ROW_H,
+                    visible_h,
+                );
             }
             (ScreenId::Library, FocusZone::LibraryTab(_)) => {
                 self.target_scroll_y = 0.0;
             }
             (ScreenId::Library, FocusZone::LibraryItem(idx)) => {
                 if self.library_tab == LibraryTab::LikedSongs {
-                    let row_h = 54.0;
-                    let y = idx as f32 * row_h;
-                    let visible_h = 474.0;
-                    if y < self.target_scroll_y {
-                        self.target_scroll_y = y;
-                    } else if y + row_h > self.target_scroll_y + visible_h {
-                        self.target_scroll_y = (y + row_h - visible_h).max(0.0);
-                    }
+                    let visible_h = (limit_y - LIKED_LIST_TOP).max(TRACK_ROW_H);
+                    scroll_item_into_view(
+                        &mut self.target_scroll_y,
+                        idx as f32 * TRACK_ROW_STRIDE,
+                        TRACK_ROW_H,
+                        visible_h,
+                    );
                 } else {
                     let row = idx / 5;
-                    let row_h = 280.0;
-                    self.target_scroll_y = (row as f32 * row_h).max(0.0);
+                    let visible_h = (limit_y - LIB_GRID_TOP).max(LIB_GRID_CARD_H);
+                    scroll_item_into_view(
+                        &mut self.target_scroll_y,
+                        row as f32 * LIB_GRID_ROW_STEP,
+                        LIB_GRID_CARD_H,
+                        visible_h,
+                    );
                 }
             }
             (ScreenId::Queue, FocusZone::QueueTrack(idx)) => {
-                let row_h = 64.0;
-                let y = idx as f32 * row_h;
-                let visible_h = 444.0;
-                if y < self.target_scroll_y {
-                    self.target_scroll_y = y;
-                } else if y + row_h > self.target_scroll_y + visible_h {
-                    self.target_scroll_y = (y + row_h - visible_h).max(0.0);
-                }
+                let visible_h = (limit_y - QUEUE_LIST_TOP).max(TRACK_ROW_H);
+                scroll_item_into_view(
+                    &mut self.target_scroll_y,
+                    idx as f32 * TRACK_ROW_STRIDE,
+                    TRACK_ROW_H,
+                    visible_h,
+                );
             }
             (ScreenId::Lyrics, FocusZone::LyricsLine(idx)) => {
-                self.target_scroll_y = (idx as f32 * 64.0 - 180.0).max(0.0);
+                self.target_scroll_y = (idx as f32 * LYRICS_ROW_STRIDE - 180.0).max(0.0);
+            }
+            (ScreenId::Search, FocusZone::SearchFilter(_)) => {
+                self.target_scroll_y = 0.0;
             }
             (ScreenId::Search, FocusZone::SearchResult(idx)) => {
-                let row_h = 68.0;
-                let y = idx as f32 * row_h;
-                let visible_h = 494.0;
-                if y < self.target_scroll_y {
-                    self.target_scroll_y = y;
-                } else if y + row_h > self.target_scroll_y + visible_h {
-                    self.target_scroll_y = (y + row_h - visible_h).max(0.0);
-                }
+                let visible_h = (limit_y - SEARCH_LIST_TOP).max(SEARCH_ROW_H);
+                scroll_item_into_view(
+                    &mut self.target_scroll_y,
+                    idx as f32 * SEARCH_ROW_STRIDE,
+                    SEARCH_ROW_H,
+                    visible_h,
+                );
             }
             (ScreenId::Radio, FocusZone::RadioAction(_)) => {
                 self.target_scroll_y = 0.0;
             }
             (ScreenId::Radio, FocusZone::RadioTrack(idx)) => {
-                let row_h = 56.0;
-                let y = idx as f32 * row_h;
-                let visible_h = 504.0; // list_top=210.0..limit_y=712.0 -> 9 visible rows
-                if y < self.target_scroll_y {
-                    self.target_scroll_y = y;
-                } else if y + row_h > self.target_scroll_y + visible_h {
-                    self.target_scroll_y = (y + row_h - visible_h).max(0.0);
-                }
+                let visible_h = (limit_y - RADIO_LIST_TOP).max(TRACK_ROW_H);
+                scroll_item_into_view(
+                    &mut self.target_scroll_y,
+                    idx as f32 * TRACK_ROW_STRIDE,
+                    TRACK_ROW_H,
+                    visible_h,
+                );
             }
             _ => {}
         }
@@ -1413,15 +1553,15 @@ impl UiState {
         actions
     }
 
-    /// Processes a remote/pointer/wheel event, appending any emitted `UiAction`s into `actions`
-    /// (allowing the caller to reuse a single buffer with zero heap allocations).
+    /// Processes a remote/pointer/wheel event, writing any emitted `UiAction`s into `actions`
+    /// (clearing the caller's reusable buffer first for zero heap allocations).
     /// Returns `true` iff visible UI state changed or at least one action was emitted.
     pub fn handle_event_into(
         &mut self,
         event: PlatformEvent,
         actions: &mut Vec<UiAction>,
     ) -> bool {
-        let actions_before = actions.len();
+        actions.clear();
         let prev_screen = self.screen;
         let prev_focus = self.focus;
         let prev_scroll = self.scroll_y;
@@ -1447,12 +1587,7 @@ impl UiState {
                     self.lyrics_auto_sync = false;
                 }
                 let step = -delta as f32 * 48.0;
-                let max_scroll = match self.screen {
-                    ScreenId::CollectionDetail => (self.collection_detail.tracks.len() as f32 * 56.0).max(1200.0),
-                    ScreenId::Library => (self.liked_tracks.len() as f32 * 56.0).max(1200.0),
-                    ScreenId::Lyrics => (self.lyrics.lines.len() as f32 * 64.0).max(1200.0),
-                    _ => 1800.0,
-                };
+                let max_scroll = self.max_scroll_for_screen();
                 self.target_scroll_y = (self.target_scroll_y + step).clamp(0.0, max_scroll);
                 // Do NOT call `ensure_focus_visible()` after wheel scrolling or it would
                 // immediately reset `target_scroll_y` back to the focused item.
@@ -1470,7 +1605,7 @@ impl UiState {
         if self.focus != prev_focus {
             self.focus_anim = 0.0;
         }
-        actions.len() != actions_before
+        !actions.is_empty()
             || self.screen != prev_screen
             || self.focus != prev_focus
             || self.scroll_y != prev_scroll
@@ -1536,7 +1671,7 @@ impl UiState {
             && y >= 68.0
             && y <= 664.0
         {
-            let idx_f = ((y + self.scroll_y - 98.0) / 64.0).floor();
+            let idx_f = ((y + self.scroll_y - (LYRICS_LIST_TOP - 10.0)) / LYRICS_ROW_STRIDE).floor();
             if idx_f >= 0.0 {
                 let idx = idx_f as usize;
                 if let Some(line) = self.lyrics.lines.get(idx) {
@@ -1563,15 +1698,15 @@ impl UiState {
             actions.push(UiAction::NextTrack);
             return;
         }
-        // Click on CollectionDetail Play / Shuffle buttons (Item 15)
-        if self.screen == ScreenId::CollectionDetail && y >= 176.0 && y <= 232.0 {
-            if x >= 312.0 && x <= 496.0 {
+        // Click on CollectionDetail Play FAB (x: 276..=324, y: 122..=170) & Shuffle button (x: 338..=380, y: 125..=167)
+        if self.screen == ScreenId::CollectionDetail {
+            if x >= 276.0 && x <= 324.0 && y >= 122.0 && y <= 170.0 {
                 self.focus = FocusZone::CollectionAction(0);
                 if !self.collection_detail.uri.is_empty() {
                     actions.push(UiAction::PlayUri(self.collection_detail.uri.clone()));
                 }
                 return;
-            } else if x >= 504.0 && x <= 710.0 {
+            } else if x >= 338.0 && x <= 380.0 && y >= 125.0 && y <= 167.0 {
                 self.focus = FocusZone::CollectionAction(1);
                 if !self.collection_detail.uri.is_empty() {
                     actions.push(UiAction::PlayCollectionShuffled(
@@ -1595,6 +1730,163 @@ impl UiState {
                 self.focus = FocusZone::DeviceFooter(2);
                 actions.push(UiAction::Logout);
                 return;
+            }
+        }
+        // Click on scrolled track/result rows using the exact shared list_top & stride constants
+        let content_left = crate::theme::RAIL_COLLAPSED_W + crate::theme::CONTENT_PAD_X;
+        let limit_y = self.content_bottom_limit();
+        if y <= limit_y {
+            match self.screen {
+                ScreenId::CollectionDetail if x >= content_left && y >= COLLECTION_LIST_TOP => {
+                    let rel = y + self.scroll_y - COLLECTION_LIST_TOP;
+                    let idx = (rel / TRACK_ROW_STRIDE).floor() as usize;
+                    if rel - idx as f32 * TRACK_ROW_STRIDE <= TRACK_ROW_H {
+                        if let Some(tr) = self.collection_detail.tracks.get(idx) {
+                            self.focus = FocusZone::CollectionTrack(idx);
+                            actions.push(UiAction::PlayUri(tr.uri.clone()));
+                            return;
+                        }
+                    }
+                }
+                ScreenId::Library if x >= content_left && y >= 82.0 && y <= 126.0 => {
+                    let s = spotirust_core::i18n::strings(self.ui_lang);
+                    let tabs: [(LibraryTab, &str); 5] = [
+                        (LibraryTab::Playlists, s.library_playlists),
+                        (LibraryTab::LikedSongs, s.library_liked_songs),
+                        (LibraryTab::Albums, s.library_albums),
+                        (LibraryTab::Artists, s.library_artists),
+                        (LibraryTab::Podcasts, s.library_podcasts),
+                    ];
+                    let mut tx = content_left;
+                    for (i, &(tab, label)) in tabs.iter().enumerate() {
+                        let bold = self.library_tab == tab || self.focus == FocusZone::LibraryTab(i);
+                        let tw = (crate::render::measure_text_width(label, 15.5, bold) + 36.0)
+                            .clamp(102.0, 210.0);
+                        if x >= tx && x <= tx + tw {
+                            self.library_tab = tab;
+                            self.focus = FocusZone::LibraryTab(i);
+                            self.scroll_y = 0.0;
+                            self.target_scroll_y = 0.0;
+                            return;
+                        }
+                        tx += tw + 12.0;
+                    }
+                }
+                ScreenId::Library
+                    if self.library_tab == LibraryTab::LikedSongs
+                        && x >= content_left
+                        && y >= LIKED_LIST_TOP =>
+                {
+                    let rel = y + self.scroll_y - LIKED_LIST_TOP;
+                    let idx = (rel / TRACK_ROW_STRIDE).floor() as usize;
+                    if rel - idx as f32 * TRACK_ROW_STRIDE <= TRACK_ROW_H {
+                        if let Some(tr) = self.liked_tracks.get(idx) {
+                            self.focus = FocusZone::LibraryItem(idx);
+                            actions.push(UiAction::PlayUri(tr.uri.clone()));
+                            return;
+                        }
+                    }
+                }
+                ScreenId::Library
+                    if self.library_tab != LibraryTab::LikedSongs
+                        && x >= content_left
+                        && y >= LIB_GRID_TOP =>
+                {
+                    let art_sz = 204.0;
+                    let gap_x = 30.5;
+                    let col_step = art_sz + gap_x;
+                    let rel_x = x - content_left;
+                    let col = (rel_x / col_step).floor() as usize;
+                    let in_col_x = rel_x - col as f32 * col_step;
+                    let rel_y = y + self.scroll_y - LIB_GRID_TOP;
+                    let row = (rel_y / LIB_GRID_ROW_STEP).floor() as usize;
+                    let in_row_y = rel_y - row as f32 * LIB_GRID_ROW_STEP;
+                    if col < 5 && in_col_x <= art_sz && in_row_y <= LIB_GRID_CARD_H {
+                        let idx = row * 5 + col;
+                        if idx < self.library_item_count() {
+                            self.focus = FocusZone::LibraryItem(idx);
+                            self.activate_library_item(idx, actions);
+                            return;
+                        }
+                    }
+                }
+                ScreenId::Queue if x >= content_left && y >= QUEUE_LIST_TOP => {
+                    let rel = y + self.scroll_y - QUEUE_LIST_TOP;
+                    let idx = (rel / TRACK_ROW_STRIDE).floor() as usize;
+                    if rel - idx as f32 * TRACK_ROW_STRIDE <= TRACK_ROW_H
+                        && idx < self.queue_up_next.len()
+                    {
+                        self.focus = FocusZone::QueueTrack(idx);
+                        actions.push(UiAction::JumpToQueueIndex(idx));
+                        return;
+                    }
+                }
+                ScreenId::Search if x >= content_left + 454.0 && y >= 94.0 && y <= 128.0 => {
+                    let filter_labels: [(SearchFilter, &str); 5] = match self.ui_lang {
+                        spotirust_core::i18n::Lang::Ru => [
+                            (SearchFilter::All, "Все"),
+                            (SearchFilter::Tracks, "Треки"),
+                            (SearchFilter::Playlists, "Плейлисты"),
+                            (SearchFilter::Albums, "Альбомы"),
+                            (SearchFilter::Artists, "Исполнители"),
+                        ],
+                        spotirust_core::i18n::Lang::En => [
+                            (SearchFilter::All, "All"),
+                            (SearchFilter::Tracks, "Tracks"),
+                            (SearchFilter::Playlists, "Playlists"),
+                            (SearchFilter::Albums, "Albums"),
+                            (SearchFilter::Artists, "Artists"),
+                        ],
+                    };
+                    let mut fx = content_left + 454.0;
+                    for (i, &(filt, lbl)) in filter_labels.iter().enumerate() {
+                        let fw = (crate::render::measure_text_width(lbl, 14.0, true) + 34.0)
+                            .clamp(62.0, 140.0);
+                        if x >= fx && x <= fx + fw {
+                            self.search_filter = filt;
+                            self.focus = FocusZone::SearchFilter(i);
+                            self.scroll_y = 0.0;
+                            self.target_scroll_y = 0.0;
+                            return;
+                        }
+                        fx += fw + 10.0;
+                    }
+                }
+                ScreenId::Search if x >= content_left + 454.0 && y >= SEARCH_LIST_TOP => {
+                    let rel = y + self.scroll_y - SEARCH_LIST_TOP;
+                    let idx = (rel / SEARCH_ROW_STRIDE).floor() as usize;
+                    if rel - idx as f32 * SEARCH_ROW_STRIDE <= SEARCH_ROW_H
+                        && idx < self.resolved_search_item_count()
+                    {
+                        self.focus = FocusZone::SearchResult(idx);
+                        if let Some(item) = self.search_item_at(idx) {
+                            if item.kind == ContentKind::Track {
+                                actions.push(UiAction::PlayUri(item.uri));
+                            } else {
+                                actions.push(UiAction::OpenCollection {
+                                    uri: item.uri,
+                                    title: item.title,
+                                    subtitle: item.subtitle,
+                                    image_url: item.image_url,
+                                    kind: item.kind,
+                                });
+                            }
+                        }
+                        return;
+                    }
+                }
+                ScreenId::Radio if x >= content_left && y >= RADIO_LIST_TOP => {
+                    let rel = y + self.scroll_y - RADIO_LIST_TOP;
+                    let idx = (rel / TRACK_ROW_STRIDE).floor() as usize;
+                    if rel - idx as f32 * TRACK_ROW_STRIDE <= TRACK_ROW_H {
+                        if let Some(tr) = self.radio.tracks.get(idx) {
+                            self.focus = FocusZone::RadioTrack(idx);
+                            actions.push(UiAction::PlayUri(tr.uri.clone()));
+                            return;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1629,6 +1921,14 @@ impl UiState {
                 actions.push(UiAction::SeekRelativeMs(-10_000));
                 return;
             }
+            RemoteKey::NextTrack => {
+                actions.push(UiAction::NextTrack);
+                return;
+            }
+            RemoteKey::PrevTrack => {
+                actions.push(UiAction::PrevTrack);
+                return;
+            }
             RemoteKey::VolumeUp => {
                 actions.push(UiAction::VolumeDelta(5));
                 return;
@@ -1643,6 +1943,9 @@ impl UiState {
             }
             // LG Magic Remote color shortcuts (when logged in)
             RemoteKey::Red if self.screen != ScreenId::Login => {
+                if let Some(ref mut tr) = self.playback.track {
+                    tr.liked = !tr.liked;
+                }
                 actions.push(UiAction::ToggleLike);
                 return;
             }
@@ -1986,17 +2289,9 @@ impl UiState {
     fn handle_now_playing_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
         match (self.focus, key) {
             (FocusZone::NowPlayingScrub, RemoteKey::Left) => {
-                self.playback.progress_ms = self.playback.progress_ms.saturating_sub(10_000);
                 actions.push(UiAction::SeekRelativeMs(-10_000));
             }
             (FocusZone::NowPlayingScrub, RemoteKey::Right) => {
-                let dur = self
-                    .playback
-                    .track
-                    .as_ref()
-                    .map(|t| t.duration_ms)
-                    .unwrap_or(u32::MAX);
-                self.playback.progress_ms = self.playback.progress_ms.saturating_add(10_000).min(dur);
                 actions.push(UiAction::SeekRelativeMs(10_000));
             }
             (FocusZone::NowPlayingScrub, RemoteKey::Down) => {
@@ -2155,8 +2450,8 @@ impl UiState {
             }
             RemoteKey::Down if idx + 1 < len => self.focus = FocusZone::QueueTrack(idx + 1),
             RemoteKey::Enter => {
-                if let Some(tr) = self.queue_up_next.get(idx) {
-                    actions.push(UiAction::PlayUri(tr.uri.clone()));
+                if idx < self.queue_up_next.len() {
+                    actions.push(UiAction::JumpToQueueIndex(idx));
                 }
             }
             _ => {}
@@ -2230,90 +2525,96 @@ impl UiState {
                     }
                 } else if idx + 5 < count {
                     self.focus = FocusZone::LibraryItem(idx + 5);
+                } else if count > 0 && (idx / 5) < (count - 1) / 5 {
+                    self.focus = FocusZone::LibraryItem(count - 1);
                 }
             }
             (FocusZone::LibraryItem(idx), RemoteKey::Enter) => {
-                match self.library_tab {
-                    LibraryTab::Playlists => {
-                        if idx == 0 {
-                            let uri = "spotify:collection:tracks".to_string();
-                            let title = "Liked Songs".to_string();
-                            let sub = format!("{} tracks", self.liked_tracks.len());
-                            self.open_collection(
-                                uri.clone(),
-                                title.clone(),
-                                sub.clone(),
-                                String::new(),
-                                ContentKind::Playlist,
-                            );
-                            if !self.liked_tracks.is_empty() {
-                                self.collection_detail.tracks = self.liked_tracks.clone();
-                                self.collection_detail.loading = false;
-                            }
-                            actions.push(UiAction::OpenCollection {
-                                uri,
-                                title,
-                                subtitle: sub,
-                                image_url: String::new(),
-                                kind: ContentKind::Playlist,
-                            });
-                        } else if let Some(pl) = self.playlists.get(idx - 1).cloned() {
-                            let img = pl.best_image_url().unwrap_or("").to_string();
-                            let sub = format!("{} tracks", pl.total_tracks);
-                            self.open_collection(
-                                pl.uri.clone(),
-                                pl.name.clone(),
-                                sub.clone(),
-                                img.clone(),
-                                ContentKind::Playlist,
-                            );
-                            actions.push(UiAction::OpenCollection {
-                                uri: pl.uri,
-                                title: pl.name,
-                                subtitle: sub,
-                                image_url: img,
-                                kind: ContentKind::Playlist,
-                            });
-                        }
-                    }
-                    LibraryTab::LikedSongs => {
-                        if let Some(tr) = self.liked_tracks.get(idx) {
-                            actions.push(UiAction::PlayUri(tr.uri.clone()));
-                        }
-                    }
-                    LibraryTab::Albums => {
-                        if let Some(al) = self.albums.get(idx).cloned() {
-                            let img = al.best_image_url().unwrap_or("").to_string();
-                            let sub = al.year().unwrap_or("Album").to_string();
-                            self.open_collection(
-                                al.uri.clone(),
-                                al.name.clone(),
-                                sub.clone(),
-                                img.clone(),
-                                ContentKind::Album,
-                            );
-                            actions.push(UiAction::OpenCollection {
-                                uri: al.uri,
-                                title: al.name,
-                                subtitle: sub,
-                                image_url: img,
-                                kind: ContentKind::Album,
-                            });
-                        }
-                    }
-                    LibraryTab::Artists => {
-                        if let Some(ar) = self.artists.get(idx) {
-                            actions.push(UiAction::PlayUri(ar.uri.clone()));
-                        }
-                    }
-                    LibraryTab::Podcasts => {
-                        if let Some(sh) = self.shows.get(idx) {
-                            actions.push(UiAction::PlayUri(sh.uri.clone()));
-                        }
-                    }
-                }
+                self.activate_library_item(idx, actions);
             }
             _ => {}
+        }
+    }
+
+    fn activate_library_item(&mut self, idx: usize, actions: &mut Vec<UiAction>) {
+        match self.library_tab {
+            LibraryTab::Playlists => {
+                if idx == 0 {
+                    let uri = "spotify:collection:tracks".to_string();
+                    let title = "Liked Songs".to_string();
+                    let sub = format!("{} tracks", self.liked_tracks.len());
+                    self.open_collection(
+                        uri.clone(),
+                        title.clone(),
+                        sub.clone(),
+                        String::new(),
+                        ContentKind::Playlist,
+                    );
+                    if !self.liked_tracks.is_empty() {
+                        self.collection_detail.tracks = self.liked_tracks.clone();
+                        self.collection_detail.loading = false;
+                    }
+                    actions.push(UiAction::OpenCollection {
+                        uri,
+                        title,
+                        subtitle: sub,
+                        image_url: String::new(),
+                        kind: ContentKind::Playlist,
+                    });
+                } else if let Some(pl) = self.playlists.get(idx - 1).cloned() {
+                    let img = pl.best_image_url().unwrap_or("").to_string();
+                    let sub = format!("{} tracks", pl.total_tracks);
+                    self.open_collection(
+                        pl.uri.clone(),
+                        pl.name.clone(),
+                        sub.clone(),
+                        img.clone(),
+                        ContentKind::Playlist,
+                    );
+                    actions.push(UiAction::OpenCollection {
+                        uri: pl.uri,
+                        title: pl.name,
+                        subtitle: sub,
+                        image_url: img,
+                        kind: ContentKind::Playlist,
+                    });
+                }
+            }
+            LibraryTab::LikedSongs => {
+                if let Some(tr) = self.liked_tracks.get(idx) {
+                    actions.push(UiAction::PlayUri(tr.uri.clone()));
+                }
+            }
+            LibraryTab::Albums => {
+                if let Some(al) = self.albums.get(idx).cloned() {
+                    let img = al.best_image_url().unwrap_or("").to_string();
+                    let sub = al.year().unwrap_or("Album").to_string();
+                    self.open_collection(
+                        al.uri.clone(),
+                        al.name.clone(),
+                        sub.clone(),
+                        img.clone(),
+                        ContentKind::Album,
+                    );
+                    actions.push(UiAction::OpenCollection {
+                        uri: al.uri,
+                        title: al.name,
+                        subtitle: sub,
+                        image_url: img,
+                        kind: ContentKind::Album,
+                    });
+                }
+            }
+            LibraryTab::Artists => {
+                if let Some(ar) = self.artists.get(idx) {
+                    actions.push(UiAction::PlayUri(ar.uri.clone()));
+                }
+            }
+            LibraryTab::Podcasts => {
+                if let Some(sh) = self.shows.get(idx) {
+                    actions.push(UiAction::PlayUri(sh.uri.clone()));
+                }
+            }
         }
     }
 
@@ -2432,6 +2733,8 @@ impl UiState {
                     let next = i - 1;
                     self.search_filter = SearchFilter::ALL[next];
                     self.focus = FocusZone::SearchFilter(next);
+                    self.scroll_y = 0.0;
+                    self.target_scroll_y = 0.0;
                 } else {
                     self.focus = FocusZone::SearchKey(0, 6);
                 }
@@ -2441,6 +2744,8 @@ impl UiState {
                     let next = i + 1;
                     self.search_filter = SearchFilter::ALL[next];
                     self.focus = FocusZone::SearchFilter(next);
+                    self.scroll_y = 0.0;
+                    self.target_scroll_y = 0.0;
                 }
             }
             (FocusZone::SearchFilter(_), RemoteKey::Up) => {
@@ -2481,15 +2786,15 @@ impl UiState {
                                 item.kind,
                             );
                             actions.push(UiAction::OpenCollection {
-                                uri: item.uri.clone(),
-                                title: item.title.clone(),
-                                subtitle: item.subtitle.clone(),
-                                image_url: item.image_url.clone(),
+                                uri: item.uri,
+                                title: item.title,
+                                subtitle: item.subtitle,
+                                image_url: item.image_url,
                                 kind: item.kind,
                             });
                         }
                         _ => {
-                            actions.push(UiAction::PlayUri(item.uri.clone()));
+                            actions.push(UiAction::PlayUri(item.uri));
                         }
                     }
                 }
@@ -2519,11 +2824,9 @@ impl UiState {
             }
             (FocusZone::DeviceRow(0), RemoteKey::Enter) => {
                 // Transfer to native TV device if present in devices list
-                if let Some(native) = self
-                    .devices
-                    .iter()
-                    .find(|d| d.name.to_ascii_lowercase().contains("spotirust") || d.kind == "TV")
-                {
+                if let Some(native) = self.devices.iter().find(|d| {
+                    contains_ascii_ignore_case(&d.name, b"spotirust") || d.kind == "TV"
+                }) {
                     actions.push(UiAction::TransferDevice(native.id.clone()));
                 } else {
                     actions.push(UiAction::TransferDevice("spotirust-native-tv".to_string()));
@@ -3463,5 +3766,372 @@ mod tests {
         st.focus = FocusZone::TopNowPlaying;
         let boundary = st.handle_event_into(PlatformEvent::Key(RemoteKey::Up), &mut actions);
         assert!(!boundary);
+    }
+
+    #[test]
+    fn test_handle_event_into_clears_buffer_and_fixes_media_keys_and_scrub() {
+        let mut st = UiState::demo_for_screen(ScreenId::NowPlaying);
+        let mut actions = Vec::with_capacity(8);
+
+        // Repeated calls reuse the same buffer without growing unboundedly
+        for _ in 0..32 {
+            assert!(st.handle_event_into(PlatformEvent::Key(RemoteKey::PlayPause), &mut actions));
+            assert_eq!(actions.len(), 1);
+            assert!(st.handle_event_into(PlatformEvent::Key(RemoteKey::NextTrack), &mut actions));
+            assert_eq!(actions, vec![UiAction::NextTrack]);
+            assert!(st.handle_event_into(PlatformEvent::Key(RemoteKey::PrevTrack), &mut actions));
+            assert_eq!(actions, vec![UiAction::PrevTrack]);
+        }
+        assert_eq!(actions.capacity(), 8);
+
+        // RemoteKey::Red toggles tr.liked consistently with NowPlayingAction(0)
+        let was_liked = st.playback.track.as_ref().unwrap().liked;
+        st.handle_event_into(PlatformEvent::Key(RemoteKey::Red), &mut actions);
+        assert_eq!(actions, vec![UiAction::ToggleLike]);
+        assert_eq!(st.playback.track.as_ref().unwrap().liked, !was_liked);
+
+        // NowPlayingScrub emits SeekRelativeMs without premature progress_ms mutation (avoids double-seek)
+        st.focus = FocusZone::NowPlayingScrub;
+        let prog_before = st.playback.progress_ms;
+        st.handle_event_into(PlatformEvent::Key(RemoteKey::Right), &mut actions);
+        assert_eq!(actions, vec![UiAction::SeekRelativeMs(10_000)]);
+        assert_eq!(st.playback.progress_ms, prog_before);
+
+        // Zero-alloc ASCII case-insensitive substring check
+        assert!(contains_ascii_ignore_case("LG webOS TV (SpotiRust)", b"spotirust"));
+        assert!(!contains_ascii_ignore_case("Living Room Speaker", b"spotirust"));
+    }
+
+    #[test]
+    fn test_deep_scroll_focus_integrity_all_screens() {
+        let indices = [0usize, 10, 50, 150, 500, 1500, 500, 150, 50, 10, 0];
+        let base_track = UiState::demo_for_screen(ScreenId::NowPlaying).playback.track.expect("demo track");
+
+        for with_playback in [false, true] {
+            // 1. CollectionDetail
+            let mut st = UiState::demo_for_screen(ScreenId::CollectionDetail);
+            st.playback.track = if with_playback { Some(base_track.clone()) } else { None };
+            st.collection_detail.tracks = vec![base_track.clone(); 1600];
+            for &idx in &indices {
+                st.focus = FocusZone::CollectionTrack(idx);
+                st.ensure_focus_visible();
+                let ry = COLLECTION_LIST_TOP + idx as f32 * TRACK_ROW_STRIDE - st.target_scroll_y;
+                assert!(ry >= COLLECTION_LIST_TOP, "CollectionDetail idx={idx} ry={ry}");
+                assert!(
+                    ry + TRACK_ROW_H <= st.content_bottom_limit(),
+                    "CollectionDetail idx={idx} bottom={} > limit={}",
+                    ry + TRACK_ROW_H,
+                    st.content_bottom_limit()
+                );
+            }
+
+            // 2. Library (LikedSongs)
+            let mut st = UiState::demo_for_screen(ScreenId::Library);
+            st.playback.track = if with_playback { Some(base_track.clone()) } else { None };
+            st.library_tab = LibraryTab::LikedSongs;
+            st.liked_tracks = vec![base_track.clone(); 1600];
+            for &idx in &indices {
+                st.focus = FocusZone::LibraryItem(idx);
+                st.ensure_focus_visible();
+                let ry = LIKED_LIST_TOP + idx as f32 * TRACK_ROW_STRIDE - st.target_scroll_y;
+                assert!(ry >= LIKED_LIST_TOP, "Library(Liked) idx={idx} ry={ry}");
+                assert!(
+                    ry + TRACK_ROW_H <= st.content_bottom_limit(),
+                    "Library(Liked) idx={idx} bottom={}",
+                    ry + TRACK_ROW_H
+                );
+            }
+
+            // 3. Library (Grid - Playlists)
+            let mut st = UiState::demo_for_screen(ScreenId::Library);
+            st.playback.track = if with_playback { Some(base_track.clone()) } else { None };
+            st.library_tab = LibraryTab::Playlists;
+            let pl_tmpl = st.playlists[0].clone();
+            st.playlists = vec![pl_tmpl; 1600];
+            for &idx in &indices {
+                st.focus = FocusZone::LibraryItem(idx);
+                st.ensure_focus_visible();
+                let row = idx / 5;
+                let ry = LIB_GRID_TOP + row as f32 * LIB_GRID_ROW_STEP - st.target_scroll_y;
+                assert!(ry >= LIB_GRID_TOP, "Library(Grid) idx={idx} ry={ry}");
+                assert!(
+                    ry + LIB_GRID_CARD_H <= st.content_bottom_limit(),
+                    "Library(Grid) idx={idx} bottom={}",
+                    ry + LIB_GRID_CARD_H
+                );
+            }
+
+            // 4. Queue
+            let mut st = UiState::demo_for_screen(ScreenId::Queue);
+            st.playback.track = if with_playback { Some(base_track.clone()) } else { None };
+            st.queue_up_next = vec![base_track.clone(); 1600];
+            for &idx in &indices {
+                st.focus = FocusZone::QueueTrack(idx);
+                st.ensure_focus_visible();
+                let ry = QUEUE_LIST_TOP + idx as f32 * TRACK_ROW_STRIDE - st.target_scroll_y;
+                assert!(ry >= QUEUE_LIST_TOP, "Queue idx={idx} ry={ry}");
+                assert!(
+                    ry + TRACK_ROW_H <= st.content_bottom_limit(),
+                    "Queue idx={idx} bottom={}",
+                    ry + TRACK_ROW_H
+                );
+            }
+
+            // 5. Search
+            let mut st = UiState::demo_for_screen(ScreenId::Search);
+            st.playback.track = if with_playback { Some(base_track.clone()) } else { None };
+            st.search_filter = SearchFilter::Tracks;
+            st.search_results.tracks = vec![base_track.clone(); 1600];
+            for &idx in &indices {
+                st.focus = FocusZone::SearchResult(idx);
+                st.ensure_focus_visible();
+                let ry = SEARCH_LIST_TOP + idx as f32 * SEARCH_ROW_STRIDE - st.target_scroll_y;
+                assert!(ry >= SEARCH_LIST_TOP, "Search idx={idx} ry={ry}");
+                assert!(
+                    ry + SEARCH_ROW_H <= st.content_bottom_limit(),
+                    "Search idx={idx} bottom={}",
+                    ry + SEARCH_ROW_H
+                );
+            }
+
+            // 6. Radio
+            let mut st = UiState::demo_for_screen(ScreenId::Radio);
+            st.playback.track = if with_playback { Some(base_track.clone()) } else { None };
+            st.radio.tracks = vec![base_track.clone(); 1600];
+            for &idx in &indices {
+                st.focus = FocusZone::RadioTrack(idx);
+                st.ensure_focus_visible();
+                let ry = RADIO_LIST_TOP + idx as f32 * TRACK_ROW_STRIDE - st.target_scroll_y;
+                assert!(ry >= RADIO_LIST_TOP, "Radio idx={idx} ry={ry}");
+                assert!(
+                    ry + TRACK_ROW_H <= st.content_bottom_limit(),
+                    "Radio idx={idx} bottom={}",
+                    ry + TRACK_ROW_H
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_incremental_pagination_preserves_scroll_and_focus() {
+        let base_track = UiState::demo_for_screen(ScreenId::NowPlaying).playback.track.expect("demo track");
+        let mut st = UiState::demo_for_screen(ScreenId::CollectionDetail);
+        st.open_collection(
+            "spotify:playlist:big".to_string(),
+            "Big Playlist".to_string(),
+            "User".to_string(),
+            String::new(),
+            ContentKind::Playlist,
+        );
+        st.set_collection_tracks("spotify:playlist:big", vec![base_track.clone(); 100]);
+        st.focus = FocusZone::CollectionTrack(75);
+        st.ensure_focus_visible();
+        st.scroll_y = st.target_scroll_y;
+        let saved_scroll = st.scroll_y;
+        let saved_target = st.target_scroll_y;
+
+        // Appending page 2 must NOT reset scroll_y, target_scroll_y, or focus
+        st.append_collection_tracks("spotify:playlist:big", vec![base_track.clone(); 100], 500);
+        assert_eq!(st.collection_detail.tracks.len(), 200);
+        assert_eq!(st.collection_total, 500);
+        assert_eq!(st.focus, FocusZone::CollectionTrack(75));
+        assert_eq!(st.scroll_y, saved_scroll);
+        assert_eq!(st.target_scroll_y, saved_target);
+
+        // set_collection_tracks on same collection preserves scroll and clamps focus only if out of bounds
+        st.set_collection_tracks("spotify:playlist:big", vec![base_track.clone(); 80]);
+        assert_eq!(st.focus, FocusZone::CollectionTrack(75));
+        assert_eq!(st.scroll_y, saved_scroll);
+        assert_eq!(st.target_scroll_y, saved_target);
+
+        st.set_collection_tracks("spotify:playlist:big", vec![base_track; 50]);
+        assert_eq!(st.focus, FocusZone::CollectionTrack(49));
+        assert!(st.scroll_y <= st.max_scroll_for_screen());
+        let ry49 = COLLECTION_LIST_TOP + 49.0 * TRACK_ROW_STRIDE - st.target_scroll_y;
+        assert!(ry49 >= COLLECTION_LIST_TOP && ry49 + TRACK_ROW_H <= st.content_bottom_limit());
+    }
+
+    #[test]
+    fn test_wheel_scroll_max_clamp_all_screens() {
+        let base_track = UiState::demo_for_screen(ScreenId::NowPlaying).playback.track.expect("demo track");
+        let mut actions = Vec::new();
+
+        for screen in [
+            ScreenId::CollectionDetail,
+            ScreenId::Library,
+            ScreenId::Queue,
+            ScreenId::Search,
+            ScreenId::Radio,
+            ScreenId::Lyrics,
+        ] {
+            let mut st = UiState::demo_for_screen(screen);
+            st.collection_detail.tracks = vec![base_track.clone(); 20];
+            st.liked_tracks = vec![base_track.clone(); 20];
+            st.library_tab = LibraryTab::LikedSongs;
+            st.queue_up_next = vec![base_track.clone(); 20];
+            st.search_filter = SearchFilter::Tracks;
+            st.search_results.tracks = vec![base_track.clone(); 20];
+            st.radio.tracks = vec![base_track.clone(); 20];
+
+            let expected_max = st.max_scroll_for_screen();
+            st.handle_event_into(PlatformEvent::Wheel(-10_000), &mut actions);
+            assert_eq!(st.target_scroll_y, expected_max, "screen={screen:?}");
+            st.handle_event_into(PlatformEvent::Wheel(10_000), &mut actions);
+            assert_eq!(st.target_scroll_y, 0.0, "screen={screen:?}");
+        }
+    }
+
+    #[test]
+    fn test_round2_search_filter_resets_scroll_and_radio_rail_index() {
+        let mut st = UiState::demo_for_screen(ScreenId::Search);
+        st.scroll_y = 2400.0;
+        st.target_scroll_y = 2400.0;
+        st.focus = FocusZone::SearchFilter(0);
+        st.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(st.search_filter, SearchFilter::Tracks);
+        assert_eq!(st.scroll_y, 0.0);
+        assert_eq!(st.target_scroll_y, 0.0);
+
+        st.scroll_y = 1800.0;
+        st.target_scroll_y = 1800.0;
+        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert_eq!(st.search_filter, SearchFilter::All);
+        assert_eq!(st.scroll_y, 0.0);
+        assert_eq!(st.target_scroll_y, 0.0);
+
+        assert_eq!(ScreenId::Radio.rail_index(), None);
+        assert_eq!(ScreenId::Devices.rail_index(), Some(4));
+    }
+
+    #[test]
+    fn test_round2_shrink_collection_and_library_keeps_focus_visible() {
+        let base_track = UiState::demo_for_screen(ScreenId::NowPlaying)
+            .playback
+            .track
+            .expect("demo track");
+
+        let mut st = UiState::demo_for_screen(ScreenId::CollectionDetail);
+        st.open_collection(
+            "spotify:playlist:shrink".to_string(),
+            "Shrink".to_string(),
+            "User".to_string(),
+            String::new(),
+            ContentKind::Playlist,
+        );
+        st.set_collection_tracks("spotify:playlist:shrink", vec![base_track.clone(); 200]);
+        st.focus = FocusZone::CollectionTrack(180);
+        st.ensure_focus_visible();
+        st.scroll_y = st.target_scroll_y;
+
+        st.set_collection_tracks("spotify:playlist:shrink", vec![base_track.clone(); 50]);
+        assert_eq!(st.focus, FocusZone::CollectionTrack(49));
+        let ry = COLLECTION_LIST_TOP + 49.0 * TRACK_ROW_STRIDE - st.target_scroll_y;
+        assert!(ry >= COLLECTION_LIST_TOP, "ry={ry}");
+        assert!(ry + TRACK_ROW_H <= st.content_bottom_limit(), "bottom={}", ry + TRACK_ROW_H);
+
+        let mut st_lib = UiState::demo_for_screen(ScreenId::Library);
+        st_lib.library_tab = LibraryTab::LikedSongs;
+        st_lib.liked_tracks = vec![base_track.clone(); 200];
+        st_lib.focus = FocusZone::LibraryItem(190);
+        st_lib.ensure_focus_visible();
+        st_lib.scroll_y = st_lib.target_scroll_y;
+        st_lib.liked_tracks.truncate(30);
+        st_lib.clamp_library_focus();
+        assert_eq!(st_lib.focus, FocusZone::LibraryItem(29));
+        let ry_lib = LIKED_LIST_TOP + 29.0 * TRACK_ROW_STRIDE - st_lib.target_scroll_y;
+        assert!(ry_lib >= LIKED_LIST_TOP);
+        assert!(ry_lib + TRACK_ROW_H <= st_lib.content_bottom_limit());
+    }
+
+    #[test]
+    fn test_round2_library_grid_partial_final_row_and_pointer_click() {
+        let mut st = UiState::demo_for_screen(ScreenId::Library);
+        st.library_tab = LibraryTab::Albums;
+        let tmpl = st.albums[0].clone();
+        st.albums = (0..12)
+            .map(|i| {
+                let mut a = tmpl.clone();
+                a.uri = format!("spotify:album:a{i}");
+                a.name = format!("Album {i}");
+                a
+            })
+            .collect();
+
+        st.focus = FocusZone::LibraryItem(7);
+        st.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        assert_eq!(st.focus, FocusZone::LibraryItem(11));
+
+        st.scroll_y = LIB_GRID_ROW_STEP;
+        st.target_scroll_y = LIB_GRID_ROW_STEP;
+        let click_x = (crate::theme::RAIL_COLLAPSED_W + crate::theme::CONTENT_PAD_X + 234.5 + 50.0) as i32;
+        let click_y = (LIB_GRID_TOP + LIB_GRID_ROW_STEP + 50.0) as i32;
+        let actions = st.handle_event(PlatformEvent::PointerClick { x: click_x, y: click_y });
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::OpenCollection { uri, .. } if uri == "spotify:album:a11")),
+            "Expected OpenCollection for album 11, got {:?}",
+            actions
+        );
+    }
+
+    #[test]
+    fn test_round2_collection_detail_hitboxes_and_queue_jump() {
+        let mut st = UiState::demo_for_screen(ScreenId::CollectionDetail);
+        let col_uri = st.collection_detail.uri.clone();
+        let tr0_uri = st.collection_detail.tracks[0].uri.clone();
+
+        let a_play = st.handle_event(PlatformEvent::PointerClick { x: 298, y: 146 });
+        assert_eq!(st.focus, FocusZone::CollectionAction(0));
+        assert_eq!(a_play, vec![UiAction::PlayUri(col_uri.clone())]);
+
+        let a_shuf = st.handle_event(PlatformEvent::PointerClick { x: 357, y: 146 });
+        assert_eq!(st.focus, FocusZone::CollectionAction(1));
+        assert_eq!(a_shuf, vec![UiAction::PlayCollectionShuffled(col_uri)]);
+
+        let a_tr0 = st.handle_event(PlatformEvent::PointerClick { x: 400, y: 228 });
+        assert_eq!(st.focus, FocusZone::CollectionTrack(0));
+        assert_eq!(a_tr0, vec![UiAction::PlayUri(tr0_uri)]);
+
+        let mut st_q = UiState::demo_for_screen(ScreenId::Queue);
+        st_q.focus = FocusZone::QueueTrack(2);
+        let a_enter = st_q.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(a_enter, vec![UiAction::JumpToQueueIndex(2)]);
+
+        let click_row1_y = (QUEUE_LIST_TOP + TRACK_ROW_STRIDE + 10.0) as i32;
+        let a_click = st_q.handle_event(PlatformEvent::PointerClick { x: 300, y: click_row1_y });
+        assert_eq!(st_q.focus, FocusZone::QueueTrack(1));
+        assert_eq!(a_click, vec![UiAction::JumpToQueueIndex(1)]);
+    }
+
+    #[test]
+    fn test_round3_pointer_hitboxes_use_ui_lang_not_search_kb_ru() {
+        let content_left = crate::theme::RAIL_COLLAPSED_W + crate::theme::CONTENT_PAD_X;
+
+        // Library tabs with ui_lang = Lang::Ru while search_kb_ru = false
+        let mut st_lib = UiState::demo_for_screen(ScreenId::Library);
+        st_lib.ui_lang = Lang::Ru;
+        st_lib.search_kb_ru = false;
+        let s_ru = spotirust_core::i18n::strings(Lang::Ru);
+        let tw0 = (crate::render::measure_text_width(s_ru.library_playlists, 15.5, true) + 36.0)
+            .clamp(102.0, 210.0);
+        let tw1 = (crate::render::measure_text_width(s_ru.library_liked_songs, 15.5, false) + 36.0)
+            .clamp(102.0, 210.0);
+        let tab2_x = (content_left + tw0 + 12.0 + tw1 + 12.0 + 20.0) as i32;
+        st_lib.handle_event(PlatformEvent::PointerClick { x: tab2_x, y: 100 });
+        assert_eq!(st_lib.library_tab, LibraryTab::Albums);
+        assert_eq!(st_lib.focus, FocusZone::LibraryTab(2));
+
+        // Search filter pills with ui_lang = Lang::Ru while search_kb_ru = false
+        let mut st_s = UiState::demo_for_screen(ScreenId::Search);
+        st_s.ui_lang = Lang::Ru;
+        st_s.search_kb_ru = false;
+        st_s.scroll_y = 500.0;
+        st_s.target_scroll_y = 500.0;
+        let fw0 = (crate::render::measure_text_width("Все", 14.0, true) + 34.0).clamp(62.0, 140.0);
+        let fw1 = (crate::render::measure_text_width("Треки", 14.0, true) + 34.0).clamp(62.0, 140.0);
+        let filt2_x = (content_left + 454.0 + fw0 + 10.0 + fw1 + 10.0 + 20.0) as i32;
+        st_s.handle_event(PlatformEvent::PointerClick { x: filt2_x, y: 110 });
+        assert_eq!(st_s.search_filter, SearchFilter::Playlists);
+        assert_eq!(st_s.scroll_y, 0.0);
+        assert_eq!(st_s.target_scroll_y, 0.0);
     }
 }

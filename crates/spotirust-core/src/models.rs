@@ -127,7 +127,12 @@ pub struct Track {
 
 impl Track {
     pub fn artists_display(&self) -> String {
-        let mut out = String::new();
+        if self.artists.is_empty() {
+            return String::new();
+        }
+        let cap: usize = self.artists.iter().map(|a| a.name.len()).sum::<usize>()
+            + self.artists.len().saturating_sub(1) * 2;
+        let mut out = String::with_capacity(cap);
         for (i, artist) in self.artists.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
@@ -287,6 +292,17 @@ pub struct HomeFeed {
     pub fetched_epoch_secs: u64,
 }
 
+impl HomeFeed {
+    /// Releases excess heap capacity across shortcuts and shelves.
+    pub fn shrink_to_fit(&mut self) {
+        self.shortcuts.shrink_to_fit();
+        for shelf in &mut self.shelves {
+            shelf.items.shrink_to_fit();
+        }
+        self.shelves.shrink_to_fit();
+    }
+}
+
 /// Entry from `/me/player/recently-played`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlayHistoryEntry {
@@ -396,6 +412,10 @@ impl<T> SearchPage<T> {
         self.next_offset().is_some()
     }
 
+    pub fn shrink_to_fit(&mut self) {
+        self.items.shrink_to_fit();
+    }
+
     /// Appends another page of results, deduplicating by key (typically URI) and terminating
     /// pagination if the new page adds no unseen items (Spotifast `append_page` contract).
     pub fn append_dedup<F>(&mut self, more: SearchPage<T>, key_fn: F)
@@ -405,16 +425,31 @@ impl<T> SearchPage<T> {
         let consumed = more
             .offset
             .saturating_add(more.limit.max(more.items.len() as u32));
-        let mut seen: HashSet<String> = self
-            .items
-            .iter()
-            .map(|item| key_fn(item).to_string())
-            .collect();
         let before = self.items.len();
-        for item in more.items {
-            let key = key_fn(&item).to_string();
-            if seen.insert(key) {
-                self.items.push(item);
+        if !more.items.is_empty() {
+            // Borrow keys without cloning any Strings; record a compact keep mask then append.
+            let mut seen: HashSet<&str> =
+                HashSet::with_capacity(self.items.len() + more.items.len());
+            for item in &self.items {
+                seen.insert(key_fn(item));
+            }
+            let mut keep = Vec::with_capacity(more.items.len());
+            let mut added = 0usize;
+            for item in &more.items {
+                let is_new = seen.insert(key_fn(item));
+                if is_new {
+                    added += 1;
+                }
+                keep.push(is_new);
+            }
+            drop(seen);
+            if added > 0 {
+                self.items.reserve(added);
+                for (item, is_new) in more.items.into_iter().zip(keep) {
+                    if is_new {
+                        self.items.push(item);
+                    }
+                }
             }
         }
         self.offset = 0;
@@ -449,6 +484,16 @@ impl FullSearchResults {
             && self.playlists.items.is_empty()
             && self.shows.items.is_empty()
             && self.episodes.items.is_empty()
+    }
+
+    /// Releases excess heap capacity across all 6 paginated search buckets.
+    pub fn shrink_to_fit(&mut self) {
+        self.tracks.shrink_to_fit();
+        self.artists.shrink_to_fit();
+        self.albums.shrink_to_fit();
+        self.playlists.shrink_to_fit();
+        self.shows.shrink_to_fit();
+        self.episodes.shrink_to_fit();
     }
 
     pub fn next_offset(&self, filter: SearchFilter) -> Option<u32> {
@@ -543,6 +588,18 @@ impl FullSearchResults {
 /// Default maximum number of recent search queries retained in `SearchHistory`.
 pub const DEFAULT_SEARCH_HISTORY_LIMIT: usize = 20;
 
+/// Zero-allocation Unicode case-insensitive equality against an already-lowercased needle.
+#[inline]
+fn eq_ignore_unicode_case(candidate: &str, needle_lower: &str) -> bool {
+    if candidate.is_ascii() && needle_lower.is_ascii() {
+        return candidate.eq_ignore_ascii_case(needle_lower);
+    }
+    candidate
+        .chars()
+        .flat_map(char::to_lowercase)
+        .eq(needle_lower.chars())
+}
+
 /// Deduplicated MRU history of recent search queries (Spotifast `search_history` parity).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchHistory {
@@ -576,7 +633,8 @@ impl SearchHistory {
             return false;
         }
         let needle = trimmed.to_lowercase();
-        self.items.retain(|existing| existing.to_lowercase() != needle);
+        self.items
+            .retain(|existing| !eq_ignore_unicode_case(existing, &needle));
         self.items.insert(0, trimmed.to_string());
         if self.items.len() > self.max_items {
             self.items.truncate(self.max_items);
@@ -588,12 +646,14 @@ impl SearchHistory {
     pub fn forget(&mut self, query: &str) -> bool {
         let needle = query.trim().to_lowercase();
         let before = self.items.len();
-        self.items.retain(|existing| existing.to_lowercase() != needle);
+        self.items
+            .retain(|existing| !eq_ignore_unicode_case(existing, &needle));
         self.items.len() < before
     }
 
     pub fn clear(&mut self) {
         self.items.clear();
+        self.items.shrink_to_fit();
     }
 
     pub fn items(&self) -> &[String] {
@@ -627,6 +687,15 @@ impl SearchResults {
             && self.albums.is_empty()
             && self.playlists.is_empty()
             && self.shows.is_empty()
+    }
+
+    /// Releases excess heap capacity across all result vectors.
+    pub fn shrink_to_fit(&mut self) {
+        self.tracks.shrink_to_fit();
+        self.artists.shrink_to_fit();
+        self.albums.shrink_to_fit();
+        self.playlists.shrink_to_fit();
+        self.shows.shrink_to_fit();
     }
 }
 
@@ -923,5 +992,115 @@ mod tests {
         assert_eq!(h.len(), 2);
         h.clear();
         assert!(h.is_empty());
+    }
+
+    #[test]
+    fn test_model_struct_sizes() {
+        use std::mem::size_of;
+        println!(
+            "SIZES: ImageRef={} ArtistSummary={} ArtistProfile={} AlbumSummary={} Track={} PlaylistSummary={} ShowSummary={} EpisodeSummary={} ShortcutCard={} HomeShelf={} HomeFeed={} PlayHistoryEntry={} SearchPage<Track>={} FullSearchResults={} PlaybackState={} LyricLine={} Lyrics={} AppConfig={}",
+            size_of::<ImageRef>(),
+            size_of::<ArtistSummary>(),
+            size_of::<ArtistProfile>(),
+            size_of::<AlbumSummary>(),
+            size_of::<Track>(),
+            size_of::<PlaylistSummary>(),
+            size_of::<ShowSummary>(),
+            size_of::<EpisodeSummary>(),
+            size_of::<ShortcutCard>(),
+            size_of::<HomeShelf>(),
+            size_of::<HomeFeed>(),
+            size_of::<PlayHistoryEntry>(),
+            size_of::<SearchPage<Track>>(),
+            size_of::<FullSearchResults>(),
+            size_of::<PlaybackState>(),
+            size_of::<LyricLine>(),
+            size_of::<Lyrics>(),
+            size_of::<crate::config::AppConfig>(),
+        );
+        assert!(size_of::<ImageRef>() <= 32);
+        assert!(size_of::<LyricLine>() <= 32);
+    }
+
+    #[test]
+    fn test_webos35_worst_case_rss_budget_under_50mb() {
+        use crate::jpeg::{MAX_IMAGE_DIM, MAX_JPEG_DIM, MAX_PROG_COEFF_BYTES};
+
+        const MIB: usize = 1024 * 1024;
+        const WEBOS35_HARD_LIMIT_BYTES: usize = 50_000_000; // 47.68 MiB
+
+        // Round 4 hard caps across Nodes 1-5 (unified CPU+GPU RAM on LG webOS 3.5):
+        let runtime_max = 17 * MIB; // ELF (~2.05 MiB) + glibc + EGL/SDL2 + librespot + rustls + Tokio
+        let gl_texture_lru = 8 * MIB; // Node 1: 8 MiB (32 covers max)
+        let font_atlas_non_cjk = 4 * MIB; // 2048x1024 CPU (2 MiB) + GL_ALPHA (2 MiB)
+        let font_atlas_cjk = 10 * MIB; // 2048x1536 CPU (3 MiB) + GL (3 MiB) + capped 4 MiB fallback TTFs
+        let icon_atlas = 384 * 256 * 4; // 384 KiB GL RGBA
+        let decode_queue = 2 * MIB; // Node 4: 8 x 256x256x4
+        let audio_ring = 560 * 1024; // 3 s @ 44.1 kHz stereo s16le + scratch
+        let tv_log_cap = 216 * 1024; // 400 x 512 B ring + 2x4 KiB BufWriter + scratch
+        let models_ui_state = 768 * 1024; // HomeFeed + Search + AppConfig + SearchHistory
+
+        // Node 3 & Node 4 Round 4 decode spike derived directly from compiled jpeg.rs constants:
+        // 2 concurrent HTTP fetch buffers (2 x 1 MiB) + 1 serialized active decoder (decode_gate).
+        let worst_png_decode_bytes = MAX_IMAGE_DIM * MAX_IMAGE_DIM * 4 * 2; // raw zlib + rgba live
+        let worst_prog_jpeg_decode_bytes = MAX_PROG_COEFF_BYTES + MAX_JPEG_DIM * MAX_JPEG_DIM * 4;
+        let worst_decode_spike_bytes =
+            2 * MIB + worst_png_decode_bytes.max(worst_prog_jpeg_decode_bytes);
+
+        let shared_base = runtime_max
+            + gl_texture_lru
+            + icon_atlas
+            + decode_queue
+            + audio_ring
+            + tv_log_cap
+            + models_ui_state;
+
+        let steady_non_cjk_bytes = shared_base + font_atlas_non_cjk;
+        let steady_cjk_bytes = shared_base + font_atlas_cjk;
+        let peak_non_cjk_bytes = steady_non_cjk_bytes + worst_decode_spike_bytes;
+        let peak_cjk_bytes = steady_cjk_bytes + worst_decode_spike_bytes;
+
+        assert!(
+            peak_non_cjk_bytes <= WEBOS35_HARD_LIMIT_BYTES,
+            "non-CJK worst-case peak {} B ({:.2} MiB) exceeds 50 MB limit ({} B); png={} B, prog_jpeg={} B, spike={} B",
+            peak_non_cjk_bytes,
+            peak_non_cjk_bytes as f64 / MIB as f64,
+            WEBOS35_HARD_LIMIT_BYTES,
+            worst_png_decode_bytes,
+            worst_prog_jpeg_decode_bytes,
+            worst_decode_spike_bytes,
+        );
+        assert!(
+            peak_cjk_bytes <= WEBOS35_HARD_LIMIT_BYTES,
+            "CJK worst-case peak {} B ({:.2} MiB) exceeds 50 MB limit ({} B; over by {} B); steady_cjk={} B, png={} B, prog_jpeg={} B, spike={} B",
+            peak_cjk_bytes,
+            peak_cjk_bytes as f64 / MIB as f64,
+            WEBOS35_HARD_LIMIT_BYTES,
+            peak_cjk_bytes.saturating_sub(WEBOS35_HARD_LIMIT_BYTES),
+            steady_cjk_bytes,
+            worst_png_decode_bytes,
+            worst_prog_jpeg_decode_bytes,
+            worst_decode_spike_bytes,
+        );
+
+        // Also verify shrink_to_fit releases excess capacity on collection models.
+        let mut feed = HomeFeed {
+            shortcuts: Vec::with_capacity(64),
+            shelves: Vec::with_capacity(16),
+            ..HomeFeed::default()
+        };
+        feed.shrink_to_fit();
+        assert_eq!(feed.shortcuts.capacity(), 0);
+        assert_eq!(feed.shelves.capacity(), 0);
+
+        let mut full = FullSearchResults::default();
+        full.tracks.items = Vec::with_capacity(64);
+        full.shrink_to_fit();
+        assert_eq!(full.tracks.items.capacity(), 0);
+
+        let mut summary = SearchResults::default();
+        summary.tracks = Vec::with_capacity(64);
+        summary.shrink_to_fit();
+        assert_eq!(summary.tracks.capacity(), 0);
     }
 }

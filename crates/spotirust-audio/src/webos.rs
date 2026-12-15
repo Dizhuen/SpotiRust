@@ -181,13 +181,20 @@ impl Drop for Sdl2AudioFfi {
     }
 }
 
+/// Serializes `SDL_InitSubSystem(SDL_INIT_AUDIO)` / `SDL_OpenAudioDevice` / `SDL_CloseAudioDevice`
+/// because libSDL2's audio subsystem init is not thread-safe across concurrent opens.
+static SDL2_AUDIO_LOCK: Mutex<()> = Mutex::new(());
+
 struct Sdl2AudioSession {
     ffi: Arc<Sdl2AudioFfi>,
     dev_id: u32,
+    had_audio: bool,
+    underrun_count: u64,
 }
 
 impl Sdl2AudioSession {
     fn open(ffi: Arc<Sdl2AudioFfi>, sample_rate: u32) -> Result<Self> {
+        let _guard = SDL2_AUDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             if (ffi.init_subsystem)(SDL_INIT_AUDIO) < 0 {
                 return Err(Error::Audio("SDL_InitSubSystem(SDL_INIT_AUDIO) failed".into()));
@@ -205,7 +212,12 @@ impl Sdl2AudioSession {
                 return Err(Error::Audio("SDL_OpenAudioDevice returned 0".into()));
             }
             (ffi.pause_audio_device)(dev_id, 1);
-            Ok(Self { ffi, dev_id })
+            Ok(Self {
+                ffi,
+                dev_id,
+                had_audio: false,
+                underrun_count: 0,
+            })
         }
     }
 
@@ -215,24 +227,29 @@ impl Sdl2AudioSession {
         }
     }
 
-    fn pause(&self) {
+    fn pause(&mut self) {
+        self.had_audio = false;
         unsafe {
             (self.ffi.pause_audio_device)(self.dev_id, 1);
         }
     }
 
-    fn flush(&self) {
+    fn flush(&mut self) {
+        self.had_audio = false;
         unsafe {
             (self.ffi.clear_queued_audio)(self.dev_id);
         }
     }
 
-    fn feed(&self, bytes: &[u8]) -> Result<usize> {
+    fn feed(&mut self, bytes: &[u8]) -> Result<usize> {
         if bytes.is_empty() {
             return Ok(0);
         }
         unsafe {
             let queued = (self.ffi.get_queued_audio_size)(self.dev_id);
+            if queued == 0 && self.had_audio {
+                self.underrun_count = self.underrun_count.saturating_add(1);
+            }
             if queued > SDL_MAX_QUEUED_AUDIO_BYTES {
                 return Ok(0);
             }
@@ -245,6 +262,7 @@ impl Sdl2AudioSession {
                 return Err(Error::Audio(format!("SDL_QueueAudio failed with rc={}", rc)));
             }
         }
+        self.had_audio = true;
         Ok(bytes.len())
     }
 
@@ -257,6 +275,7 @@ impl Sdl2AudioSession {
             }
         }
         self.dev_id = next.dev_id;
+        self.had_audio = false;
         std::mem::forget(next);
         if was_playing {
             self.play();
@@ -268,6 +287,7 @@ impl Sdl2AudioSession {
 impl Drop for Sdl2AudioSession {
     fn drop(&mut self) {
         if self.dev_id != 0 {
+            let _guard = SDL2_AUDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             unsafe {
                 (self.ffi.clear_queued_audio)(self.dev_id);
                 (self.ffi.close_audio_device)(self.dev_id);
@@ -1238,12 +1258,10 @@ impl WebOsVolumeRamp {
             let gain = self.next_gain();
             let l = i16::from_le_bytes([frame[0], frame[1]]);
             let r = i16::from_le_bytes([frame[2], frame[3]]);
-            let sl = ((l as f32) * gain)
-                .round()
-                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-            let sr = ((r as f32) * gain)
-                .round()
-                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let c_l = ((l as f32) * gain).clamp(i16::MIN as f32, i16::MAX as f32);
+            let sl = (if c_l >= 0.0 { c_l + 0.5 } else { c_l - 0.5 }) as i16;
+            let c_r = ((r as f32) * gain).clamp(i16::MIN as f32, i16::MAX as f32);
+            let sr = (if c_r >= 0.0 { c_r + 0.5 } else { c_r - 0.5 }) as i16;
             let lb = sl.to_le_bytes();
             let rb = sr.to_le_bytes();
             frame[0] = lb[0];
@@ -1255,9 +1273,8 @@ impl WebOsVolumeRamp {
         if rem.len() >= 2 {
             let gain = self.current;
             let s = i16::from_le_bytes([rem[0], rem[1]]);
-            let scaled = ((s as f32) * gain)
-                .round()
-                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let c_s = ((s as f32) * gain).clamp(i16::MIN as f32, i16::MAX as f32);
+            let scaled = (if c_s >= 0.0 { c_s + 0.5 } else { c_s - 0.5 }) as i16;
             let b = scaled.to_le_bytes();
             rem[0] = b[0];
             rem[1] = b[1];
@@ -1570,8 +1587,8 @@ impl WebOsAudioBackend {
                 }
             }
         }
-        let accepted = match &mut self.pipeline {
-            ActivePipeline::Sdl2(session) => session.feed(data)?,
+        let feed_res: Result<usize> = match &mut self.pipeline {
+            ActivePipeline::Sdl2(session) => session.feed(data),
             ActivePipeline::Ndl {
                 ffi,
                 audio_open,
@@ -1585,13 +1602,16 @@ impl WebOsAudioBackend {
                         };
                         if rc != 0 {
                             self.stalled = true;
-                            return Err(Error::Audio(format!(
+                            Err(Error::Audio(format!(
                                 "NDL_DirectAudioPlay failed with rc={}",
                                 rc
-                            )));
+                            )))
+                        } else {
+                            Ok(data.len())
                         }
+                    } else {
+                        Ok(data.len())
                     }
-                    data.len()
                 } else if *media_loaded {
                     if let Some(feed_fn) = ffi.media_feed {
                         let rc = unsafe {
@@ -1604,19 +1624,22 @@ impl WebOsAudioBackend {
                         };
                         if rc != 0 {
                             self.stalled = true;
-                            return Err(Error::Audio(format!(
+                            Err(Error::Audio(format!(
                                 "NDL_DirectMediaFeed failed with rc={}",
                                 rc
-                            )));
+                            )))
+                        } else {
+                            Ok(data.len())
                         }
+                    } else {
+                        Ok(data.len())
                     }
-                    data.len()
                 } else {
                     self.stalled = true;
-                    return Err(Error::Audio("NDL audio pipeline is not open".into()));
+                    Err(Error::Audio("NDL audio pipeline is not open".into()))
                 }
             }
-            ActivePipeline::Starfish(session) => session.feed(data, pts_ms)?,
+            ActivePipeline::Starfish(session) => session.feed(data, pts_ms),
             ActivePipeline::DesktopFallback => {
                 if data.len() >= MAX_PCM_SINK_BYTES {
                     self.pcm_sink_buffer.clear();
@@ -1630,14 +1653,16 @@ impl WebOsAudioBackend {
                     }
                     self.pcm_sink_buffer.extend_from_slice(data);
                 }
-                data.len()
+                Ok(data.len())
             }
         };
 
+        // Always restore the pre-allocated scratch buffer even if the pipeline returned Err.
         if let Some(mut buf) = scratch_guard {
             buf.clear();
             self.volume_scratch = buf;
         }
+        let accepted = feed_res?;
         if accepted > 0 {
             self.advance_position_by_bytes(accepted);
         }
@@ -1708,7 +1733,13 @@ impl AudioBackend for WebOsAudioBackend {
 
         self.reopen_ndl_if_needed()?;
 
-        let load_json = self.build_audio_load_json(url, quality);
+        // Only build Starfish JSON when Starfish is the active pipeline (avoids heap String
+        // allocation on every SDL2/NDL/Desktop track load).
+        let starfish_json = if matches!(self.pipeline, ActivePipeline::Starfish(_)) {
+            Some(self.build_audio_load_json(url, quality))
+        } else {
+            None
+        };
         let volume = self.volume;
         let sample_rate = self.sample_rate;
         match &mut self.pipeline {
@@ -1750,7 +1781,9 @@ impl AudioBackend for WebOsAudioBackend {
                 }
             }
             ActivePipeline::Starfish(session) => {
-                session.load(&load_json)?;
+                if let Some(ref load_json) = starfish_json {
+                    session.load(load_json)?;
+                }
                 session.bufferstream_mode = is_pcm_bs;
                 session.set_volume(volume);
             }
@@ -1791,9 +1824,16 @@ impl AudioBackend for WebOsAudioBackend {
     }
 
     fn pause(&mut self) -> Result<()> {
+        // Always pause SDL2 audio device even if `self.playing` was already false so a
+        // paused sink can never spin its PulseAudio callback or burn idle CPU (#636).
+        if let ActivePipeline::Sdl2(ref mut session) = self.pipeline {
+            session.pause();
+            self.playing = false;
+            return Ok(());
+        }
         if self.playing {
             match &mut self.pipeline {
-                ActivePipeline::Sdl2(session) => session.pause(),
+                ActivePipeline::Sdl2(_) => unreachable!(),
                 ActivePipeline::Ndl {
                     ffi, audio_open, ..
                 } => {
@@ -1989,7 +2029,7 @@ impl AudioBackend for WebOsAudioBackend {
 
     fn flush_buffers(&mut self) {
         self.pcm_sink_buffer.clear();
-        if let ActivePipeline::Sdl2(ref session) = self.pipeline {
+        if let ActivePipeline::Sdl2(ref mut session) = self.pipeline {
             session.flush();
         }
         if let ActivePipeline::Ndl {

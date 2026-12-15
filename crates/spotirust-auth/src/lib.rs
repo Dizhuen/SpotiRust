@@ -645,6 +645,17 @@ struct PairingSharedState {
     redirect_uri: String,
     port: u16,
     log_provider: Option<LogProvider>,
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+fn notify_pairing_waker(shared: &Arc<Mutex<PairingSharedState>>) {
+    let waker = {
+        let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.waker.as_ref().map(Arc::clone)
+    };
+    if let Some(cb) = waker {
+        cb();
+    }
 }
 
 struct WorkerGuard(Arc<AtomicUsize>);
@@ -699,6 +710,7 @@ impl TvPairingServer {
             redirect_uri: format!("http://127.0.0.1:{}{REDIRECT_PATH}", actual_port),
             port: actual_port,
             log_provider: None,
+            waker: None,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
@@ -728,6 +740,13 @@ impl TvPairingServer {
     pub fn set_log_provider(&self, provider: LogProvider) {
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.log_provider = Some(provider);
+    }
+
+    /// Registers a wake callback invoked immediately whenever a `PairingResult` is delivered,
+    /// eliminating up to 5-second idle-poll stalls on `ScreenId::Login` after QR pairing.
+    pub fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.waker = Some(waker);
     }
 
     pub fn pkce(&self) -> PkceSession {
@@ -1196,6 +1215,7 @@ fn handle_pairing_connection(
                 redirect_uri: PLAYBACK_REDIRECT_URI.to_string(),
                 code_verifier: verifier,
             });
+            notify_pairing_waker(&shared);
             let html = render_success_page();
             write_http_response(
                 &mut stream,
@@ -1397,6 +1417,7 @@ fn handle_pairing_connection(
                 redirect_uri,
                 code_verifier: verifier,
             });
+            notify_pairing_waker(&shared);
             let html = render_success_page();
             write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", None, &html)
         }
@@ -1481,6 +1502,7 @@ fn handle_pairing_connection(
                 redirect_uri,
                 code_verifier: verifier,
             });
+            notify_pairing_waker(&shared);
             let html = render_success_page();
             write_http_response(
                 &mut stream,
@@ -2296,6 +2318,55 @@ mod tests {
         assert_eq!(delivered2.kind, PairingGrantKind::Playback);
         assert_eq!(delivered2.code, "PB_RAW_2");
         assert_eq!(delivered2.code_verifier, pb_pkce_2.verifier);
+
+        srv.stop();
+    }
+
+    #[test]
+    fn test_pairing_server_waker_invoked_on_delivery() {
+        let (mut srv, rx) = TvPairingServer::start(0, Some("0123456789abcdef0123456789abcdef"))
+            .expect("start pairing server");
+        let port = srv.port();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        srv.set_waker(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // 1. /complete-playback invokes waker immediately
+        let pb_state = srv.playback_pkce().state;
+        let resp1 = http_get_raw(
+            port,
+            &format!(
+                "/complete-playback?playback_state={}&callback_url=PB_WAKE",
+                pb_state
+            ),
+        );
+        assert!(resp1.starts_with("HTTP/1.1 200 OK"));
+        let r1 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(r1.code, "PB_WAKE");
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        // 2. /complete invokes waker immediately
+        let web_state = srv.pkce().state;
+        let resp2 = http_get_raw(
+            port,
+            &format!("/complete?state={}&callback_url=WEB_WAKE_1", web_state),
+        );
+        assert!(resp2.starts_with("HTTP/1.1 200 OK"));
+        let r2 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(r2.code, "WEB_WAKE_1");
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+        // 3. /callback invokes waker immediately
+        let resp3 = http_get_raw(
+            port,
+            &format!("/callback?code=WEB_WAKE_2&state={}", web_state),
+        );
+        assert!(resp3.starts_with("HTTP/1.1 200 OK"));
+        let r3 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(r3.code, "WEB_WAKE_2");
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
 
         srv.stop();
     }

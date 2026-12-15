@@ -21,8 +21,8 @@ impl Lang {
     }
 
     pub fn from_code(code: &str) -> Self {
-        let lower = code.trim().to_ascii_lowercase();
-        if lower.starts_with("en") {
+        let b = code.trim().as_bytes();
+        if b.len() >= 2 && b[0].eq_ignore_ascii_case(&b'e') && b[1].eq_ignore_ascii_case(&b'n') {
             Lang::En
         } else {
             Lang::Ru

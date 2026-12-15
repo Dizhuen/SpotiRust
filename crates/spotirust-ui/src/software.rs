@@ -3,12 +3,12 @@
 
 use crate::font_atlas::{decode_atlas_alpha, find_glyph, ATLAS_H, ATLAS_W, BAKED_SIZE};
 use crate::icon_atlas::{decode_icon_atlas, ICON_ATLAS_H, ICON_ATLAS_W, ICON_CELL};
-use crate::render::build_ui_draw_list;
+use crate::render::{build_ui_draw_list, build_ui_draw_list_into};
 use crate::state::{ScreenId, UiState};
 use crate::theme::{BG_BASE, LOGICAL_WIDTH};
 use spotirust_core::error::Result;
 use spotirust_core::jpeg::RgbaImage;
-use spotirust_webos::{fallback_glyph_char, DrawCmd, TEXT_WRAP_EPSILON_PX};
+use spotirust_webos::{fallback_glyph_char, DrawCmd, DrawList, TEXT_WRAP_EPSILON_PX};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -317,10 +317,21 @@ impl SoftwareRenderer {
     }
 
     pub fn render_to_rgba(&self, commands: &[DrawCmd], bg: [u8; 4]) -> Vec<u8> {
+        let needed = (self.width as usize) * (self.height as usize) * 4;
+        let mut fb = vec![0u8; needed];
+        self.render_to_rgba_into(commands, bg, &mut fb);
+        fb
+    }
+
+    /// Renders `commands` into a caller-owned reusable RGBA8 framebuffer (`width * height * 4` bytes).
+    /// Eliminates per-frame ~8.3 MB heap allocations when rendering multiple frames.
+    pub fn render_to_rgba_into(&self, commands: &[DrawCmd], bg: [u8; 4], fb: &mut Vec<u8>) {
         let w_usize = self.width as usize;
         let h_usize = self.height as usize;
-        let pixel_count = w_usize * h_usize;
-        let mut fb = vec![0u8; pixel_count * 4];
+        let needed = w_usize * h_usize * 4;
+        if fb.len() != needed {
+            fb.resize(needed, 0);
+        }
         let s = self.scale;
 
         // Skip redundant full-screen bg clear when cmd[0] is an opaque full-screen sharp rect.
@@ -347,9 +358,8 @@ impl SoftwareRenderer {
                 self.render_band(top_fb, 0, mid_i32, commands, bg, first_covers_all);
             });
         } else {
-            self.render_band(&mut fb, 0, self.height as i32, commands, bg, first_covers_all);
+            self.render_band(fb, 0, self.height as i32, commands, bg, first_covers_all);
         }
-        fb
     }
 
     fn render_band(
@@ -501,6 +511,19 @@ impl SoftwareRenderer {
         let cmds = build_ui_draw_list(state);
         let rgba = self.render_to_rgba(&cmds, BG_BASE);
         encode_png_rgba(self.width, self.height, &rgba)
+    }
+
+    /// Renders `state` into reusable `DrawList`, RGBA framebuffer, and PNG output buffers.
+    pub fn render_screen_png_into(
+        &self,
+        state: &UiState,
+        dl: &mut DrawList,
+        fb: &mut Vec<u8>,
+        png_out: &mut Vec<u8>,
+    ) {
+        build_ui_draw_list_into(state, dl);
+        self.render_to_rgba_into(&dl.commands, BG_BASE, fb);
+        encode_png_rgba_into(self.width, self.height, fb, png_out);
     }
 
     #[inline(always)]
@@ -863,6 +886,8 @@ impl SoftwareRenderer {
         } else {
             self.width as f32
         };
+        let limit_eps = limit + TEXT_WRAP_EPSILON_PX * self.scale;
+        let fallback_adv = size * 0.45;
 
         for ch in text.chars() {
             let glyph = match find_glyph(ch, bold) {
@@ -873,27 +898,25 @@ impl SoftwareRenderer {
                         match find_glyph(fb_ch, bold) {
                             Some(g) => g,
                             None => {
-                                let adv = size * 0.45;
-                                if pen_x + adv > limit + TEXT_WRAP_EPSILON_PX * self.scale {
+                                if pen_x + fallback_adv > limit_eps {
                                     break;
                                 }
-                                pen_x += adv;
+                                pen_x += fallback_adv;
                                 continue;
                             }
                         }
                     } else {
-                        let adv = size * 0.45;
-                        if pen_x + adv > limit + TEXT_WRAP_EPSILON_PX * self.scale {
+                        if pen_x + fallback_adv > limit_eps {
                             break;
                         }
-                        pen_x += adv;
+                        pen_x += fallback_adv;
                         continue;
                     }
                 }
             };
 
             let adv = (glyph.adv_16 as f32 / 16.0) * scale;
-            if pen_x + adv > limit + TEXT_WRAP_EPSILON_PX * self.scale {
+            if pen_x + adv > limit_eps {
                 break;
             }
             if glyph.w > 0 && glyph.h > 0 {
@@ -1053,12 +1076,18 @@ impl SoftwareRenderer {
         let total_cells = modules_side + quiet * 2;
         let cell = size / total_cells as f32;
         let cell_ceil = cell.ceil();
+        let band_y0_f = band_y0 as f32;
+        let band_y1_f = band_y1 as f32;
         for row in 0..modules_side {
+            let my = y + (row + quiet) as f32 * cell;
+            if my + cell_ceil <= band_y0_f || my >= band_y1_f {
+                continue;
+            }
+            let row_base = row * modules_side;
             for col in 0..modules_side {
-                let idx = row * modules_side + col;
+                let idx = row_base + col;
                 if idx < modules.len() && modules[idx] {
                     let mx = x + (col + quiet) as f32 * cell;
-                    let my = y + (row + quiet) as f32 * cell;
                     self.draw_rounded_rect(
                         fb,
                         band_y0,
@@ -1138,14 +1167,18 @@ impl SoftwareRenderer {
                     continue;
                 }
 
-                let fx = (ax - ax_fl).clamp(0.0, 1.0);
-                let a00 = b00 as f32;
-                let a10 = b10 as f32;
-                let a01 = b01 as f32;
-                let a11 = b11 as f32;
-                let top = a00 + (a10 - a00) * fx;
-                let bot = a01 + (a11 - a01) * fx;
-                let alpha = ((top + (bot - top) * fy) * alpha_scale).round() as u8;
+                let alpha = if b00 == b10 && b00 == b01 && b00 == b11 {
+                    (b00 as f32 * alpha_scale).round() as u8
+                } else {
+                    let fx = (ax - ax_fl).clamp(0.0, 1.0);
+                    let a00 = b00 as f32;
+                    let a10 = b10 as f32;
+                    let a01 = b01 as f32;
+                    let a11 = b11 as f32;
+                    let top = a00 + (a10 - a00) * fx;
+                    let bot = a01 + (a11 - a01) * fx;
+                    ((top + (bot - top) * fy) * alpha_scale).round() as u8
+                };
                 if alpha > 0 {
                     blend_pixel_in_row(row, px as usize, c0, c1, c2, alpha);
                 }
@@ -1154,15 +1187,19 @@ impl SoftwareRenderer {
     }
 }
 
-/// Renders all 10 Spotify TV screens (`01_home.png`..`10_login.png`) at 1920×1080
-/// into `out_dir` for automated parity verification.
+/// Renders all 11 Spotify TV screens (`01_home.png`..`11_jam.png`) at 1920×1080
+/// into `out_dir` for automated parity verification, reusing a single DrawList,
+/// RGBA framebuffer, and PNG output buffer across all screens.
 pub fn render_all_demo_screens(out_dir: &Path) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(out_dir)?;
     let renderer = SoftwareRenderer::new_1080p();
+    let mut dl = DrawList::new();
+    let mut fb = vec![0u8; (RENDER_1080P_W as usize) * (RENDER_1080P_H as usize) * 4];
+    let mut png = Vec::new();
     let mut paths = Vec::with_capacity(ScreenId::ALL.len());
     for &screen in &ScreenId::ALL {
         let state = UiState::demo_for_screen(screen);
-        let png = renderer.render_screen_png(&state);
+        renderer.render_screen_png_into(&state, &mut dl, &mut fb, &mut png);
         let path = out_dir.join(screen.filename());
         std::fs::write(&path, &png)?;
         paths.push(path);
@@ -1172,89 +1209,193 @@ pub fn render_all_demo_screens(out_dir: &Path) -> Result<Vec<PathBuf>> {
 
 /// Pure-`std` PNG encoder (RGBA8, uncompressed DEFLATE stored blocks).
 pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_png_rgba_into(width, height, rgba, &mut out);
+    out
+}
+
+/// Zero-intermediate-buffer streaming PNG encoder (RGBA8, uncompressed DEFLATE stored blocks).
+/// Produces byte-for-byte identical PNGs to `encode_png_rgba` while eliminating the 3×8.3 MB
+/// temporary `scanlines`, `zlib`, and `crc_buf` allocations.
+pub fn encode_png_rgba_into(width: u32, height: u32, rgba: &[u8], out: &mut Vec<u8>) {
     let row_bytes = (width as usize) * 4;
-    let raw_len = (row_bytes + 1) * (height as usize);
-    let mut scanlines = Vec::with_capacity(raw_len);
-    for y in 0..(height as usize) {
-        scanlines.push(0u8); // filter type 0 (None)
-        let start = y * row_bytes;
-        let end = start + row_bytes;
-        if end <= rgba.len() {
-            scanlines.extend_from_slice(&rgba[start..end]);
-        } else {
-            scanlines.resize(scanlines.len() + row_bytes, 0);
+    let h = height as usize;
+    let raw_len = (row_bytes + 1) * h;
+    let num_blocks = if raw_len == 0 {
+        1
+    } else {
+        (raw_len + 65534) / 65535
+    };
+    let idat_len = 2 + num_blocks * 5 + raw_len + 4;
+    let total_png_len = 8 + (12 + 13) + (12 + idat_len) + 12;
+
+    out.clear();
+    if out.capacity() < total_png_len {
+        out.reserve(total_png_len - out.len());
+    }
+
+    // PNG signature
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    // IHDR chunk (stack buffer, 0 alloc)
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // color type RGBA
+    ihdr[10] = 0; // compression
+    ihdr[11] = 0; // filter
+    ihdr[12] = 0; // interlace
+    write_png_chunk(out, b"IHDR", &ihdr);
+
+    // IDAT chunk header
+    out.extend_from_slice(&(idat_len as u32).to_be_bytes());
+    let idat_tag_start = out.len();
+    out.extend_from_slice(b"IDAT");
+
+    // Zlib header (CM=8, CINFO=7, FCHECK=1)
+    out.push(0x78);
+    out.push(0x01);
+
+    let mut adler_a: u32 = 1;
+    let mut adler_b: u32 = 0;
+    let mut total_rem = raw_len;
+    let mut block_rem: usize = 0;
+
+    #[inline]
+    fn emit_deflate_slice(
+        out: &mut Vec<u8>,
+        mut data: &[u8],
+        total_rem: &mut usize,
+        block_rem: &mut usize,
+        adler_a: &mut u32,
+        adler_b: &mut u32,
+    ) {
+        while !data.is_empty() {
+            if *block_rem == 0 {
+                let chunk_len = (*total_rem).min(65535);
+                let is_final = chunk_len == *total_rem;
+                out.push(if is_final { 0x01 } else { 0x00 });
+                let len_u16 = chunk_len as u16;
+                let nlen = !len_u16;
+                out.extend_from_slice(&len_u16.to_le_bytes());
+                out.extend_from_slice(&nlen.to_le_bytes());
+                *block_rem = chunk_len;
+            }
+            let take = data.len().min(*block_rem);
+            let piece = &data[..take];
+            out.extend_from_slice(piece);
+            adler32_update(adler_a, adler_b, piece);
+            data = &data[take..];
+            *block_rem -= take;
+            *total_rem -= take;
         }
     }
 
-    // Zlib stream with stored DEFLATE blocks (max 65535 bytes per block)
-    let mut zlib = Vec::with_capacity(scanlines.len() + 64);
-    zlib.push(0x78);
-    zlib.push(0x01);
-    let mut offset = 0usize;
-    while offset < scanlines.len() {
-        let remaining = scanlines.len() - offset;
-        let chunk_len = remaining.min(65535);
-        let is_final = offset + chunk_len >= scanlines.len();
-        zlib.push(if is_final { 0x01 } else { 0x00 });
-        let len_u16 = chunk_len as u16;
-        let nlen = !len_u16;
-        zlib.extend_from_slice(&len_u16.to_le_bytes());
-        zlib.extend_from_slice(&nlen.to_le_bytes());
-        zlib.extend_from_slice(&scanlines[offset..offset + chunk_len]);
-        offset += chunk_len;
+    if raw_len == 0 {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    } else {
+        const ZERO_CHUNK: [u8; 4096] = [0u8; 4096];
+        let filter_none = [0u8; 1];
+        for y in 0..h {
+            emit_deflate_slice(
+                out,
+                &filter_none,
+                &mut total_rem,
+                &mut block_rem,
+                &mut adler_a,
+                &mut adler_b,
+            );
+            let start = y * row_bytes;
+            let end = start + row_bytes;
+            if end <= rgba.len() {
+                emit_deflate_slice(
+                    out,
+                    &rgba[start..end],
+                    &mut total_rem,
+                    &mut block_rem,
+                    &mut adler_a,
+                    &mut adler_b,
+                );
+            } else {
+                let mut left = row_bytes;
+                while left > 0 {
+                    let n = left.min(ZERO_CHUNK.len());
+                    emit_deflate_slice(
+                        out,
+                        &ZERO_CHUNK[..n],
+                        &mut total_rem,
+                        &mut block_rem,
+                        &mut adler_a,
+                        &mut adler_b,
+                    );
+                    left -= n;
+                }
+            }
+        }
     }
-    if scanlines.is_empty() {
-        zlib.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
-    }
-    let adler = adler32(&scanlines);
-    zlib.extend_from_slice(&adler.to_be_bytes());
 
-    let mut out = Vec::with_capacity(zlib.len() + 64);
-    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let adler = (adler_b << 16) | adler_a;
+    out.extend_from_slice(&adler.to_be_bytes());
+    let idat_crc = crc32(&out[idat_tag_start..]);
+    out.extend_from_slice(&idat_crc.to_be_bytes());
 
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(6); // color type RGBA
-    ihdr.push(0); // compression
-    ihdr.push(0); // filter
-    ihdr.push(0); // interlace
-    write_png_chunk(&mut out, b"IHDR", &ihdr);
-    write_png_chunk(&mut out, b"IDAT", &zlib);
-    write_png_chunk(&mut out, b"IEND", &[]);
-    out
+    write_png_chunk(out, b"IEND", &[]);
 }
 
 fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let tag_start = out.len();
     out.extend_from_slice(tag);
     out.extend_from_slice(data);
-    let mut crc_buf = Vec::with_capacity(4 + data.len());
-    crc_buf.extend_from_slice(tag);
-    crc_buf.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+    let crc = crc32(&out[tag_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
 }
 
-fn adler32(data: &[u8]) -> u32 {
+/// Chunked Adler-32 update (NMAX = 5552 deferred modulo, bit-exact with per-byte modulo).
+#[inline]
+fn adler32_update(a: &mut u32, b: &mut u32, data: &[u8]) {
     const MOD_ADLER: u32 = 65521;
-    let mut a: u32 = 1;
-    let mut b: u32 = 0;
-    for &byte in data {
-        a = (a + byte as u32) % MOD_ADLER;
-        b = (b + a) % MOD_ADLER;
+    const NMAX: usize = 5552;
+    let mut s1 = *a;
+    let mut s2 = *b;
+    for chunk in data.chunks(NMAX) {
+        for &byte in chunk {
+            s1 += byte as u32;
+            s2 += s1;
+        }
+        s1 %= MOD_ADLER;
+        s2 %= MOD_ADLER;
     }
-    (b << 16) | a
+    *a = s1;
+    *b = s2;
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            if (c & 1) != 0 {
+                c = 0xEDB8_8320 ^ (c >> 1);
+            } else {
+                c >>= 1;
+            }
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+#[inline]
 fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = CRC32_TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }

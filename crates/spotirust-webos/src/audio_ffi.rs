@@ -175,7 +175,8 @@ pub fn build_starfish_audio_load_json(cfg: &AudioStreamConfig) -> String {
 
 pub const SDL_INIT_AUDIO: u32 = 0x0000_0010;
 pub const SDL_AUDIO_S16LSB: u16 = 0x8010;
-/// ~2.0 seconds of 44100 Hz stereo 16-bit PCM (44100 * 2 * 2 * 2 = 352,800 bytes).
+/// ~500 ms of 44100 Hz stereo 16-bit PCM (44100 * 2 * 2 * 0.5 = 88,200 bytes).
+/// Balances LG webOS PulseAudio underrun immunity against seek/pause responsiveness.
 pub const SDL_MAX_QUEUED_AUDIO_BYTES: u32 = 88_200;
 
 /// Exact C ABI layout of SDL2 `SDL_AudioSpec`.

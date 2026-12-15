@@ -295,13 +295,19 @@ impl HttpResponse {
 
 /// Parses an RFC 7231 IMF-fixdate (`Mon, 14 Dec 2026 20:10:00 GMT`) into UNIX epoch seconds.
 fn parse_http_date_epoch(raw: &str) -> Option<u64> {
-    // Expected: "Day, DD Mon YYYY HH:MM:SS GMT"
-    let parts: Vec<&str> = raw.split_whitespace().collect();
-    if parts.len() != 6 || !parts[5].eq_ignore_ascii_case("GMT") {
+    // Expected: "Day, DD Mon YYYY HH:MM:SS GMT" (zero-alloc iterator)
+    let mut parts = raw.split_whitespace();
+    let _dow = parts.next()?;
+    let day_s = parts.next()?;
+    let mon_s = parts.next()?;
+    let year_s = parts.next()?;
+    let hms_s = parts.next()?;
+    let tz = parts.next()?;
+    if parts.next().is_some() || !tz.eq_ignore_ascii_case("GMT") {
         return None;
     }
-    let day: u32 = parts[1].parse().ok()?;
-    let month: u32 = match parts[2] {
+    let day: u32 = day_s.parse().ok()?;
+    let month: u32 = match mon_s {
         "Jan" => 1,
         "Feb" => 2,
         "Mar" => 3,
@@ -316,11 +322,11 @@ fn parse_http_date_epoch(raw: &str) -> Option<u64> {
         "Dec" => 12,
         _ => return None,
     };
-    let year: i64 = parts[3].parse().ok()?;
+    let year: i64 = year_s.parse().ok()?;
     if year < 1970 || day == 0 || day > 31 {
         return None;
     }
-    let mut hms = parts[4].split(':');
+    let mut hms = hms_s.split(':');
     let hour: u64 = hms.next()?.parse().ok()?;
     let min: u64 = hms.next()?.parse().ok()?;
     let sec: u64 = hms.next()?.parse().ok()?;
@@ -424,14 +430,22 @@ impl QueryBuilder {
     }
 
     pub fn build_url(&self, base: &str) -> String {
-        let q = self.finish();
-        if q.is_empty() {
-            base.to_string()
-        } else if base.contains('?') {
-            format!("{}&{}", base, q)
-        } else {
-            format!("{}?{}", base, q)
+        if self.pairs.is_empty() {
+            return base.to_string();
         }
+        let qcap: usize = self.pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+        let mut out = String::with_capacity(base.len() + 1 + qcap);
+        out.push_str(base);
+        out.push(if base.contains('?') { '&' } else { '?' });
+        for (i, (k, v)) in self.pairs.iter().enumerate() {
+            if i > 0 {
+                out.push('&');
+            }
+            url_encode_into(k, &mut out);
+            out.push('=');
+            url_encode_into(v, &mut out);
+        }
+        out
     }
 }
 
@@ -907,10 +921,6 @@ impl HttpClient {
         }
     }
 
-    unsafe fn append_header(&self, slist: &mut *mut c_void, cstr: &CString) -> Result<()> {
-        self.append_header_raw(slist, cstr.as_ptr())
-    }
-
     unsafe fn append_header_raw(&self, slist: &mut *mut c_void, ptr: *const c_char) -> Result<()> {
         let next = (self.slist_append)(*slist, ptr);
         if next.is_null() {
@@ -1020,33 +1030,47 @@ impl HttpClient {
 
             let mut slist: *mut c_void = std::ptr::null_mut();
             let mut has_content_len = false;
+            let mut hdr_buf: Vec<u8> = if req.headers.is_empty() {
+                Vec::new()
+            } else {
+                Vec::with_capacity(128)
+            };
             for (k, v) in &req.headers {
-                if k.contains('\r') || k.contains('\n') || v.contains('\r') || v.contains('\n') {
+                if k.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n')
+                    || v.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n')
+                {
                     if !slist.is_null() {
                         (self.slist_free_all)(slist);
                     }
                     self.release_handle(curl);
                     return Err(Error::InvalidInput("CR/LF not allowed in HTTP header".into()));
                 }
+                if k.as_bytes().contains(&0) || v.as_bytes().contains(&0) {
+                    if !slist.is_null() {
+                        (self.slist_free_all)(slist);
+                    }
+                    self.release_handle(curl);
+                    return Err(Error::InvalidInput(
+                        "NUL byte not allowed in HTTP header".into(),
+                    ));
+                }
                 if k.eq_ignore_ascii_case("Content-Length") {
                     has_content_len = true;
                 }
-                let line = match CString::new(format!("{}: {}", k, v)) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        if !slist.is_null() {
-                            (self.slist_free_all)(slist);
-                        }
-                        self.release_handle(curl);
-                        return Err(Error::InvalidInput(
-                            "NUL byte not allowed in HTTP header".into(),
-                        ));
+                hdr_buf.clear();
+                hdr_buf.extend_from_slice(k.as_bytes());
+                hdr_buf.extend_from_slice(b": ");
+                hdr_buf.extend_from_slice(v.as_bytes());
+                hdr_buf.push(0);
+                let next = (self.slist_append)(slist, hdr_buf.as_ptr() as *const c_char);
+                if next.is_null() {
+                    if !slist.is_null() {
+                        (self.slist_free_all)(slist);
                     }
-                };
-                if let Err(e) = self.append_header(&mut slist, &line) {
                     self.release_handle(curl);
-                    return Err(e);
+                    return Err(Error::Network("curl_slist_append failed".into()));
                 }
+                slist = next;
             }
 
             match req.method {

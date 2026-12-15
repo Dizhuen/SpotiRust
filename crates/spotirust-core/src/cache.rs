@@ -177,11 +177,32 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     /// so `current_bytes <= max_bytes` and `len() <= max_entries` always hold.
     pub fn insert(&mut self, key: K, value: V, size_bytes: usize) -> Vec<V> {
         let mut evicted = Vec::new();
-        if let Some(old_val) = self.remove(&key) {
-            evicted.push(old_val);
-        }
         if self.max_bytes == 0 || size_bytes > self.max_bytes {
+            if let Some(old_val) = self.remove(&key) {
+                evicted.push(old_val);
+            }
             evicted.push(value);
+            return evicted;
+        }
+        // Fast path: update existing key in place (0 HashMap mutations, 0 key.clone(), 0 free-list churn).
+        if let Some(&idx) = self.index.get(&key) {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                let old_size = node.size_bytes;
+                let old_val = std::mem::replace(&mut node.value, value);
+                node.size_bytes = size_bytes;
+                self.current_bytes = self
+                    .current_bytes
+                    .saturating_sub(old_size)
+                    .saturating_add(size_bytes);
+                evicted.push(old_val);
+            }
+            self.move_to_back(idx);
+            while self.index.len() > self.max_entries || self.current_bytes > self.max_bytes {
+                match self.pop_lru() {
+                    Some(val) => evicted.push(val),
+                    None => break,
+                }
+            }
             return evicted;
         }
         while self.index.len() >= self.max_entries

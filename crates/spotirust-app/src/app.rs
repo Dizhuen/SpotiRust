@@ -25,6 +25,7 @@ use spotirust_core::i18n::Lang;
 use spotirust_core::error::{Error, Result};
 use spotirust_core::http::{HttpClient, HttpRequest, HttpResponse, HttpTransport};
 use crate::native_player::{NativeCmd, NativeEvent, NativePlayerHandle};
+use crate::paginator::{BackgroundPaginator, PaginationEvent};
 use crate::tv_log;
 use spotirust_core::jpeg::{decode_image_rgba, RgbaImage};
 use spotirust_core::models::{
@@ -47,18 +48,26 @@ use spotirust_webos::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Bounded 4-thread image decoder pool (JPEG/progressive JPEG/PNG/WebP -> 256px RGBA).
-pub const MAX_IMAGE_DECODERS: usize = 4;
+/// Bounded 2-thread image decoder pool (JPEG/progressive JPEG/PNG/WebP -> 256px RGBA).
+/// Capped at 2 concurrent decoders to halve peak decode RAM spikes on webOS 3.5.
+pub const MAX_IMAGE_DECODERS: usize = 2;
 const MAX_PENDING_IMAGE_JOBS: usize = 256;
-const MAX_DECODED_IMAGE_QUEUE: usize = 16;
+const MAX_DECODED_IMAGE_QUEUE: usize = 8;
+const MAX_IMAGE_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_TEXTURE_UPLOADS_PER_FRAME: usize = 8;
 const MAX_EVENTS_PER_BATCH: usize = 64;
 const ART_CACHE_MAX_FILES: usize = 150;
+const IMAGE_FAIL_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_FAILED_IMAGE_CACHE: usize = 256;
+const MDNS_POLL_INTERVAL_MS: u64 = 1_000;
+const SEARCH_DEBOUNCE_MS: u64 = 280;
+const IDLE_WAIT_MAX_MS: u64 = 5_000;
+const BACKGROUND_WAIT_MAX_MS: u64 = 30_000;
 const RSS_BUDGET_KB: u64 = 40 * 1024;
 const FRAME_BUDGET_MS: f64 = 16.6;
 
@@ -236,12 +245,16 @@ struct ImageJob {
 struct ImageQueueState {
     jobs: VecDeque<ImageJob>,
     in_flight: HashSet<u64>,
+    failed: HashMap<u64, Instant>,
     closed: bool,
 }
 
 struct InFlightGuard<'a> {
     pair: &'a (Mutex<ImageQueueState>, Condvar),
+    pending_count: &'a AtomicUsize,
     texture_id: u64,
+    delivered: bool,
+    mark_failed: bool,
 }
 
 impl<'a> Drop for InFlightGuard<'a> {
@@ -252,6 +265,21 @@ impl<'a> Drop for InFlightGuard<'a> {
             Err(p) => p.into_inner(),
         };
         guard.in_flight.remove(&self.texture_id);
+        if self.mark_failed {
+            if guard.failed.len() >= MAX_FAILED_IMAGE_CACHE {
+                let now = Instant::now();
+                guard
+                    .failed
+                    .retain(|_, ts| now.saturating_duration_since(*ts) < IMAGE_FAIL_RETRY_COOLDOWN);
+                if guard.failed.len() >= MAX_FAILED_IMAGE_CACHE {
+                    guard.failed.clear();
+                }
+            }
+            guard.failed.insert(self.texture_id, Instant::now());
+        }
+        if !self.delivered {
+            self.pending_count.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -260,7 +288,7 @@ struct ReadyQueue {
     closed: bool,
 }
 
-fn push_ready_blocking(ready_pair: &(Mutex<ReadyQueue>, Condvar), item: (u64, RgbaImage)) {
+fn push_ready_blocking(ready_pair: &(Mutex<ReadyQueue>, Condvar), item: (u64, RgbaImage)) -> bool {
     let (lock, cv) = ready_pair;
     let mut guard = match lock.lock() {
         Ok(g) => g,
@@ -274,12 +302,18 @@ fn push_ready_blocking(ready_pair: &(Mutex<ReadyQueue>, Condvar), item: (u64, Rg
     }
     if !guard.closed {
         guard.items.push_back(item);
+        drop(guard);
+        spotirust_webos::wake_event_loop();
+        true
+    } else {
+        false
     }
 }
 
 pub struct ImageDecoderPool {
     shared: Arc<(Mutex<ImageQueueState>, Condvar)>,
     ready: Arc<(Mutex<ReadyQueue>, Condvar)>,
+    pending_count: Arc<AtomicUsize>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -329,6 +363,7 @@ impl ImageDecoderPool {
             Mutex::new(ImageQueueState {
                 jobs: VecDeque::with_capacity(MAX_PENDING_IMAGE_JOBS),
                 in_flight: HashSet::new(),
+                failed: HashMap::new(),
                 closed: false,
             }),
             Condvar::new(),
@@ -340,11 +375,19 @@ impl ImageDecoderPool {
             }),
             Condvar::new(),
         ));
+        let pending_count = Arc::new(AtomicUsize::new(0));
+        let shared_disk_writes = Arc::new(AtomicU32::new(0));
+        let cache_pruning = Arc::new(AtomicBool::new(false));
+        let decode_gate = Arc::new(Mutex::new(()));
         let mut workers = Vec::with_capacity(MAX_IMAGE_DECODERS);
 
         for idx in 0..MAX_IMAGE_DECODERS {
             let pair = Arc::clone(&shared);
             let ready_clone = Arc::clone(&ready);
+            let pending_clone = Arc::clone(&pending_count);
+            let writes_clone = Arc::clone(&shared_disk_writes);
+            let pruning_clone = Arc::clone(&cache_pruning);
+            let decode_gate_clone = Arc::clone(&decode_gate);
             let http_clone = http.clone();
             let worker_cache = cache_dir.clone();
             let builder = thread::Builder::new().name(format!("img-dec-{}", idx));
@@ -356,7 +399,6 @@ impl ImageDecoderPool {
                 } else {
                     None
                 };
-                let mut disk_writes: u32 = 0;
 
                 loop {
                     let job = {
@@ -379,18 +421,30 @@ impl ImageDecoderPool {
                     };
 
                     if let Some(job) = job {
-                        // RAII guard ensures `in_flight` is always cleared even on HTTP/JPEG errors.
-                        let _guard = InFlightGuard {
+                        // RAII guard ensures `in_flight` and `pending_count` are always cleared
+                        // even on HTTP/JPEG errors, and records failed URLs for cooldown backoff.
+                        let mut guard = InFlightGuard {
                             pair: &pair,
+                            pending_count: &pending_clone,
                             texture_id: job.texture_id,
+                            delivered: false,
+                            mark_failed: false,
                         };
 
                         // 1. Fast path: on-disk artwork cache (< 1 ms, zero network I/O).
                         if let Some(ref dir) = worker_cache {
                             let cache_path = art_cache_file_path(dir, job.texture_id);
                             if let Ok(cached_bytes) = std::fs::read(&cache_path) {
-                                if let Some(img) = decode_image_rgba(&cached_bytes, 256, 256) {
-                                    push_ready_blocking(&ready_clone, (job.texture_id, img));
+                                let decoded = {
+                                    let _decode_lock = match decode_gate_clone.lock() {
+                                        Ok(g) => g,
+                                        Err(p) => p.into_inner(),
+                                    };
+                                    decode_image_rgba(&cached_bytes, 256, 256)
+                                };
+                                if let Some(img) = decoded {
+                                    guard.delivered =
+                                        push_ready_blocking(&ready_clone, (job.texture_id, img));
                                     continue;
                                 }
                                 let _ = std::fs::remove_file(&cache_path);
@@ -399,21 +453,44 @@ impl ImageDecoderPool {
 
                         // 2. Network fetch over persistent per-worker keep-alive handle.
                         if let Some(ref client) = worker_http {
-                            match client.execute(&HttpRequest::get(&job.url)) {
+                            match client.execute(&HttpRequest::get(&job.url).with_max_response_bytes(MAX_IMAGE_RESPONSE_BYTES)) {
                                 Ok(resp) if resp.status >= 200 && resp.status < 300 => {
-                                    if let Some(img) = decode_image_rgba(&resp.body, 256, 256) {
+                                    let decoded = {
+                                        let _decode_lock = match decode_gate_clone.lock() {
+                                            Ok(g) => g,
+                                            Err(p) => p.into_inner(),
+                                        };
+                                        decode_image_rgba(&resp.body, 256, 256)
+                                    };
+                                    if let Some(img) = decoded {
                                         if let Some(ref dir) = worker_cache {
                                             let cache_path =
                                                 art_cache_file_path(dir, job.texture_id);
                                             if std::fs::write(&cache_path, &resp.body).is_ok() {
-                                                disk_writes = disk_writes.wrapping_add(1);
-                                                if disk_writes % 16 == 0 {
+                                                let n = writes_clone
+                                                    .fetch_add(1, Ordering::Relaxed)
+                                                    .wrapping_add(1);
+                                                if n % 16 == 0
+                                                    && pruning_clone
+                                                        .compare_exchange(
+                                                            false,
+                                                            true,
+                                                            Ordering::AcqRel,
+                                                            Ordering::Relaxed,
+                                                        )
+                                                        .is_ok()
+                                                {
                                                     prune_art_cache(dir, ART_CACHE_MAX_FILES);
+                                                    pruning_clone.store(false, Ordering::Release);
                                                 }
                                             }
                                         }
-                                        push_ready_blocking(&ready_clone, (job.texture_id, img));
+                                        guard.delivered = push_ready_blocking(
+                                            &ready_clone,
+                                            (job.texture_id, img),
+                                        );
                                     } else {
+                                        guard.mark_failed = true;
                                         tv_log::log_line(
                                             "ARTWORK",
                                             &format!(
@@ -425,12 +502,14 @@ impl ImageDecoderPool {
                                     }
                                 }
                                 Ok(resp) => {
+                                    guard.mark_failed = true;
                                     tv_log::log_line(
                                         "ARTWORK",
                                         &format!("HTTP {} url={}", resp.status, job.url),
                                     );
                                 }
                                 Err(err) => {
+                                    guard.mark_failed = true;
                                     tv_log::log_line(
                                         "ARTWORK",
                                         &format!("Fetch failed url={}: {}", job.url, err),
@@ -448,6 +527,7 @@ impl ImageDecoderPool {
         Self {
             shared,
             ready,
+            pending_count,
             workers,
         }
     }
@@ -478,13 +558,21 @@ impl ImageDecoderPool {
         if guard.closed || guard.in_flight.contains(&texture_id) {
             return false;
         }
+        if let Some(&failed_at) = guard.failed.get(&texture_id) {
+            if failed_at.elapsed() < IMAGE_FAIL_RETRY_COOLDOWN {
+                return false;
+            }
+            guard.failed.remove(&texture_id);
+        }
         if guard.jobs.len() >= MAX_PENDING_IMAGE_JOBS {
             if let Some(evicted) = guard.jobs.pop_front() {
                 guard.in_flight.remove(&evicted.texture_id);
+                self.pending_count.fetch_sub(1, Ordering::AcqRel);
             }
         }
         guard.in_flight.insert(texture_id);
         guard.jobs.push_back(ImageJob { texture_id, url });
+        self.pending_count.fetch_add(1, Ordering::AcqRel);
         cv.notify_one();
         true
     }
@@ -497,29 +585,16 @@ impl ImageDecoderPool {
         };
         let item = guard.items.pop_front();
         if item.is_some() {
+            self.pending_count.fetch_sub(1, Ordering::AcqRel);
             cv.notify_one();
         }
         item
     }
 
+    /// Lock-free O(1) check used every frame on the UI thread (zero mutex acquisitions).
+    #[inline]
     pub fn has_pending_work(&self) -> bool {
-        let has_jobs_or_inflight = {
-            let (lock, _) = &*self.shared;
-            let guard = match lock.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            !guard.jobs.is_empty() || !guard.in_flight.is_empty()
-        };
-        if has_jobs_or_inflight {
-            return true;
-        }
-        let (lock, _) = &*self.ready;
-        let guard = match lock.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        !guard.items.is_empty()
+        self.pending_count.load(Ordering::Acquire) > 0
     }
 
     pub fn shutdown(&mut self) {
@@ -546,6 +621,7 @@ impl ImageDecoderPool {
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
+        self.pending_count.store(0, Ordering::Release);
     }
 }
 
@@ -576,6 +652,7 @@ enum WorkerCmd {
     FetchQueue,
     FetchCollectionTracks {
         uri: String,
+        req_gen: u64,
     },
     FetchRadio {
         seed_uri: String,
@@ -594,6 +671,7 @@ enum WorkerCmd {
     },
     PlayUri(String),
     PlayUris(Vec<String>),
+    #[allow(dead_code)]
     PlayCollectionShuffled(String),
     QueueUri(String),
     TransferDevice(String),
@@ -626,6 +704,7 @@ enum WorkerCmd {
         username: String,
         blob: Vec<u8>,
     },
+    DeleteFiles(Vec<PathBuf>),
     Shutdown,
 }
 
@@ -661,10 +740,17 @@ fn classify_api_error(err: &Error) -> ApiFailure {
     }
 }
 
+#[inline]
+fn send_worker_event(ev_tx: &mpsc::Sender<WorkerEvent>, ev: WorkerEvent) {
+    if ev_tx.send(ev).is_ok() {
+        spotirust_webos::wake_event_loop();
+    }
+}
+
 fn report_api_err(ev_tx: &mpsc::Sender<WorkerEvent>, err: Error) {
     let failure = classify_api_error(&err);
     tv_log::log_line("API", &format!("Error: {:?}", failure));
-    let _ = ev_tx.send(WorkerEvent::ApiError(failure));
+    send_worker_event(&ev_tx, WorkerEvent::ApiError(failure));
 }
 
 fn is_no_active_device(err: &Error) -> bool {
@@ -691,7 +777,7 @@ fn run_with_device_fallback<F>(
         Err(e) if is_no_active_device(&e) => match api.get_devices() {
             Ok(devs) => {
                 let picked = pick_best_device_id(&devs);
-                let _ = ev_tx.send(WorkerEvent::DevicesLoaded(devs));
+                send_worker_event(&ev_tx, WorkerEvent::DevicesLoaded(devs));
                 if let Some(dev_id) = picked {
                     *active_device_id = Some(dev_id);
                     if let Err(e2) = op(api, active_device_id.as_deref()) {
@@ -717,13 +803,20 @@ enum WorkerEvent {
         albums: Vec<AlbumSummary>,
         artists: Vec<ArtistSummary>,
         shows: Vec<ShowSummary>,
+        is_cached: bool,
     },
     QueueLoaded { current: Option<Track>, next_up: Vec<Track> },
     CollectionTracksLoaded {
         uri: String,
+        req_gen: u64,
         tracks: Vec<Track>,
         total: usize,
         append: bool,
+        has_more: bool,
+    },
+    CollectionPaginationEnded {
+        uri: String,
+        req_gen: u64,
     },
     RadioLoaded(RadioStation),
     SearchLoaded {
@@ -753,7 +846,8 @@ enum WorkerEvent {
 struct AppWorker {
     tx: mpsc::Sender<WorkerCmd>,
     rx: mpsc::Receiver<WorkerEvent>,
-    in_flight: Arc<AtomicUsize>,
+    collection_gen: Arc<AtomicU64>,
+    paginator: Arc<BackgroundPaginator<SharedHttp>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -765,37 +859,105 @@ impl AppWorker {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let worker_in_flight = Arc::clone(&in_flight);
+        let collection_gen = Arc::new(AtomicU64::new(0));
+        let worker_collection_gen = Arc::clone(&collection_gen);
+
+        let paginator_ev_tx = ev_tx.clone();
+        let paginator_gen = Arc::clone(&collection_gen);
+        let paginator = Arc::new(BackgroundPaginator::<SharedHttp>::spawn(move |ev| match ev {
+            PaginationEvent::Page {
+                uri,
+                req_gen,
+                tracks,
+                total,
+                offset: _,
+                append,
+                has_more,
+            } => {
+                if paginator_gen.load(Ordering::Acquire) != req_gen {
+                    return;
+                }
+                send_worker_event(
+                    &paginator_ev_tx,
+                    WorkerEvent::CollectionTracksLoaded {
+                        uri,
+                        req_gen,
+                        tracks,
+                        total,
+                        append,
+                        has_more,
+                    },
+                );
+            }
+            PaginationEvent::Error {
+                uri,
+                req_gen,
+                first_page,
+                error,
+            } => {
+                if paginator_gen.load(Ordering::Acquire) != req_gen {
+                    return;
+                }
+                if first_page {
+                    send_worker_event(
+                        &paginator_ev_tx,
+                        WorkerEvent::CollectionTracksLoaded {
+                            uri,
+                            req_gen,
+                            tracks: Vec::new(),
+                            total: 0,
+                            append: false,
+                            has_more: false,
+                        },
+                    );
+                } else {
+                    send_worker_event(
+                        &paginator_ev_tx,
+                        WorkerEvent::CollectionPaginationEnded { uri, req_gen },
+                    );
+                }
+                report_api_err(&paginator_ev_tx, error);
+            }
+        }));
+        let worker_paginator = Arc::clone(&paginator);
 
         let handle = thread::Builder::new()
             .name("spotirust-net".into())
             .spawn(move || {
-                let api = http
-                    .as_ref()
-                    .map(|c| SpotifyApi::new(SharedHttp(Arc::clone(c)), Arc::clone(&tokens)));
+                let account_cache_dir = cache_dir.join("account");
+                let api = http.as_ref().map(|c| {
+                    Arc::new(
+                        SpotifyApi::new(SharedHttp(Arc::clone(c)), Arc::clone(&tokens))
+                            .with_cache_dir(account_cache_dir.clone()),
+                    )
+                });
                 let lyrics_fetcher = http
                     .as_ref()
                     .map(|c| LyricsFetcher::new(SharedHttp(Arc::clone(c)), cache_dir.join("lyrics")));
                 let worker_search_gen = SearchGeneration::new();
-                let mut collection_req_seq: u64 = 0;
                 let mut active_device_id: Option<String> = None;
+                let mut last_account_id: Option<String> =
+                    std::fs::read_to_string(account_cache_dir.join("last_account.txt"))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
 
                 while let Ok(cmd) = cmd_rx.recv() {
                     if matches!(cmd, WorkerCmd::Shutdown) {
                         break;
                     }
-                    struct InFlightDec<'a>(&'a AtomicUsize);
-                    impl<'a> Drop for InFlightDec<'a> {
-                        fn drop(&mut self) {
-                            self.0.fetch_sub(1, Ordering::AcqRel);
-                        }
-                    }
-                    let _dec = InFlightDec(&worker_in_flight);
                     match cmd {
                         WorkerCmd::Shutdown => break,
                         WorkerCmd::SaveConfig { path, config } => {
                             let _ = config.save(&path);
+                        }
+                        WorkerCmd::DeleteFiles(paths) => {
+                            for path in paths {
+                                let _ = std::fs::remove_file(path);
+                            }
+                            spotirust_api::account_cache::clear_account_cache(&account_cache_dir);
+                            let _ = std::fs::remove_file(account_cache_dir.join("last_account.txt"));
+                            last_account_id = None;
                         }
                         WorkerCmd::SaveCachedBlob {
                             config_dir,
@@ -815,18 +977,45 @@ impl AppWorker {
                         }
                         WorkerCmd::FetchHomeAndProfile => {
                             if let Some(ref api) = api {
+                                // 1. Instant cold-start hydration from verified account-scoped disk cache (<5 ms).
+                                if let Some(ref aid) = last_account_id {
+                                    if let Some(cached_me) = api.load_cached_profile(aid) {
+                                        send_worker_event(
+                                            &ev_tx,
+                                            WorkerEvent::ProfileLoaded(cached_me),
+                                        );
+                                    }
+                                    if let Some(cached_home) = api.load_cached_home_feed(aid) {
+                                        send_worker_event(
+                                            &ev_tx,
+                                            WorkerEvent::HomeLoaded(cached_home),
+                                        );
+                                    }
+                                }
+                                // 2. Refresh profile & home feed from Spotify and atomically update disk cache.
                                 tv_log::log_line("API", "Fetching user profile & home feed");
                                 match api.get_me() {
                                     Ok(me) => {
+                                        if !me.id.is_empty() {
+                                            if last_account_id.as_deref() != Some(me.id.as_str()) {
+                                                let _ = std::fs::create_dir_all(&account_cache_dir);
+                                                let _ = std::fs::write(
+                                                    account_cache_dir.join("last_account.txt"),
+                                                    &me.id,
+                                                );
+                                                last_account_id = Some(me.id.clone());
+                                            }
+                                            api.save_cached_profile(&me.id, &me);
+                                        }
                                         tv_log::log_line(
                                             "API",
                                             &format!("ProfileLoaded user={}", me.display_name),
                                         );
-                                        let _ = ev_tx.send(WorkerEvent::ProfileLoaded(me));
+                                        send_worker_event(&ev_tx, WorkerEvent::ProfileLoaded(me));
                                     }
                                     Err(e) => report_api_err(&ev_tx, e),
                                 }
-                                match api.fetch_home_feed() {
+                                match api.fetch_home_feed_force(true) {
                                     Ok(home) => {
                                         tv_log::log_line(
                                             "API",
@@ -836,7 +1025,7 @@ impl AppWorker {
                                                 home.shelves.len()
                                             ),
                                         );
-                                        let _ = ev_tx.send(WorkerEvent::HomeLoaded(home));
+                                        send_worker_event(&ev_tx, WorkerEvent::HomeLoaded(home));
                                     }
                                     Err(e) => report_api_err(&ev_tx, e),
                                 }
@@ -849,7 +1038,7 @@ impl AppWorker {
                                         if let Some(picked) = pick_best_device_id(&devs) {
                                             active_device_id = Some(picked);
                                         }
-                                        let _ = ev_tx.send(WorkerEvent::DevicesLoaded(devs));
+                                        send_worker_event(&ev_tx, WorkerEvent::DevicesLoaded(devs));
                                     }
                                     Err(e) => report_api_err(&ev_tx, e),
                                 }
@@ -857,6 +1046,33 @@ impl AppWorker {
                         }
                         WorkerCmd::FetchLibrary => {
                             if let Some(ref api) = api {
+                                // 1. Instant hydration from disk cache if available for the active account.
+                                if let Some(ref aid) = last_account_id {
+                                    let c_liked = api.load_cached_liked_tracks(aid);
+                                    let c_playlists = api.load_cached_playlists(aid);
+                                    let c_albums = api.load_cached_albums(aid);
+                                    let c_artists = api.load_cached_artists(aid);
+                                    let c_shows = api.load_cached_shows(aid);
+                                    if c_liked.is_some()
+                                        || c_playlists.is_some()
+                                        || c_albums.is_some()
+                                        || c_artists.is_some()
+                                        || c_shows.is_some()
+                                    {
+                                        send_worker_event(
+                                            &ev_tx,
+                                            WorkerEvent::LibraryLoaded {
+                                                liked: c_liked.unwrap_or_default(),
+                                                playlists: c_playlists.unwrap_or_default(),
+                                                albums: c_albums.unwrap_or_default(),
+                                                artists: c_artists.unwrap_or_default(),
+                                                shows: c_shows.unwrap_or_default(),
+                                                is_cached: true,
+                                            },
+                                        );
+                                    }
+                                }
+                                // 2. Fetch fresh library pages and persist to disk cache.
                                 let liked = match api.fetch_liked_songs(50, 0) {
                                     Ok(p) => p.items,
                                     Err(e) => {
@@ -878,12 +1094,30 @@ impl AppWorker {
                                     .fetch_saved_shows(50, 0)
                                     .map(|p| p.items)
                                     .unwrap_or_default();
-                                let _ = ev_tx.send(WorkerEvent::LibraryLoaded {
+                                if let Some(ref aid) = last_account_id {
+                                    if !liked.is_empty() {
+                                        api.save_cached_liked_tracks(aid, &liked);
+                                    }
+                                    if !playlists.is_empty() {
+                                        api.save_cached_playlists(aid, &playlists);
+                                    }
+                                    if !albums.is_empty() {
+                                        api.save_cached_albums(aid, &albums);
+                                    }
+                                    if !artists.is_empty() {
+                                        api.save_cached_artists(aid, &artists);
+                                    }
+                                    if !shows.is_empty() {
+                                        api.save_cached_shows(aid, &shows);
+                                    }
+                                }
+                                send_worker_event(&ev_tx, WorkerEvent::LibraryLoaded {
                                     liked,
                                     playlists,
                                     albums,
                                     artists,
                                     shows,
+                                    is_cached: false,
                                 });
                             }
                         }
@@ -891,7 +1125,7 @@ impl AppWorker {
                             if let Some(ref api) = api {
                                 match api.get_queue() {
                                     Ok(q) => {
-                                        let _ = ev_tx.send(WorkerEvent::QueueLoaded {
+                                        send_worker_event(&ev_tx, WorkerEvent::QueueLoaded {
                                             current: q.currently_playing,
                                             next_up: q.queue,
                                         });
@@ -900,79 +1134,16 @@ impl AppWorker {
                                 }
                             }
                         }
-                        WorkerCmd::FetchCollectionTracks { uri } => {
+                        WorkerCmd::FetchCollectionTracks { uri, req_gen } => {
                             if let Some(ref api) = api {
-                                collection_req_seq = collection_req_seq.wrapping_add(1);
-                                let _seq = collection_req_seq;
-                                tv_log::log_line("API", &format!("FetchCollectionTracks (paginated) uri={}", uri));
-                                let playlist_id = uri
-                                    .strip_prefix("spotify:playlist:")
-                                    .or_else(|| uri.rsplit_once(":playlist:").map(|(_, id)| id))
-                                    .filter(|id| !id.is_empty())
-                                    .map(|s| s.to_string());
-                                let album_id = uri
-                                    .strip_prefix("spotify:album:")
-                                    .filter(|id| !id.is_empty())
-                                    .map(|s| s.to_string());
-                                const PAGE_LIMIT: u32 = 50;
-                                const MAX_TRACKS: u32 = 2500;
-                                let mut offset: u32 = 0;
-                                let mut first_page = true;
-
-                                loop {
-                                    let page_res = if uri == "spotify:collection:tracks" {
-                                        api.fetch_liked_songs(PAGE_LIMIT, offset)
-                                    } else if let Some(ref pid) = playlist_id {
-                                        api.get_playlist_tracks(pid, PAGE_LIMIT, offset)
-                                    } else if let Some(ref aid) = album_id {
-                                        api.get_album_tracks(aid, PAGE_LIMIT, offset)
-                                    } else {
-                                        tv_log::log_line(
-                                            "API",
-                                            &format!("Unsupported collection URI: {}", uri),
-                                        );
-                                        let _ = ev_tx.send(WorkerEvent::CollectionTracksLoaded {
-                                            uri: uri.clone(),
-                                            tracks: Vec::new(),
-                                            total: 0,
-                                            append: false,
-                                        });
-                                        break;
-                                    };
-                                    match page_res {
-                                        Ok(page) => {
-                                            let got = page.items.len();
-                                            let total = page.total as usize;
-                                            let has_more = page.next.is_some()
-                                                && got > 0
-                                                && (offset as usize + got) < total
-                                                && (offset + PAGE_LIMIT) < MAX_TRACKS;
-                                            let _ = ev_tx.send(WorkerEvent::CollectionTracksLoaded {
-                                                uri: uri.clone(),
-                                                tracks: page.items,
-                                                total,
-                                                append: !first_page,
-                                            });
-                                            first_page = false;
-                                            if !has_more {
-                                                break;
-                                            }
-                                            offset += got as u32;
-                                        }
-                                        Err(e) => {
-                                            if first_page {
-                                                let _ = ev_tx.send(WorkerEvent::CollectionTracksLoaded {
-                                                    uri: uri.clone(),
-                                                    tracks: Vec::new(),
-                                                    total: 0,
-                                                    append: false,
-                                                });
-                                            }
-                                            report_api_err(&ev_tx, e);
-                                            break;
-                                        }
-                                    }
+                                if worker_collection_gen.load(Ordering::Acquire) != req_gen {
+                                    continue;
                                 }
+                                tv_log::log_line(
+                                    "API",
+                                    &format!("FetchCollectionTracks (non-blocking) uri={}", uri),
+                                );
+                                worker_paginator.start(Arc::clone(api), uri, req_gen);
                             }
                         }
                         WorkerCmd::FetchRadio {
@@ -980,19 +1151,21 @@ impl AppWorker {
                             fallback_track,
                         } => {
                             if let Some(ref api) = api {
-                                let seed = fallback_track.unwrap_or_else(|| Track {
-                                    id: seed_uri
-                                        .rsplit(':')
-                                        .next()
-                                        .unwrap_or(&seed_uri)
-                                        .to_string(),
-                                    uri: seed_uri.clone(),
-                                    ..Track::default()
-                                });
+                                let seed = fallback_track
+                                    .filter(|t| seed_uri.is_empty() || t.uri == seed_uri)
+                                    .unwrap_or_else(|| Track {
+                                        id: seed_uri
+                                            .rsplit(':')
+                                            .next()
+                                            .unwrap_or(&seed_uri)
+                                            .to_string(),
+                                        uri: seed_uri.clone(),
+                                        ..Track::default()
+                                    });
                                 if !seed.id.is_empty() {
                                     match api.fetch_track_radio(&seed) {
                                         Ok(radio) => {
-                                            let _ = ev_tx.send(WorkerEvent::RadioLoaded(radio));
+                                            send_worker_event(&ev_tx, WorkerEvent::RadioLoaded(radio));
                                         }
                                         Err(e) => report_api_err(&ev_tx, e),
                                     }
@@ -1011,7 +1184,7 @@ impl AppWorker {
                                     0,
                                 ) {
                                     Ok(Some(res)) => {
-                                        let _ = ev_tx.send(WorkerEvent::SearchLoaded {
+                                        send_worker_event(&ev_tx, WorkerEvent::SearchLoaded {
                                             ticket,
                                             results: res,
                                         });
@@ -1026,7 +1199,7 @@ impl AppWorker {
                             let lyr = lyrics_fetcher
                                 .as_ref()
                                 .and_then(|lf| lf.fetch(&q).ok().flatten());
-                            let _ = ev_tx.send(WorkerEvent::LyricsLoaded {
+                            send_worker_event(&ev_tx, WorkerEvent::LyricsLoaded {
                                 track_id: tid,
                                 lyrics: lyr,
                             });
@@ -1042,7 +1215,7 @@ impl AppWorker {
                                                 }
                                             }
                                         }
-                                        let _ = ev_tx.send(WorkerEvent::PlaybackPolled(pb));
+                                        send_worker_event(&ev_tx, WorkerEvent::PlaybackPolled(pb));
                                     }
                                     Err(e) => report_api_err(&ev_tx, e),
                                 }
@@ -1053,7 +1226,7 @@ impl AppWorker {
                                 if !track_id.is_empty() {
                                     if let Ok(flags) = api.check_saved_tracks(&[track_id.as_str()]) {
                                         if let Some(&is_liked) = flags.first() {
-                                            let _ = ev_tx.send(WorkerEvent::TrackLikedChecked {
+                                            send_worker_event(&ev_tx, WorkerEvent::TrackLikedChecked {
                                                 track_id,
                                                 liked: is_liked,
                                             });
@@ -1066,14 +1239,14 @@ impl AppWorker {
                             if let Some(ref api) = api {
                                 match api.set_track_liked(&track_id, liked) {
                                     Ok(()) => {
-                                        let _ = ev_tx.send(WorkerEvent::LikeToggled {
+                                        send_worker_event(&ev_tx, WorkerEvent::LikeToggled {
                                             track_id,
                                             liked,
                                             ok: true,
                                         });
                                     }
                                     Err(e) => {
-                                        let _ = ev_tx.send(WorkerEvent::LikeToggled {
+                                        send_worker_event(&ev_tx, WorkerEvent::LikeToggled {
                                             track_id,
                                             liked,
                                             ok: false,
@@ -1244,13 +1417,13 @@ impl AppWorker {
                             if let Some(ref client) = http {
                                 match probe_client_id(client.as_ref(), &client_id) {
                                     Ok(ClientIdProbe::UnknownClientId) => {
-                                        let _ = ev_tx.send(WorkerEvent::AuthError(
+                                        send_worker_event(&ev_tx, WorkerEvent::AuthError(
                                             "Unknown Spotify Client ID".into(),
                                         ));
                                         continue;
                                     }
                                     Err(e) => {
-                                        let _ = ev_tx.send(WorkerEvent::AuthError(e.to_string()));
+                                        send_worker_event(&ev_tx, WorkerEvent::AuthError(e.to_string()));
                                         continue;
                                     }
                                     Ok(ClientIdProbe::Valid)
@@ -1265,10 +1438,10 @@ impl AppWorker {
                                 ) {
                                     Ok(ts) => {
                                         tokens.set_token(ts.clone());
-                                        let _ = ev_tx.send(WorkerEvent::AuthTokensUpdated(ts));
+                                        send_worker_event(&ev_tx, WorkerEvent::AuthTokensUpdated(ts));
                                     }
                                     Err(e) => {
-                                        let _ = ev_tx.send(WorkerEvent::AuthError(e.to_string()));
+                                        send_worker_event(&ev_tx, WorkerEvent::AuthError(e.to_string()));
                                     }
                                 }
                             }
@@ -1300,7 +1473,7 @@ impl AppWorker {
                                             "NATIVE",
                                             &format!("Playback OAuth exchange failed: {}", e),
                                         );
-                                        let _ = ev_tx.send(WorkerEvent::AuthError(format!(
+                                        send_worker_event(&ev_tx, WorkerEvent::AuthError(format!(
                                             "Playback auth failed: {}",
                                             e
                                         )));
@@ -1316,22 +1489,27 @@ impl AppWorker {
         Self {
             tx: cmd_tx,
             rx: ev_rx,
-            in_flight,
+            collection_gen,
+            paginator,
             handle,
         }
     }
 
-    fn send(&self, cmd: WorkerCmd) {
-        if !matches!(cmd, WorkerCmd::Shutdown) {
-            self.in_flight.fetch_add(1, Ordering::AcqRel);
-        }
-        if self.tx.send(cmd).is_err() {
-            self.in_flight.fetch_sub(1, Ordering::AcqRel);
-        }
+    fn current_collection_gen(&self) -> u64 {
+        self.collection_gen.load(Ordering::Acquire)
     }
 
-    fn has_in_flight(&self) -> bool {
-        self.in_flight.load(Ordering::Acquire) > 0
+    fn next_collection_gen(&self) -> u64 {
+        self.collection_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    fn cancel_collection_fetch(&self) {
+        self.collection_gen.fetch_add(1, Ordering::AcqRel);
+        self.paginator.cancel();
+    }
+
+    fn send(&self, cmd: WorkerCmd) {
+        let _ = self.tx.send(cmd);
     }
 
     fn shutdown(&mut self) {
@@ -1862,6 +2040,130 @@ fn collect_collection_tracks(ui: &UiState, uri: &str, shuffle: bool, seed: u64) 
     tracks
 }
 
+/// Synchronizes `ui.queue_up_next` from `SmartQueue` (single source of truth)
+/// and preloads artwork for the next track to play.
+fn sync_ui_queue_from_smart_queue(
+    ui: &mut UiState,
+    queue: &SmartQueue,
+    surface: &WebOsSurface,
+    img_pool: &ImageDecoderPool,
+) {
+    ui.queue_up_next = queue.display_tracks(50);
+    if let Some(next_tr) = ui.queue_up_next.first() {
+        if let Some(url) = next_tr.album.best_image_url() {
+            enqueue_artwork_url(surface, img_pool, url);
+        }
+    }
+}
+
+/// Resolves a `Track` from currently loaded UI lists by Spotify URI, falling back to a minimal
+/// `Track` constructed from the URI so manual queueing always works even for uncached tracks.
+fn find_track_by_uri(ui: &UiState, uri: &str) -> Track {
+    let search_slices: [&[Track]; 5] = [
+        &ui.collection_detail.tracks,
+        &ui.liked_tracks,
+        &ui.radio.tracks,
+        &ui.search_results.tracks,
+        &ui.queue_up_next,
+    ];
+    for slice in search_slices {
+        if let Some(tr) = slice.iter().find(|t| t.uri == uri) {
+            return tr.clone();
+        }
+    }
+    if let Some(ref cur) = ui.playback.track {
+        if cur.uri == uri {
+            return cur.clone();
+        }
+    }
+    let id = uri.rsplit(':').next().unwrap_or(uri).to_string();
+    Track {
+        id,
+        uri: uri.to_string(),
+        is_playable: true,
+        ..Track::default()
+    }
+}
+
+/// Sends `[current, playing_next..., next_up...]` (up to 200 URIs) to native `librespot` with
+/// `spirc` shuffle OFF and repeat OFF so `SmartQueue` remains the sole owner of full-list
+/// shuffle, repeat, and manual FIFO ordering without `spirc` looping a stale 200-URI slice.
+fn dispatch_spirc_queue_window(
+    np: &NativePlayerHandle,
+    queue: &SmartQueue,
+    expected_spirc_track_id: &mut Option<String>,
+    spirc_loaded_remaining: &mut usize,
+    spirc_queue_dirty: &mut bool,
+) -> bool {
+    let uris = queue.playback_uris_from_current(200);
+    if uris.is_empty() {
+        return false;
+    }
+    let count = uris.len();
+    np.send(NativeCmd::SetShuffle(false));
+    np.send(NativeCmd::SetRepeat(RepeatMode::Off));
+    np.send(NativeCmd::PlayTrackList(uris));
+    *expected_spirc_track_id = queue.current.as_ref().map(|t| t.id.clone());
+    *spirc_loaded_remaining = count;
+    *spirc_queue_dirty = false;
+    true
+}
+
+/// Decides whether a `NativeEvent::EndOfTrack` should trigger `SmartQueue::on_track_ended()`.
+///
+/// - Drops stale `EndOfTrack` events while a newly dispatched `spirc` track list is still
+///   activating (`expected_spirc_track_id.is_some()`), or when `track_id` does not match
+///   `queue.current`.
+/// - Leaves `RepeatMode::Context` to advance gaplessly inside the loaded `spirc` window until
+///   `spirc_loaded_remaining <= 1` wraps the full context cleanly.
+fn should_handle_native_end_of_track(
+    track_id: &str,
+    expected_spirc_track_id: Option<&str>,
+    queue_current_id: Option<&str>,
+    spirc_queue_dirty: bool,
+    spirc_loaded_remaining: usize,
+    repeat: RepeatMode,
+) -> bool {
+    if expected_spirc_track_id.is_some() {
+        return false;
+    }
+    if !track_id.is_empty() && queue_current_id != Some(track_id) {
+        return false;
+    }
+    spirc_queue_dirty || spirc_loaded_remaining <= 1 || repeat == RepeatMode::Track
+}
+
+/// Clears `active_pagination_uri` and `pending_play_collection` when a non-first-page
+/// pagination error terminates the background paginator for the active generation.
+fn apply_collection_pagination_ended(
+    uri: &str,
+    req_gen: u64,
+    current_gen: u64,
+    active_pagination_uri: &mut Option<String>,
+    pending_play_collection: &mut Option<(String, bool)>,
+) -> bool {
+    if req_gen != current_gen {
+        return false;
+    }
+    if active_pagination_uri.as_deref() == Some(uri) {
+        *active_pagination_uri = None;
+    }
+    if pending_play_collection.as_ref().map(|(u, _)| u.as_str()) == Some(uri) {
+        *pending_play_collection = None;
+    }
+    true
+}
+
+/// Clamps Library focus after mutating `ui.liked_tracks` and mirrors changes into
+/// `ui.collection_detail` when Liked Songs is currently open as a CollectionDetail view.
+fn sync_liked_tracks_ui_views(ui: &mut UiState) {
+    ui.clamp_library_focus();
+    if ui.collection_detail.uri == "spotify:collection:tracks" {
+        ui.collection_total = ui.liked_tracks.len();
+        ui.set_collection_tracks("spotify:collection:tracks", ui.liked_tracks.clone());
+    }
+}
+
 fn should_route_to_native_player(
     native_player: &Option<NativePlayerHandle>,
     native_connected: bool,
@@ -1876,39 +2178,61 @@ fn should_route_to_native_player(
     }
 }
 
-/// Computes the optimal `SDL_WaitEventTimeout` sleep interval (ms) so the TV CPU
-/// sleeps cleanly when idle while still waking immediately on any remote key press
-/// and pacing active animations at 60 Hz.
+/// Computes the exact deadline-based `SDL_WaitEventTimeout` sleep interval (ms).
+/// Because worker results and decoded textures wake the SDL loop immediately via
+/// `spotirust_webos::wake_event_loop()`, idle and background states sleep up to
+/// `IDLE_WAIT_MAX_MS` (5 s) / `BACKGROUND_WAIT_MAX_MS` (30 s) clamped only by the
+/// earliest scheduled deadline (animation frame, 250 ms progress bucket, search
+/// debounce, Web API poll, toast expiry, or rate-limit expiry).
+#[allow(clippy::too_many_arguments)]
 fn compute_wait_timeout_ms(
     is_animating: bool,
     more_textures_pending: bool,
-    has_inflight_bg_work: bool,
     backgrounded: bool,
     is_playing: bool,
+    has_track: bool,
     screen: ScreenId,
+    progress_ms: u32,
+    search_debounce_remaining_ms: Option<u64>,
+    next_poll_ms: Option<u64>,
     status_expires_ms: u64,
     rate_limit_until_ms: u64,
     now_ms: u64,
     frame_elapsed_ms: u64,
 ) -> i32 {
+    if backgrounded {
+        let mut wait_ms = BACKGROUND_WAIT_MAX_MS;
+        if let Some(poll_ms) = next_poll_ms {
+            wait_ms = wait_ms.min(poll_ms.max(16));
+        }
+        return wait_ms.saturating_sub(frame_elapsed_ms).max(1) as i32;
+    }
     if is_animating || more_textures_pending {
         return 16u64.saturating_sub(frame_elapsed_ms).max(1) as i32;
     }
-    if backgrounded {
-        return 250;
-    }
-    if is_playing && matches!(screen, ScreenId::Lyrics | ScreenId::NowPlaying) {
+    if is_playing && has_track && matches!(screen, ScreenId::Lyrics | ScreenId::NowPlaying) {
         return 16u64.saturating_sub(frame_elapsed_ms).max(1) as i32;
     }
-    let mut wait_ms: u64 = if is_playing { 100 } else { 150 };
-    if has_inflight_bg_work {
-        wait_ms = wait_ms.min(50);
+    let mut wait_ms: u64 = if matches!(screen, ScreenId::Login | ScreenId::Devices) {
+        MDNS_POLL_INTERVAL_MS
+    } else {
+        IDLE_WAIT_MAX_MS
+    };
+    if is_playing && has_track && screen.has_left_rail() {
+        let next_bucket_ms = (250 - (progress_ms % 250)) as u64;
+        wait_ms = wait_ms.min(next_bucket_ms.max(16));
+    }
+    if let Some(debounce_ms) = search_debounce_remaining_ms {
+        wait_ms = wait_ms.min(debounce_ms.max(1));
+    }
+    if let Some(poll_ms) = next_poll_ms {
+        wait_ms = wait_ms.min(poll_ms.max(16));
     }
     if status_expires_ms > now_ms {
-        wait_ms = wait_ms.min(status_expires_ms - now_ms).max(16);
+        wait_ms = wait_ms.min((status_expires_ms - now_ms).max(16));
     }
     if rate_limit_until_ms > now_ms {
-        wait_ms = wait_ms.min(rate_limit_until_ms - now_ms).max(16);
+        wait_ms = wait_ms.min((rate_limit_until_ms - now_ms).max(16));
     }
     wait_ms.saturating_sub(frame_elapsed_ms).max(1) as i32
 }
@@ -1961,6 +2285,9 @@ pub fn run_tv_app() -> Result<()> {
     let _ = mdns.announce_once();
     let mut zeroconf =
         ZeroconfServer::start(zc_cfg, Ipv4Addr::UNSPECIFIED, config.client_id.clone()).ok();
+    if let Some(ref zc) = zeroconf {
+        zc.set_event_callback(|_| spotirust_webos::wake_event_loop());
+    }
 
     let jam_mgr = Arc::new(Mutex::new(JamManager::new()));
     let mut jam_http =
@@ -1977,6 +2304,7 @@ pub fn run_tv_app() -> Result<()> {
         match TvPairingServer::start(8989, initial_cid) {
             Ok((srv, rx)) => {
                 srv.set_log_provider(Arc::new(tv_log::recent_lines));
+                srv.set_waker(Arc::new(spotirust_webos::wake_event_loop));
                 tv_log::log_line(
                     "BOOT",
                     &format!("Local web diagnostics & setup: http://{}:8989/", lan_ip),
@@ -1995,8 +2323,16 @@ pub fn run_tv_app() -> Result<()> {
 
     let mut ui = UiState::new();
     ui.crossfade_secs = config.crossfade_secs;
+    ui.ui_lang = config.language;
     let mut liked_track_ids: HashSet<String> = HashSet::new();
-    let mut active_queue_tracks: Vec<Track> = Vec::new();
+    let mut spirc_queue_dirty = false;
+    let mut expected_spirc_track_id: Option<String> = None;
+    let mut spirc_loaded_remaining: usize = 0;
+    let mut active_pagination_uri: Option<String> = None;
+    let mut pending_play_collection: Option<(String, bool)> = None;
+    let mut pending_autoplay_radio = false;
+    let mut last_radio_seed = String::new();
+    let mut liked_songs_fully_paginated = false;
     let mut accent_cache: HashMap<u64, [u8; 3]> = HashMap::new();
     if let Some(ref jh) = jam_http {
         let jam_port = jh.local_addr().port();
@@ -2063,11 +2399,15 @@ pub fn run_tv_app() -> Result<()> {
     let running = Arc::new(AtomicBool::new(true));
     let mut last_frame = Instant::now();
     let mut last_lyric_track_id = String::new();
+    let mut last_cover_tid: u64 = 0;
     let mut pending_event: Option<PlatformEvent> = None;
+    let mut pending_search: Option<(String, u64, Instant)> = None;
+    let mut pairing_restart_rx = None;
     let mut muted = false;
     let mut pre_mute_volume: u8 = config.last_volume.max(10);
     let mut last_playback_poll_ms: u64 = now_ms();
     let mut last_polled_progress_ms: u32 = 0;
+    let mut last_mdns_poll_ms: u64 = now_ms();
     let mut last_mdns_announce_ms: u64 = now_ms();
     let mut dirty = true;
     let mut backgrounded = false;
@@ -2104,17 +2444,37 @@ pub fn run_tv_app() -> Result<()> {
                     scheduler.set_backgrounded(false);
                 }
                 _ => {
-                    ui_actions.clear();
                     if ui.handle_event_into(ev, &mut ui_actions) {
                         dirty = true;
                     }
-                    let mut radio_fetch_dispatched = false;
+                    let mut radio_fetch_sent_this_batch = false;
                     for action in ui_actions.drain(..) {
                         match action {
                             UiAction::Navigate(screen) => {
                                 tv_log::log_line("ACTION", &format!("Navigate -> {:?}", screen));
-                                ui.navigate(screen);
-                                if !(screen == ScreenId::Radio && radio_fetch_dispatched) {
+                                if ui.screen != screen {
+                                    ui.navigate(screen);
+                                }
+                                // Keep background pagination alive if it is populating the actively
+                                // playing queue context or a pending collection playback request.
+                                if screen != ScreenId::CollectionDetail {
+                                    let keep_active_pagination = active_pagination_uri
+                                        .as_deref()
+                                        .map(|active_uri| {
+                                            queue.context.as_ref().map(|c| c.uri.as_str())
+                                                == Some(active_uri)
+                                                || pending_play_collection
+                                                    .as_ref()
+                                                    .map(|(u, _)| u.as_str())
+                                                    == Some(active_uri)
+                                        })
+                                        .unwrap_or(false);
+                                    if !keep_active_pagination {
+                                        worker.cancel_collection_fetch();
+                                        active_pagination_uri = None;
+                                    }
+                                }
+                                if !(screen == ScreenId::Radio && radio_fetch_sent_this_batch) {
                                     dispatch_navigate_lazy_fetch(screen, &ui, &worker);
                                 }
                             }
@@ -2130,27 +2490,37 @@ pub fn run_tv_app() -> Result<()> {
                                     &format!("OpenCollection uri={} title={}", uri, title),
                                 );
                                 enqueue_artwork_url(&surface, &img_pool, &image_url);
-                                ui.open_collection(
-                                    uri.clone(),
-                                    title,
-                                    subtitle,
-                                    image_url,
-                                    kind,
-                                );
-                                if uri == "spotify:collection:tracks" && !ui.liked_tracks.is_empty()
+                                // `handle_event_into` already opened CollectionDetail and seeded Liked Songs;
+                                // only populate here if an external action triggered OpenCollection directly.
+                                if ui.screen != ScreenId::CollectionDetail
+                                    || ui.collection_detail.uri != uri
                                 {
-                                    let liked_snapshot = ui.liked_tracks.clone();
-                                    for tr in &liked_snapshot {
+                                    ui.open_collection(
+                                        uri.clone(),
+                                        title,
+                                        subtitle,
+                                        image_url,
+                                        kind,
+                                    );
+                                    if uri == "spotify:collection:tracks"
+                                        && !ui.liked_tracks.is_empty()
+                                    {
+                                        ui.set_collection_tracks(
+                                            "spotify:collection:tracks",
+                                            ui.liked_tracks.clone(),
+                                        );
+                                    }
+                                }
+                                if uri == "spotify:collection:tracks" {
+                                    for tr in ui.collection_detail.tracks.iter().take(16) {
                                         if let Some(url) = tr.album.best_image_url() {
                                             enqueue_artwork_url(&surface, &img_pool, url);
                                         }
                                     }
-                                    ui.set_collection_tracks(
-                                        "spotify:collection:tracks",
-                                        liked_snapshot,
-                                    );
                                 }
-                                worker.send(WorkerCmd::FetchCollectionTracks { uri });
+                                let req_gen = worker.next_collection_gen();
+                                active_pagination_uri = Some(uri.clone());
+                                worker.send(WorkerCmd::FetchCollectionTracks { uri, req_gen });
                             }
                             UiAction::PlayCollectionShuffled(uri) => {
                                 tv_log::log_line(
@@ -2160,9 +2530,15 @@ pub fn run_tv_app() -> Result<()> {
                                         uri, native_connected
                                     ),
                                 );
+                                pending_autoplay_radio = false;
                                 let s = spotirust_core::i18n::strings(config.language);
                                 ui.playback.shuffle = true;
-                                queue.set_shuffle(true);
+                                queue.shuffle = true;
+                                let ctx_kind = if uri == "spotify:collection:tracks" {
+                                    ContentKind::LikedSongs
+                                } else {
+                                    ui.collection_detail.kind
+                                };
                                 let ctx_title = if uri == "spotify:collection:tracks" {
                                     s.library_liked_songs.to_string()
                                 } else if ui.collection_detail.uri == uri
@@ -2172,46 +2548,78 @@ pub fn run_tv_app() -> Result<()> {
                                 } else {
                                     String::new()
                                 };
+                                let ctx = spotirust_core::models::PlaybackContext {
+                                    uri: uri.clone(),
+                                    title: ctx_title.clone(),
+                                    kind: ctx_kind,
+                                };
                                 if !ctx_title.is_empty() {
-                                    ui.playback.context = Some(spotirust_core::models::PlaybackContext {
-                                        uri: uri.clone(),
-                                        title: ctx_title,
-                                        kind: ui.collection_detail.kind,
-                                    });
+                                    ui.playback.context = Some(ctx.clone());
                                 }
-                                let shuffled_tracks = collect_collection_tracks(&ui, &uri, true, t_ms);
-                                if !shuffled_tracks.is_empty() {
-                                    active_queue_tracks = shuffled_tracks;
-                                    ui.queue_up_next = active_queue_tracks.iter().skip(1).take(20).cloned().collect();
-                                    if let Some(next_tr) = ui.queue_up_next.first() {
-                                        if let Some(url) = next_tr.album.best_image_url() {
-                                            enqueue_artwork_url(&surface, &img_pool, url);
-                                        }
+                                let tracks = collect_collection_tracks(&ui, &uri, false, 0);
+                                if !tracks.is_empty() {
+                                    pending_play_collection = None;
+                                    let start_idx = queue.pick_random_index(tracks.len(), t_ms);
+                                    if let Some(chosen) = queue.start_context(ctx, tracks, start_idx) {
+                                        ui.playback.track = Some(chosen);
+                                        ui.sync_progress(0, true);
                                     }
-                                    let uris: Vec<String> = active_queue_tracks
-                                        .iter()
-                                        .take(200)
-                                        .map(|t| t.uri.clone())
-                                        .collect();
-                                    if should_route_to_native_player(&native_player, native_connected, &ui) {
+                                    sync_ui_queue_from_smart_queue(
+                                        &mut ui,
+                                        &queue,
+                                        &surface,
+                                        &img_pool,
+                                    );
+                                    if should_route_to_native_player(
+                                        &native_player,
+                                        native_connected,
+                                        &ui,
+                                    ) {
                                         if let Some(ref np) = native_player {
-                                            np.send(NativeCmd::SetShuffle(false));
-                                            np.send(NativeCmd::PlayTrackList(uris));
-                                            ui.playback.is_playing = true;
+                                            if dispatch_spirc_queue_window(
+                                                np,
+                                                &queue,
+                                                &mut expected_spirc_track_id,
+                                                &mut spirc_loaded_remaining,
+                                                &mut spirc_queue_dirty,
+                                            ) {
+                                                ui.playback.is_playing = true;
+                                            }
                                         }
                                     } else {
-                                        worker.send(WorkerCmd::PlayUris(uris));
+                                        worker.send(WorkerCmd::PlayUris(
+                                            queue.playback_uris_from_current(200),
+                                        ));
                                     }
-                                } else if uri == "spotify:collection:tracks" {
-                                    ui.set_status(s.status_no_liked_yet, t_ms, 2_500);
-                                } else if should_route_to_native_player(&native_player, native_connected, &ui) {
-                                    if let Some(ref np) = native_player {
-                                        np.send(NativeCmd::SetShuffle(true));
-                                        np.send(NativeCmd::PlayUri(uri));
-                                        ui.playback.is_playing = true;
+                                    // Kick off non-blocking background pagination if more tracks remain
+                                    // and this URI is not already being paginated.
+                                    let needs_more_pages = (uri == "spotify:collection:tracks"
+                                        && !liked_songs_fully_paginated)
+                                        || (ui.collection_detail.uri == uri
+                                            && ui.collection_total
+                                                > ui.collection_detail.tracks.len());
+                                    if needs_more_pages
+                                        && active_pagination_uri.as_deref() != Some(uri.as_str())
+                                    {
+                                        let req_gen = worker.next_collection_gen();
+                                        active_pagination_uri = Some(uri.clone());
+                                        worker.send(WorkerCmd::FetchCollectionTracks {
+                                            uri,
+                                            req_gen,
+                                        });
                                     }
                                 } else {
-                                    worker.send(WorkerCmd::PlayCollectionShuffled(uri));
+                                    // Collection tracks not yet loaded: start non-blocking pagination
+                                    // (unless already in flight) and launch shuffled playback on page 1.
+                                    pending_play_collection = Some((uri.clone(), true));
+                                    if active_pagination_uri.as_deref() != Some(uri.as_str()) {
+                                        let req_gen = worker.next_collection_gen();
+                                        active_pagination_uri = Some(uri.clone());
+                                        worker.send(WorkerCmd::FetchCollectionTracks {
+                                            uri,
+                                            req_gen,
+                                        });
+                                    }
                                 }
                                 scheduler.on_user_command(frame_start);
                             }
@@ -2256,18 +2664,37 @@ pub fn run_tv_app() -> Result<()> {
                                     "ACTION",
                                     &format!("NextTrack native_connected={}", native_connected),
                                 );
-                                if let SkipOutcome::Play(next) = queue.skip_next() {
+                                let had_manual_queue = !queue.playing_next.is_empty();
+                                let outcome = queue.skip_next();
+                                if let SkipOutcome::Play(ref next) = outcome {
                                     ui.playback.track = Some(next.clone());
-                                    ui.playback.progress_ms = 0;
+                                    ui.sync_progress(0, true);
                                     let _ = audio.load_track(&next.uri, next.duration_ms, t_ms);
                                 }
+                                sync_ui_queue_from_smart_queue(&mut ui, &queue, &surface, &img_pool);
                                 if should_route_to_native_player(
                                     &native_player,
                                     native_connected,
                                     &ui,
                                 ) {
                                     if let Some(ref np) = native_player {
-                                        np.send(NativeCmd::Next);
+                                        if spirc_queue_dirty
+                                            || had_manual_queue
+                                            || queue.total_upcoming() > 0
+                                            || matches!(outcome, SkipOutcome::Play(_))
+                                        {
+                                            if !dispatch_spirc_queue_window(
+                                                np,
+                                                &queue,
+                                                &mut expected_spirc_track_id,
+                                                &mut spirc_loaded_remaining,
+                                                &mut spirc_queue_dirty,
+                                            ) {
+                                                np.send(NativeCmd::Next);
+                                            }
+                                        } else {
+                                            np.send(NativeCmd::Next);
+                                        }
                                     }
                                 } else {
                                     worker.send(WorkerCmd::NextTrack);
@@ -2277,23 +2704,76 @@ pub fn run_tv_app() -> Result<()> {
                             UiAction::PrevTrack => {
                                 tv_log::log_line(
                                     "ACTION",
-                                    &format!("PrevTrack native_connected={}", native_connected),
+                                    &format!(
+                                        "PrevTrack progress_ms={} native_connected={}",
+                                        ui.playback.progress_ms, native_connected
+                                    ),
                                 );
-                                if let Some(prev) = queue.skip_previous() {
+                                // Standard Spotify behavior: >3s into a track rewinds to 0 without
+                                // popping queue history; <=3s jumps to previous track (or seeks 0 if none).
+                                if ui.playback.progress_ms > 3_000 {
+                                    ui.sync_progress(0, true);
+                                    last_playback_poll_ms = t_ms;
+                                    last_polled_progress_ms = 0;
+                                    if should_route_to_native_player(
+                                        &native_player,
+                                        native_connected,
+                                        &ui,
+                                    ) {
+                                        if let Some(ref np) = native_player {
+                                            np.send(NativeCmd::SeekMs(0));
+                                        }
+                                    } else {
+                                        let _ = audio.seek_ms(0, t_ms);
+                                        worker.send(WorkerCmd::SeekMs(0));
+                                    }
+                                } else if let Some(prev) = queue.skip_previous() {
                                     ui.playback.track = Some(prev.clone());
-                                    ui.playback.progress_ms = 0;
+                                    ui.sync_progress(0, true);
+                                    last_playback_poll_ms = t_ms;
+                                    last_polled_progress_ms = 0;
                                     let _ = audio.load_track(&prev.uri, prev.duration_ms, t_ms);
-                                }
-                                if should_route_to_native_player(
-                                    &native_player,
-                                    native_connected,
-                                    &ui,
-                                ) {
-                                    if let Some(ref np) = native_player {
-                                        np.send(NativeCmd::Prev);
+                                    sync_ui_queue_from_smart_queue(
+                                        &mut ui,
+                                        &queue,
+                                        &surface,
+                                        &img_pool,
+                                    );
+                                    if should_route_to_native_player(
+                                        &native_player,
+                                        native_connected,
+                                        &ui,
+                                    ) {
+                                        if let Some(ref np) = native_player {
+                                            if !dispatch_spirc_queue_window(
+                                                np,
+                                                &queue,
+                                                &mut expected_spirc_track_id,
+                                                &mut spirc_loaded_remaining,
+                                                &mut spirc_queue_dirty,
+                                            ) {
+                                                np.send(NativeCmd::Prev);
+                                            }
+                                        }
+                                    } else {
+                                        worker.send(WorkerCmd::PrevTrack);
                                     }
                                 } else {
-                                    worker.send(WorkerCmd::PrevTrack);
+                                    ui.sync_progress(0, true);
+                                    last_playback_poll_ms = t_ms;
+                                    last_polled_progress_ms = 0;
+                                    if should_route_to_native_player(
+                                        &native_player,
+                                        native_connected,
+                                        &ui,
+                                    ) {
+                                        if let Some(ref np) = native_player {
+                                            np.send(NativeCmd::SeekMs(0));
+                                        }
+                                    } else {
+                                        let _ = audio.seek_ms(0, t_ms);
+                                        worker.send(WorkerCmd::PrevTrack);
+                                    }
                                 }
                                 scheduler.on_user_command(frame_start);
                             }
@@ -2378,16 +2858,18 @@ pub fn run_tv_app() -> Result<()> {
                                 // `ui.handle_event` already toggled `ui.playback.shuffle`.
                                 let next_shuffle = ui.playback.shuffle;
                                 queue.set_shuffle(next_shuffle);
+                                sync_ui_queue_from_smart_queue(&mut ui, &queue, &surface, &img_pool);
                                 if should_route_to_native_player(
                                     &native_player,
                                     native_connected,
                                     &ui,
                                 ) {
-                                    if let Some(ref np) = native_player {
-                                        np.send(NativeCmd::SetShuffle(next_shuffle));
-                                    }
+                                    // Keep current track playing uninterrupted; defer syncing the
+                                    // reordered SmartQueue to spirc until next skip or EndOfTrack.
+                                    spirc_queue_dirty = true;
                                 } else {
                                     worker.send(WorkerCmd::SetShuffle(next_shuffle));
+                                    worker.send(WorkerCmd::FetchQueue);
                                 }
                                 scheduler.on_user_command(frame_start);
                             }
@@ -2400,8 +2882,10 @@ pub fn run_tv_app() -> Result<()> {
                                     native_connected,
                                     &ui,
                                 ) {
+                                    // Keep spirc at RepeatMode::Off so SmartQueue handles
+                                    // RepeatMode::Track and full-list RepeatMode::Context via EndOfTrack.
                                     if let Some(ref np) = native_player {
-                                        np.send(NativeCmd::SetRepeat(next_repeat));
+                                        np.send(NativeCmd::SetRepeat(RepeatMode::Off));
                                     }
                                 } else {
                                     worker.send(WorkerCmd::SetRepeat(next_repeat));
@@ -2410,15 +2894,19 @@ pub fn run_tv_app() -> Result<()> {
                             }
                             UiAction::ToggleLike => {
                                 // `ui.handle_event` already toggled `tr.liked`.
-                                if let Some(ref tr) = ui.playback.track {
+                                if let Some(tr) = ui.playback.track.clone() {
                                     if tr.liked {
                                         liked_track_ids.insert(tr.id.clone());
+                                        if !ui.liked_tracks.iter().any(|lt| lt.id == tr.id) {
+                                            ui.liked_tracks.insert(0, tr.clone());
+                                        }
                                     } else {
                                         liked_track_ids.remove(&tr.id);
                                         ui.liked_tracks.retain(|lt| lt.id != tr.id);
                                     }
+                                    sync_liked_tracks_ui_views(&mut ui);
                                     worker.send(WorkerCmd::ToggleLike {
-                                        track_id: tr.id.clone(),
+                                        track_id: tr.id,
                                         liked: tr.liked,
                                     });
                                 }
@@ -2431,6 +2919,7 @@ pub fn run_tv_app() -> Result<()> {
                                         uri, native_connected
                                     ),
                                 );
+                                pending_autoplay_radio = false;
                                 let s = spotirust_core::i18n::strings(config.language);
                                 let in_liked = uri == "spotify:collection:tracks"
                                     || (ui.screen == ScreenId::CollectionDetail
@@ -2438,23 +2927,23 @@ pub fn run_tv_app() -> Result<()> {
                                     || (ui.screen == ScreenId::Library
                                         && ui.library_tab == spotirust_ui::LibraryTab::LikedSongs);
 
-                                // Record accurate PLAYING FROM context (Item 6)
-                                if in_liked {
-                                    ui.playback.context = Some(spotirust_core::models::PlaybackContext {
+                                // Record accurate PLAYING FROM context
+                                let ctx_opt = if in_liked {
+                                    Some(spotirust_core::models::PlaybackContext {
                                         uri: "spotify:collection:tracks".into(),
                                         title: s.library_liked_songs.into(),
                                         kind: ContentKind::LikedSongs,
-                                    });
+                                    })
                                 } else if ui.screen == ScreenId::CollectionDetail
                                     && !ui.collection_detail.title.is_empty()
                                 {
-                                    ui.playback.context = Some(spotirust_core::models::PlaybackContext {
+                                    Some(spotirust_core::models::PlaybackContext {
                                         uri: ui.collection_detail.uri.clone(),
                                         title: ui.collection_detail.title.clone(),
                                         kind: ui.collection_detail.kind,
-                                    });
+                                    })
                                 } else if ui.screen == ScreenId::Radio {
-                                    ui.playback.context = Some(spotirust_core::models::PlaybackContext {
+                                    Some(spotirust_core::models::PlaybackContext {
                                         uri: uri.clone(),
                                         title: if ui.radio.title.is_empty() {
                                             s.nav_radio.into()
@@ -2462,121 +2951,235 @@ pub fn run_tv_app() -> Result<()> {
                                             ui.radio.title.clone()
                                         },
                                         kind: ContentKind::Playlist,
-                                    });
+                                    })
                                 } else if ui.screen == ScreenId::Search {
-                                    ui.playback.context = Some(spotirust_core::models::PlaybackContext {
+                                    Some(spotirust_core::models::PlaybackContext {
                                         uri: uri.clone(),
                                         title: s.nav_search.into(),
                                         kind: ContentKind::Track,
-                                    });
+                                    })
+                                } else {
+                                    None
+                                };
+                                if let Some(ref ctx) = ctx_opt {
+                                    ui.playback.context = Some(ctx.clone());
                                 }
 
-                                // Seed active_queue_tracks for reliable live UP NEXT (Item 11)
-                                if in_liked {
-                                    let mut tracks = collect_collection_tracks(&ui, "spotify:collection:tracks", false, 0);
-                                    if uri.starts_with("spotify:track:") {
-                                        if let Some(pos) = tracks.iter().position(|t| t.uri == uri) {
-                                            tracks.rotate_left(pos);
-                                        }
-                                    }
-                                    if !tracks.is_empty() {
-                                        active_queue_tracks = tracks;
-                                        ui.queue_up_next = active_queue_tracks.iter().skip(1).take(20).cloned().collect();
-                                    }
+                                // Seed SmartQueue (single source of truth) from all currently known tracks
+                                let context_tracks = if in_liked {
+                                    collect_collection_tracks(
+                                        &ui,
+                                        "spotify:collection:tracks",
+                                        false,
+                                        0,
+                                    )
                                 } else if ui.screen == ScreenId::CollectionDetail
                                     && !ui.collection_detail.tracks.is_empty()
                                 {
-                                    let mut tracks = collect_collection_tracks(&ui, &ui.collection_detail.uri, false, 0);
-                                    if uri.starts_with("spotify:track:") {
-                                        if let Some(pos) = tracks.iter().position(|t| t.uri == uri) {
-                                            tracks.rotate_left(pos);
-                                        }
-                                    }
-                                    if !tracks.is_empty() {
-                                        active_queue_tracks = tracks;
-                                        ui.queue_up_next = active_queue_tracks.iter().skip(1).take(20).cloned().collect();
-                                    }
-                                } else if ui.screen == ScreenId::Radio && !ui.radio.tracks.is_empty() {
-                                    let mut tracks = ui.radio.tracks.clone();
-                                    if uri.starts_with("spotify:track:") {
-                                        if let Some(pos) = tracks.iter().position(|t| t.uri == uri) {
-                                            tracks.rotate_left(pos);
-                                        }
-                                    }
-                                    active_queue_tracks = tracks;
-                                    ui.queue_up_next = active_queue_tracks.iter().skip(1).take(20).cloned().collect();
-                                }
-                                if let Some(next_tr) = ui.queue_up_next.first() {
-                                    if let Some(url) = next_tr.album.best_image_url() {
-                                        enqueue_artwork_url(&surface, &img_pool, url);
-                                    }
-                                }
-
-                                if uri == "spotify:collection:tracks" {
-                                    let uris: Vec<String> = active_queue_tracks
+                                    collect_collection_tracks(
+                                        &ui,
+                                        &ui.collection_detail.uri,
+                                        false,
+                                        0,
+                                    )
+                                } else if ui.screen == ScreenId::Radio && !ui.radio.tracks.is_empty()
+                                {
+                                    ui.radio
+                                        .tracks
                                         .iter()
-                                        .take(200)
-                                        .map(|t| t.uri.clone())
-                                        .collect();
-                                    if uris.is_empty() {
-                                        ui.set_status(s.status_no_liked_yet, t_ms, 2_500);
-                                    } else if should_route_to_native_player(
+                                        .filter(|tr| {
+                                            tr.is_playable && tr.uri.starts_with("spotify:track:")
+                                        })
+                                        .cloned()
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+
+                                if !context_tracks.is_empty() {
+                                    pending_play_collection = None;
+                                    let start_idx = if uri.starts_with("spotify:track:") {
+                                        context_tracks
+                                            .iter()
+                                            .position(|t| t.uri == uri)
+                                            .unwrap_or(0)
+                                    } else if ui.playback.shuffle {
+                                        queue.pick_random_index(context_tracks.len(), t_ms)
+                                    } else {
+                                        0
+                                    };
+                                    queue.shuffle = ui.playback.shuffle;
+                                    let ctx = ctx_opt.unwrap_or(spotirust_core::models::PlaybackContext {
+                                        uri: uri.clone(),
+                                        title: String::new(),
+                                        kind: ContentKind::Playlist,
+                                    });
+                                    let paginate_uri = ctx.uri.clone();
+                                    if let Some(chosen) =
+                                        queue.start_context(ctx, context_tracks, start_idx)
+                                    {
+                                        ui.playback.track = Some(chosen);
+                                        ui.sync_progress(0, true);
+                                    }
+                                    sync_ui_queue_from_smart_queue(
+                                        &mut ui,
+                                        &queue,
+                                        &surface,
+                                        &img_pool,
+                                    );
+                                    if should_route_to_native_player(
                                         &native_player,
                                         native_connected,
                                         &ui,
                                     ) {
                                         if let Some(ref np) = native_player {
-                                            np.send(NativeCmd::PlayTrackList(uris));
+                                            if dispatch_spirc_queue_window(
+                                                np,
+                                                &queue,
+                                                &mut expected_spirc_track_id,
+                                                &mut spirc_loaded_remaining,
+                                                &mut spirc_queue_dirty,
+                                            ) {
+                                                ui.playback.is_playing = true;
+                                            }
+                                        }
+                                    } else {
+                                        worker.send(WorkerCmd::PlayUris(
+                                            queue.playback_uris_from_current(200),
+                                        ));
+                                    }
+                                    // Trigger non-blocking background pagination if more tracks exist
+                                    // and this URI is not already being paginated.
+                                    let needs_more_pages = (in_liked
+                                        && !liked_songs_fully_paginated)
+                                        || (ui.screen == ScreenId::CollectionDetail
+                                            && ui.collection_detail.uri == paginate_uri
+                                            && ui.collection_total
+                                                > ui.collection_detail.tracks.len());
+                                    if needs_more_pages
+                                        && active_pagination_uri.as_deref()
+                                            != Some(paginate_uri.as_str())
+                                    {
+                                        let req_gen = worker.next_collection_gen();
+                                        active_pagination_uri = Some(paginate_uri.clone());
+                                        worker.send(WorkerCmd::FetchCollectionTracks {
+                                            uri: paginate_uri,
+                                            req_gen,
+                                        });
+                                    }
+                                } else if uri == "spotify:collection:tracks"
+                                    || uri.starts_with("spotify:playlist:")
+                                    || uri.starts_with("spotify:album:")
+                                {
+                                    // Unloaded playlist/album/Liked Songs: paginate non-blockingly and
+                                    // start playback via SmartQueue as soon as page 1 arrives.
+                                    pending_play_collection =
+                                        Some((uri.clone(), ui.playback.shuffle));
+                                    if active_pagination_uri.as_deref() != Some(uri.as_str()) {
+                                        let req_gen = worker.next_collection_gen();
+                                        active_pagination_uri = Some(uri.clone());
+                                        worker.send(WorkerCmd::FetchCollectionTracks {
+                                            uri,
+                                            req_gen,
+                                        });
+                                    }
+                                } else if uri.starts_with("spotify:track:") {
+                                    // Standalone track (Search/Home): start a clean single-track context
+                                    // so stale `next_up` from a previous playlist is cleared.
+                                    let tr = find_track_by_uri(&ui, &uri);
+                                    let single_ctx = ctx_opt.unwrap_or(
+                                        spotirust_core::models::PlaybackContext {
+                                            uri: uri.clone(),
+                                            title: tr.name.clone(),
+                                            kind: ContentKind::Track,
+                                        },
+                                    );
+                                    if let Some(chosen) =
+                                        queue.start_context(single_ctx, vec![tr], 0)
+                                    {
+                                        ui.playback.track = Some(chosen);
+                                        ui.sync_progress(0, true);
+                                    }
+                                    sync_ui_queue_from_smart_queue(
+                                        &mut ui,
+                                        &queue,
+                                        &surface,
+                                        &img_pool,
+                                    );
+                                    if should_route_to_native_player(
+                                        &native_player,
+                                        native_connected,
+                                        &ui,
+                                    ) {
+                                        if let Some(ref np) = native_player {
+                                            if dispatch_spirc_queue_window(
+                                                np,
+                                                &queue,
+                                                &mut expected_spirc_track_id,
+                                                &mut spirc_loaded_remaining,
+                                                &mut spirc_queue_dirty,
+                                            ) {
+                                                ui.playback.is_playing = true;
+                                            }
+                                        }
+                                    } else {
+                                        worker.send(WorkerCmd::PlayUri(uri));
+                                    }
+                                } else {
+                                    if should_route_to_native_player(
+                                        &native_player,
+                                        native_connected,
+                                        &ui,
+                                    ) {
+                                        if let Some(ref np) = native_player {
+                                            np.send(NativeCmd::PlayUri(uri));
+                                            expected_spirc_track_id = None;
+                                            spirc_loaded_remaining = 0;
+                                            spirc_queue_dirty = false;
                                             ui.playback.is_playing = true;
                                         }
                                     } else {
-                                        worker.send(WorkerCmd::PlayUris(uris));
+                                        worker.send(WorkerCmd::PlayUri(uri));
                                     }
-                                } else if should_route_to_native_player(
-                                    &native_player,
-                                    native_connected,
-                                    &ui,
-                                ) {
-                                    if let Some(ref np) = native_player {
-                                        if (in_liked || (ui.screen == ScreenId::CollectionDetail && uri.starts_with("spotify:track:")))
-                                            && !active_queue_tracks.is_empty()
-                                        {
-                                            let list: Vec<String> = active_queue_tracks
-                                                .iter()
-                                                .take(200)
-                                                .map(|t| t.uri.clone())
-                                                .collect();
-                                            np.send(NativeCmd::PlayTrackList(list));
-                                        } else {
-                                            np.send(NativeCmd::PlayUri(uri));
-                                        }
-                                        ui.playback.is_playing = true;
-                                    }
-                                } else {
-                                    worker.send(WorkerCmd::PlayUri(uri));
                                 }
                                 scheduler.on_user_command(frame_start);
                             }
                             UiAction::QueueUri(uri) => {
+                                // NEVER interrupt the currently playing track: append to SmartQueue's
+                                // manual FIFO `playing_next` tier and update UI immediately.
+                                let tr = find_track_by_uri(&ui, &uri);
+                                queue.add_to_queue(tr, t_ms);
+                                sync_ui_queue_from_smart_queue(&mut ui, &queue, &surface, &img_pool);
                                 if should_route_to_native_player(
                                     &native_player,
                                     native_connected,
                                     &ui,
                                 ) {
-                                    if let Some(ref np) = native_player {
-                                        np.send(NativeCmd::QueueUri(uri));
-                                    }
+                                    spirc_queue_dirty = true;
                                 } else {
                                     worker.send(WorkerCmd::QueueUri(uri));
                                 }
+                                scheduler.on_user_command(frame_start);
                             }
                             UiAction::StartRadio(uri) => {
+                                pending_autoplay_radio = false;
                                 ui.navigate(ScreenId::Radio);
-                                if !radio_fetch_dispatched {
-                                    radio_fetch_dispatched = true;
+                                let seed_track = if !uri.is_empty() {
+                                    Some(find_track_by_uri(&ui, &uri))
+                                } else {
+                                    ui.playback.track.clone()
+                                };
+                                let effective_seed = seed_track
+                                    .as_ref()
+                                    .map(|t| t.uri.clone())
+                                    .unwrap_or_else(|| uri.clone());
+                                if effective_seed != last_radio_seed || ui.radio.tracks.is_empty() {
+                                    last_radio_seed = effective_seed;
+                                    radio_fetch_sent_this_batch = true;
+                                    ui.radio.tracks.clear();
                                     worker.send(WorkerCmd::FetchRadio {
                                         seed_uri: uri,
-                                        fallback_track: ui.playback.track.clone(),
+                                        fallback_track: seed_track,
                                     });
                                 }
                             }
@@ -2676,39 +3279,59 @@ pub fn run_tv_app() -> Result<()> {
                                 generation: _,
                             } => {
                                 let ticket = ui.search_gen.current();
-                                worker.send(WorkerCmd::Search { query, ticket });
+                                let is_immediate = query.is_empty()
+                                    || pending_search
+                                        .as_ref()
+                                        .map(|(prev_q, _, _)| prev_q == &query)
+                                        .unwrap_or(false);
+                                if is_immediate {
+                                    pending_search = None;
+                                    worker.send(WorkerCmd::Search { query, ticket });
+                                } else {
+                                    pending_search = Some((
+                                        query,
+                                        ticket,
+                                        frame_start + Duration::from_millis(SEARCH_DEBOUNCE_MS),
+                                    ));
+                                }
                             }
                             UiAction::RefreshPairing => {
-                                if let Some(mut old_srv) = pairing_server.take() {
-                                    old_srv.stop();
-                                }
+                                let old_srv = pairing_server.take();
                                 pairing_rx = None;
                                 let initial_cid = if config.client_id.is_empty() {
                                     None
                                 } else {
-                                    Some(config.client_id.as_str())
+                                    Some(config.client_id.clone())
                                 };
-                                match TvPairingServer::start(8989, initial_cid) {
-                                    Ok((srv, rx)) => {
-                                        srv.set_log_provider(Arc::new(tv_log::recent_lines));
-                                        ui.login_pairing_url = srv.pairing_url(&lan_ip);
-                                        ui.login_auth_url = ui.login_pairing_url.clone();
-                                        ui.client_id_status =
-                                            "Pairing QR refreshed (PKCE Ready)".into();
-                                        pairing_server = Some(srv);
-                                        pairing_rx = Some(rx);
-                                    }
-                                    Err(e) => {
-                                        ui.client_id_status =
-                                            format!("Pairing server error: {}", e);
-                                    }
-                                }
+                                ui.client_id_status = "Refreshing pairing QR...".into();
+                                let (tx, rx) = mpsc::channel();
+                                pairing_restart_rx = Some(rx);
+                                let _ = thread::Builder::new()
+                                    .name("pairing-restart".into())
+                                    .spawn(move || {
+                                        if let Some(mut srv) = old_srv {
+                                            srv.stop();
+                                        }
+                                        let res = TvPairingServer::start(
+                                            8989,
+                                            initial_cid.as_deref(),
+                                        )
+                                        .map(|(srv, prx)| {
+                                            srv.set_log_provider(Arc::new(tv_log::recent_lines));
+                                            srv.set_waker(Arc::new(spotirust_webos::wake_event_loop));
+                                            (srv, prx)
+                                        })
+                                        .map_err(|e| e.to_string());
+                                        let _ = tx.send(res);
+                                        spotirust_webos::wake_event_loop();
+                                    });
                             }
                             UiAction::ToggleLanguage => {
                                 config.language = match config.language {
                                     Lang::En => Lang::Ru,
                                     Lang::Ru => Lang::En,
                                 };
+                                ui.ui_lang = config.language;
                                 worker.send(WorkerCmd::SaveConfig {
                                     path: config_path.clone(),
                                     config: Box::new(config.clone()),
@@ -2733,10 +3356,10 @@ pub fn run_tv_app() -> Result<()> {
                                 if let Some(np) = native_player.take() {
                                     np.send(NativeCmd::Shutdown);
                                 }
-                                let _ = std::fs::remove_file(config_dir.join("credentials.json"));
-                                let _ = std::fs::remove_file(
+                                worker.send(WorkerCmd::DeleteFiles(vec![
+                                    config_dir.join("credentials.json"),
                                     config_dir.join(crate::native_player::LIBRESPOT_AUTH_CACHE_FILE),
-                                );
+                                ]));
                                 native_connected = false;
                                 native_device_id = None;
                                 ui.connection_status = "Signed out".into();
@@ -2753,6 +3376,7 @@ pub fn run_tv_app() -> Result<()> {
                                     };
                                     if let Ok((srv, rx)) = TvPairingServer::start(8989, initial_cid) {
                                         srv.set_log_provider(Arc::new(tv_log::recent_lines));
+                                        srv.set_waker(Arc::new(spotirust_webos::wake_event_loop));
                                         ui.login_pairing_url = srv.pairing_url(&lan_ip);
                                         ui.login_auth_url = ui.login_pairing_url.clone();
                                         pairing_server = Some(srv);
@@ -2761,7 +3385,65 @@ pub fn run_tv_app() -> Result<()> {
                                 }
                                 ui.set_status("Signed out of Spotify", t_ms, 4_000);
                             }
+                            UiAction::JumpToQueueIndex(idx) => {
+                                tv_log::log_line(
+                                    "ACTION",
+                                    &format!(
+                                        "JumpToQueueIndex idx={} native_connected={}",
+                                        idx, native_connected
+                                    ),
+                                );
+                                if let Some(track) = queue.skip_to_queue_index(idx) {
+                                    ui.playback.track = Some(track.clone());
+                                    ui.sync_progress(0, true);
+                                    last_playback_poll_ms = t_ms;
+                                    last_polled_progress_ms = 0;
+                                    let _ = audio.load_track(&track.uri, track.duration_ms, t_ms);
+                                    sync_ui_queue_from_smart_queue(
+                                        &mut ui,
+                                        &queue,
+                                        &surface,
+                                        &img_pool,
+                                    );
+                                    if should_route_to_native_player(
+                                        &native_player,
+                                        native_connected,
+                                        &ui,
+                                    ) {
+                                        if let Some(ref np) = native_player {
+                                            if dispatch_spirc_queue_window(
+                                                np,
+                                                &queue,
+                                                &mut expected_spirc_track_id,
+                                                &mut spirc_loaded_remaining,
+                                                &mut spirc_queue_dirty,
+                                            ) {
+                                                ui.playback.is_playing = true;
+                                            }
+                                        }
+                                    } else {
+                                        worker.send(WorkerCmd::PlayUris(
+                                            queue.playback_uris_from_current(200),
+                                        ));
+                                    }
+                                    scheduler.on_user_command(frame_start);
+                                }
+                            }
                         }
+                    }
+                    // Auto-start non-blocking Liked Songs pagination whenever the user lands on
+                    // Library -> Liked Songs (via navigation or tab switch) and full list isn't loaded.
+                    if ui.screen == ScreenId::Library
+                        && ui.library_tab == spotirust_ui::LibraryTab::LikedSongs
+                        && !liked_songs_fully_paginated
+                        && active_pagination_uri.as_deref() != Some("spotify:collection:tracks")
+                    {
+                        let req_gen = worker.next_collection_gen();
+                        active_pagination_uri = Some("spotify:collection:tracks".to_string());
+                        worker.send(WorkerCmd::FetchCollectionTracks {
+                            uri: "spotify:collection:tracks".to_string(),
+                            req_gen,
+                        });
                     }
                 }
             }
@@ -2780,7 +3462,7 @@ pub fn run_tv_app() -> Result<()> {
                 }
             }
         }
-        if ui.playback.is_playing {
+        if ui.playback.is_playing && ui.playback.track.is_some() {
             let is_local_tv = ui
                 .playback
                 .device
@@ -2803,17 +3485,25 @@ pub fn run_tv_app() -> Result<()> {
                     dur,
                 );
             }
-            let bucket = ui.playback.progress_ms / 250;
-            if bucket != last_progress_bucket {
-                last_progress_bucket = bucket;
-                dirty = true;
+            // Only dirty rail screens (which draw the Top-Right Now-Playing Pill equalizer/bar)
+            // at 4 Hz; NowPlaying/Lyrics are driven smoothly by `tick_changed`, and Login has no bar.
+            if ui.screen.has_left_rail() {
+                let bucket = ui.playback.progress_ms / 250;
+                if bucket != last_progress_bucket {
+                    last_progress_bucket = bucket;
+                    dirty = true;
+                }
             }
         }
 
-        // 3. Request lyrics + artwork when active track changes
+        // 3. Request lyrics + artwork only when active track/cover changes (never per-frame)
         if let Some(ref tr) = ui.playback.track {
             if let Some(cover) = tr.album.best_image_url() {
-                enqueue_artwork_url(&surface, &img_pool, cover);
+                let cover_tid = fnv1a_64(cover.as_bytes());
+                if cover_tid != last_cover_tid {
+                    last_cover_tid = cover_tid;
+                    enqueue_artwork_url(&surface, &img_pool, cover);
+                }
             }
             if tr.id != last_lyric_track_id {
                 last_lyric_track_id = tr.id.clone();
@@ -2860,7 +3550,10 @@ pub fn run_tv_app() -> Result<()> {
                 }
             }
         }
-        let _ = mdns.poll_once();
+        if !backgrounded && t_ms.saturating_sub(last_mdns_poll_ms) >= MDNS_POLL_INTERVAL_MS {
+            let _ = mdns.poll_once();
+            last_mdns_poll_ms = t_ms;
+        }
         if t_ms.saturating_sub(last_mdns_announce_ms) >= 60_000 {
             let _ = mdns.announce_once();
             last_mdns_announce_ms = t_ms;
@@ -3028,6 +3721,20 @@ pub fn run_tv_app() -> Result<()> {
                         cover_url,
                         duration_ms,
                     } => {
+                        // Drop stale gapless TrackChanged events from an older spirc track list
+                        // while waiting for a newly dispatched SmartQueue window to activate.
+                        if let Some(ref exp) = expected_spirc_track_id {
+                            if !exp.is_empty() && track_id != *exp {
+                                continue;
+                            }
+                            expected_spirc_track_id = None;
+                        } else if !spirc_queue_dirty && queue.sync_native_track_changed(&track_id) {
+                            spirc_loaded_remaining = spirc_loaded_remaining.saturating_sub(1);
+                            if spirc_loaded_remaining <= 1 && !queue.display_tracks(1).is_empty() {
+                                spirc_queue_dirty = true;
+                            }
+                        }
+
                         if !cover_url.is_empty() {
                             enqueue_artwork_url(&surface, &img_pool, &cover_url);
                         }
@@ -3080,26 +3787,14 @@ pub fn run_tv_app() -> Result<()> {
                         ui.sync_progress(0, true);
                         last_playback_poll_ms = t_ms;
                         last_polled_progress_ms = 0;
-                        // Advance live UP NEXT queue (Item 11)
-                        if let Some(pos) = active_queue_tracks
-                            .iter()
-                            .position(|t| t.id == track_id || (!track_id.is_empty() && t.uri.ends_with(&track_id)))
-                        {
-                            ui.queue_up_next = active_queue_tracks
-                                .iter()
-                                .skip(pos + 1)
-                                .take(20)
-                                .cloned()
-                                .collect();
-                            if let Some(next_tr) = ui.queue_up_next.first() {
-                                if let Some(url) = next_tr.album.best_image_url() {
-                                    enqueue_artwork_url(&surface, &img_pool, url);
-                                }
-                            }
+                        if queue.current.is_some() {
+                            sync_ui_queue_from_smart_queue(&mut ui, &queue, &surface, &img_pool);
                         }
                         if !track_id.is_empty() {
                             worker.send(WorkerCmd::CheckTrackLiked(track_id.clone()));
-                            worker.send(WorkerCmd::FetchQueue);
+                            if queue.current.is_none() {
+                                worker.send(WorkerCmd::FetchQueue);
+                            }
                         }
                         if !track_id.is_empty() && track_id != last_lyric_track_id {
                             last_lyric_track_id = track_id.clone();
@@ -3127,6 +3822,61 @@ pub fn run_tv_app() -> Result<()> {
                     }
                     NativeEvent::Stopped => {
                         ui.playback.is_playing = false;
+                    }
+                    NativeEvent::EndOfTrack { track_id } => {
+                        if should_handle_native_end_of_track(
+                            &track_id,
+                            expected_spirc_track_id.as_deref(),
+                            queue.current.as_ref().map(|t| t.id.as_str()),
+                            spirc_queue_dirty,
+                            spirc_loaded_remaining,
+                            queue.repeat,
+                        ) {
+                            match queue.on_track_ended() {
+                                SkipOutcome::Play(next) => {
+                                    ui.playback.track = Some(next);
+                                    ui.sync_progress(0, true);
+                                    sync_ui_queue_from_smart_queue(
+                                        &mut ui,
+                                        &queue,
+                                        &surface,
+                                        &img_pool,
+                                    );
+                                    dispatch_spirc_queue_window(
+                                        np,
+                                        &queue,
+                                        &mut expected_spirc_track_id,
+                                        &mut spirc_loaded_remaining,
+                                        &mut spirc_queue_dirty,
+                                    );
+                                }
+                                SkipOutcome::ReplayCurrent(cur) => {
+                                    ui.playback.track = Some(cur);
+                                    ui.sync_progress(0, true);
+                                    dispatch_spirc_queue_window(
+                                        np,
+                                        &queue,
+                                        &mut expected_spirc_track_id,
+                                        &mut spirc_loaded_remaining,
+                                        &mut spirc_queue_dirty,
+                                    );
+                                }
+                                SkipOutcome::NeedAutoplay { seed } => {
+                                    spirc_queue_dirty = false;
+                                    if let Some(tr) = seed {
+                                        pending_autoplay_radio = true;
+                                        worker.send(WorkerCmd::FetchRadio {
+                                            seed_uri: tr.uri.clone(),
+                                            fallback_track: Some(tr),
+                                        });
+                                    }
+                                }
+                                SkipOutcome::EndOfQueue => {
+                                    spirc_queue_dirty = false;
+                                    ui.playback.is_playing = false;
+                                }
+                            }
+                        }
                     }
                     NativeEvent::VolumeChanged(vol) => {
                         ui.playback.volume_percent = vol;
@@ -3206,6 +3956,7 @@ pub fn run_tv_app() -> Result<()> {
                     albums,
                     artists,
                     shows,
+                    is_cached,
                 } => {
                     for tr in &liked {
                         if let Some(url) = tr.album.best_image_url() {
@@ -3232,11 +3983,36 @@ pub fn run_tv_app() -> Result<()> {
                             liked_track_ids.insert(tr.id.clone());
                         }
                     }
-                    ui.liked_tracks = liked;
-                    ui.playlists = playlists;
-                    ui.albums = albums;
-                    ui.artists = artists;
-                    ui.shows = shows;
+                    if !is_cached || !liked.is_empty() || ui.liked_tracks.is_empty() {
+                        ui.liked_tracks = liked;
+                        ui.clamp_library_focus();
+                    }
+                    if !is_cached || !playlists.is_empty() || ui.playlists.is_empty() {
+                        ui.playlists = playlists;
+                    }
+                    if !is_cached || !albums.is_empty() || ui.albums.is_empty() {
+                        ui.albums = albums;
+                    }
+                    if !is_cached || !artists.is_empty() || ui.artists.is_empty() {
+                        ui.artists = artists;
+                    }
+                    if !is_cached || !shows.is_empty() || ui.shows.is_empty() {
+                        ui.shows = shows;
+                    }
+                    // Kick off non-blocking Liked Songs pagination if not yet fully loaded
+                    // and no pagination for Liked Songs is already in flight.
+                    if !is_cached
+                        && !liked_songs_fully_paginated
+                        && ui.screen != ScreenId::CollectionDetail
+                        && active_pagination_uri.as_deref() != Some("spotify:collection:tracks")
+                    {
+                        let req_gen = worker.next_collection_gen();
+                        active_pagination_uri = Some("spotify:collection:tracks".to_string());
+                        worker.send(WorkerCmd::FetchCollectionTracks {
+                            uri: "spotify:collection:tracks".to_string(),
+                            req_gen,
+                        });
+                    }
                 }
                 WorkerEvent::QueueLoaded { current, next_up } => {
                     if let Some(ref cur) = current {
@@ -3249,22 +4025,36 @@ pub fn run_tv_app() -> Result<()> {
                             enqueue_artwork_url(&surface, &img_pool, url);
                         }
                     }
-                    if !next_up.is_empty() {
+                    // Never overwrite SmartQueue's authoritative UI queue with stale Web API data
+                    // while native playback is active.
+                    if !(should_route_to_native_player(&native_player, native_connected, &ui)
+                        && queue.current.is_some())
+                        && !next_up.is_empty()
+                    {
                         ui.queue_up_next = next_up;
                     }
                 }
                 WorkerEvent::CollectionTracksLoaded {
                     uri,
+                    req_gen,
                     tracks,
                     total,
                     append,
+                    has_more,
                 } => {
+                    // Drop stale pages from superseded/cancelled collection fetches on the UI thread.
+                    if req_gen != worker.current_collection_gen() {
+                        continue;
+                    }
+                    if !has_more && active_pagination_uri.as_deref() == Some(uri.as_str()) {
+                        active_pagination_uri = None;
+                    }
                     if !append {
                         enqueue_artwork_url(&surface, &img_pool, &ui.collection_detail.image_url);
-                    }
-                    for tr in tracks.iter().take(40) {
-                        if let Some(url) = tr.album.best_image_url() {
-                            enqueue_artwork_url(&surface, &img_pool, url);
+                        for tr in tracks.iter().take(16) {
+                            if let Some(url) = tr.album.best_image_url() {
+                                enqueue_artwork_url(&surface, &img_pool, url);
+                            }
                         }
                     }
                     if uri == "spotify:collection:tracks" {
@@ -3277,14 +4067,131 @@ pub fn run_tv_app() -> Result<()> {
                             ui.liked_tracks.extend(tracks.iter().cloned());
                         } else {
                             ui.liked_tracks = tracks.clone();
+                            ui.clamp_library_focus();
+                        }
+                        if !has_more {
+                            liked_songs_fully_paginated = true;
                         }
                     }
+
+                    // Merge newly paginated tracks (> page 1) directly into the active SmartQueue
+                    // so full-list sequential & shuffled playback immediately includes them.
+                    if append
+                        && !tracks.is_empty()
+                        && queue.context.as_ref().map(|c| c.uri.as_str()) == Some(uri.as_str())
+                    {
+                        let playable_more: Vec<Track> = tracks
+                            .iter()
+                            .filter(|tr| tr.is_playable && tr.uri.starts_with("spotify:track:"))
+                            .cloned()
+                            .collect();
+                        if queue.extend_context_tracks(playable_more, t_ms) > 0 {
+                            sync_ui_queue_from_smart_queue(&mut ui, &queue, &surface, &img_pool);
+                            if should_route_to_native_player(
+                                &native_player,
+                                native_connected,
+                                &ui,
+                            ) {
+                                spirc_queue_dirty = true;
+                            }
+                        }
+                    }
+
+                    // If a collection play was deferred waiting for page 1, start playback immediately.
+                    if pending_play_collection.as_ref().map(|(u, _)| u.as_str())
+                        == Some(uri.as_str())
+                    {
+                        let playable: Vec<Track> = tracks
+                            .iter()
+                            .filter(|tr| tr.is_playable && tr.uri.starts_with("spotify:track:"))
+                            .cloned()
+                            .collect();
+                        if !playable.is_empty() {
+                            let (_, shuffled) = pending_play_collection.take().unwrap();
+                            let s = spotirust_core::i18n::strings(config.language);
+                            ui.playback.shuffle = shuffled;
+                            queue.shuffle = shuffled;
+                            let ctx_kind = if uri == "spotify:collection:tracks" {
+                                ContentKind::LikedSongs
+                            } else if uri.starts_with("spotify:album:") {
+                                ContentKind::Album
+                            } else if uri.starts_with("spotify:playlist:") {
+                                ContentKind::Playlist
+                            } else {
+                                ui.collection_detail.kind
+                            };
+                            let ctx_title = if uri == "spotify:collection:tracks" {
+                                s.library_liked_songs.to_string()
+                            } else if ui.collection_detail.uri == uri
+                                && !ui.collection_detail.title.is_empty()
+                            {
+                                ui.collection_detail.title.clone()
+                            } else {
+                                String::new()
+                            };
+                            let ctx = spotirust_core::models::PlaybackContext {
+                                uri: uri.clone(),
+                                title: ctx_title.clone(),
+                                kind: ctx_kind,
+                            };
+                            if !ctx_title.is_empty() {
+                                ui.playback.context = Some(ctx.clone());
+                            }
+                            let start_idx = if shuffled {
+                                queue.pick_random_index(playable.len(), t_ms)
+                            } else {
+                                0
+                            };
+                            if let Some(chosen) = queue.start_context(ctx, playable, start_idx) {
+                                ui.playback.track = Some(chosen);
+                                ui.sync_progress(0, true);
+                            }
+                            sync_ui_queue_from_smart_queue(&mut ui, &queue, &surface, &img_pool);
+                            if should_route_to_native_player(
+                                &native_player,
+                                native_connected,
+                                &ui,
+                            ) {
+                                if let Some(ref np) = native_player {
+                                    if dispatch_spirc_queue_window(
+                                        np,
+                                        &queue,
+                                        &mut expected_spirc_track_id,
+                                        &mut spirc_loaded_remaining,
+                                        &mut spirc_queue_dirty,
+                                    ) {
+                                        ui.playback.is_playing = true;
+                                    }
+                                }
+                            } else {
+                                worker.send(WorkerCmd::PlayUris(
+                                    queue.playback_uris_from_current(200),
+                                ));
+                            }
+                        } else if !has_more {
+                            pending_play_collection = None;
+                        }
+                    }
+
                     if append {
                         ui.append_collection_tracks(&uri, tracks, total);
                     } else {
-                        ui.collection_total = total;
+                        if ui.collection_detail.uri == uri {
+                            ui.collection_total = total;
+                        }
                         ui.set_collection_tracks(&uri, tracks);
                     }
+                }
+                WorkerEvent::CollectionPaginationEnded { uri, req_gen } => {
+                    // Release lock-out on non-first-page pagination error without marking
+                    // Liked Songs as fully paginated so retries/resumes can succeed.
+                    apply_collection_pagination_ended(
+                        &uri,
+                        req_gen,
+                        worker.current_collection_gen(),
+                        &mut active_pagination_uri,
+                        &mut pending_play_collection,
+                    );
                 }
                 WorkerEvent::RadioLoaded(radio) => {
                     for tr in &radio.tracks {
@@ -3292,7 +4199,54 @@ pub fn run_tv_app() -> Result<()> {
                             enqueue_artwork_url(&surface, &img_pool, url);
                         }
                     }
+                    let playable_autoplay: Vec<Track> = if pending_autoplay_radio {
+                        radio
+                            .tracks
+                            .iter()
+                            .filter(|tr| tr.is_playable && tr.uri.starts_with("spotify:track:"))
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     ui.radio = radio;
+                    if pending_autoplay_radio {
+                        pending_autoplay_radio = false;
+                        if queue.append_autoplay_tracks(playable_autoplay) > 0 {
+                            if let SkipOutcome::Play(next) = queue.skip_next() {
+                                ui.playback.track = Some(next.clone());
+                                ui.sync_progress(0, true);
+                                let _ = audio.load_track(&next.uri, next.duration_ms, t_ms);
+                                sync_ui_queue_from_smart_queue(
+                                    &mut ui,
+                                    &queue,
+                                    &surface,
+                                    &img_pool,
+                                );
+                                if should_route_to_native_player(
+                                    &native_player,
+                                    native_connected,
+                                    &ui,
+                                ) {
+                                    if let Some(ref np) = native_player {
+                                        if dispatch_spirc_queue_window(
+                                            np,
+                                            &queue,
+                                            &mut expected_spirc_track_id,
+                                            &mut spirc_loaded_remaining,
+                                            &mut spirc_queue_dirty,
+                                        ) {
+                                            ui.playback.is_playing = true;
+                                        }
+                                    }
+                                } else {
+                                    worker.send(WorkerCmd::PlayUris(
+                                        queue.playback_uris_from_current(200),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
                 WorkerEvent::SearchLoaded { ticket, results } => {
                     if ticket == ui.search_gen.current() {
@@ -3329,8 +4283,7 @@ pub fn run_tv_app() -> Result<()> {
                         .unwrap_or("");
                     if track_id == cur_id {
                         if let Some(lyr) = lyrics {
-                            ui.lyrics = lyr;
-                            ui.lyrics_active_index = None;
+                            ui.set_lyrics(lyr);
                         } else {
                             ui.clear_lyrics();
                         }
@@ -3353,9 +4306,26 @@ pub fn run_tv_app() -> Result<()> {
                         let reverted = !liked;
                         if reverted {
                             liked_track_ids.insert(track_id.clone());
+                            if !ui.liked_tracks.iter().any(|lt| lt.id == track_id) {
+                                let restored = ui
+                                    .playback
+                                    .track
+                                    .as_ref()
+                                    .filter(|t| t.id == track_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        find_track_by_uri(
+                                            &ui,
+                                            &format!("spotify:track:{}", track_id),
+                                        )
+                                    });
+                                ui.liked_tracks.insert(0, restored);
+                            }
                         } else {
                             liked_track_ids.remove(&track_id);
+                            ui.liked_tracks.retain(|lt| lt.id != track_id);
                         }
+                        sync_liked_tracks_ui_views(&mut ui);
                         if let Some(ref mut tr) = ui.playback.track {
                             if tr.id == track_id {
                                 tr.liked = reverted;
@@ -3403,6 +4373,12 @@ pub fn run_tv_app() -> Result<()> {
                             {
                                 tr.liked = true;
                             }
+                        }
+                        if should_route_to_native_player(&native_player, native_connected, &ui)
+                            && queue.current.is_some()
+                        {
+                            state.shuffle = queue.shuffle;
+                            state.repeat = queue.repeat;
                         }
                         let polled_ms = state.progress_ms;
                         last_playback_poll_ms = t_ms;
@@ -3474,6 +4450,7 @@ pub fn run_tv_app() -> Result<()> {
                             };
                             if let Ok((srv, rx)) = TvPairingServer::start(8989, initial_cid) {
                                 srv.set_log_provider(Arc::new(tv_log::recent_lines));
+                                srv.set_waker(Arc::new(spotirust_webos::wake_event_loop));
                                 ui.login_pairing_url = srv.pairing_url(&lan_ip);
                                 ui.login_auth_url = ui.login_pairing_url.clone();
                                 pairing_server = Some(srv);
@@ -3487,37 +4464,68 @@ pub fn run_tv_app() -> Result<()> {
                 }
             }
         }
-        tv_log::set_phase(tv_log::PHASE_TEXTURE_UPLOAD);
-        let mut frame_uploads = 0usize;
-        while frame_uploads < MAX_TEXTURE_UPLOADS_PER_FRAME {
-            let (tid, img) = match img_pool.try_recv_decoded() {
-                Some(pair) => pair,
-                None => break,
-            };
-            frame_uploads += 1;
-            if logged_tex_uploads < 10 {
-                logged_tex_uploads += 1;
-                tv_log::log_line(
-                    "ARTWORK",
-                    &format!("Uploading texture #{} tid={:#x} {}x{}", logged_tex_uploads, tid, img.width, img.height),
-                );
+        if let Some(rx) = pairing_restart_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Ok((srv, prx))) => {
+                    ui.login_pairing_url = srv.pairing_url(&lan_ip);
+                    ui.login_auth_url = ui.login_pairing_url.clone();
+                    ui.client_id_status = "Pairing QR refreshed (PKCE Ready)".into();
+                    pairing_server = Some(srv);
+                    pairing_rx = Some(prx);
+                    pairing_restart_rx = None;
+                    dirty = true;
+                }
+                Ok(Err(e)) => {
+                    ui.client_id_status = format!("Pairing server error: {}", e);
+                    pairing_restart_rx = None;
+                    dirty = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    pairing_restart_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
-            let accent = extract_dominant_accent(&img);
-            if accent_cache.len() >= 128 {
-                accent_cache.clear();
-            }
-            accent_cache.insert(tid, accent);
-            if let Some(cur_url) = ui
-                .playback
-                .track
-                .as_ref()
-                .and_then(|t| t.album.best_image_url())
-            {
-                if spotirust_ui::render::artwork_texture_id(cur_url) == tid {
-                    ui.now_playing_accent = Some(accent);
+        }
+        if let Some((_, _, due)) = pending_search {
+            if frame_start >= due {
+                if let Some((query, ticket, _)) = pending_search.take() {
+                    worker.send(WorkerCmd::Search { query, ticket });
                 }
             }
-            surface.upload_rgba_texture(tid, &img);
+        }
+        tv_log::set_phase(tv_log::PHASE_TEXTURE_UPLOAD);
+        let mut frame_uploads = 0usize;
+        if img_pool.has_pending_work() {
+            while frame_uploads < MAX_TEXTURE_UPLOADS_PER_FRAME {
+                let (tid, img) = match img_pool.try_recv_decoded() {
+                    Some(pair) => pair,
+                    None => break,
+                };
+                frame_uploads += 1;
+                if logged_tex_uploads < 10 {
+                    logged_tex_uploads += 1;
+                    tv_log::log_line(
+                        "ARTWORK",
+                        &format!("Uploading texture #{} tid={:#x} {}x{}", logged_tex_uploads, tid, img.width, img.height),
+                    );
+                }
+                let accent = extract_dominant_accent(&img);
+                if accent_cache.len() >= 128 {
+                    accent_cache.clear();
+                }
+                accent_cache.insert(tid, accent);
+                if let Some(cur_url) = ui
+                    .playback
+                    .track
+                    .as_ref()
+                    .and_then(|t| t.album.best_image_url())
+                {
+                    if spotirust_ui::render::artwork_texture_id(cur_url) == tid {
+                        ui.now_playing_accent = Some(accent);
+                    }
+                }
+                surface.upload_rgba_texture(tid, &img);
+            }
         }
         if frame_uploads > 0 {
             dirty = true;
@@ -3535,7 +4543,14 @@ pub fn run_tv_app() -> Result<()> {
         }
 
         // 5. Advance animations only when active; render on demand when dirty & visible
-        let tick_dt = if was_animating { dt } else { 1.0 / 60.0 };
+        let tick_dt = if was_animating
+            || (ui.playback.is_playing
+                && matches!(ui.screen, ScreenId::NowPlaying | ScreenId::Lyrics))
+        {
+            dt
+        } else {
+            1.0 / 60.0
+        };
         if ui.tick_changed(tick_dt) {
             dirty = true;
         }
@@ -3595,14 +4610,24 @@ pub fn run_tv_app() -> Result<()> {
         tv_log::set_phase(tv_log::PHASE_EVENT_LOOP);
 
         let frame_elapsed_ms = frame_start.elapsed().as_millis() as u64;
-        let has_inflight_bg_work = worker.has_in_flight() || img_pool.has_pending_work();
+        let search_debounce_remaining_ms = pending_search
+            .as_ref()
+            .map(|(_, _, due)| due.saturating_duration_since(frame_start).as_millis() as u64);
+        let next_poll_ms = if tokens.current_token().is_some() {
+            Some(scheduler.time_until_next_poll(frame_start).as_millis() as u64)
+        } else {
+            None
+        };
         let wait_ms = compute_wait_timeout_ms(
             animating_now,
             frame_uploads == MAX_TEXTURE_UPLOADS_PER_FRAME,
-            has_inflight_bg_work,
             backgrounded,
             ui.playback.is_playing,
+            ui.playback.track.is_some(),
             ui.screen,
+            ui.playback.progress_ms,
+            search_debounce_remaining_ms,
+            next_poll_ms,
             ui.status_expires_ms,
             ui.rate_limit_until_ms,
             t_ms,
@@ -3932,47 +4957,164 @@ mod tests {
     fn test_compute_wait_timeout_ms_paces_animations_and_sleeps_when_idle() {
         // Active animation paces at 60 Hz (<= 16ms)
         assert_eq!(
-            compute_wait_timeout_ms(true, false, false, false, false, ScreenId::Home, 0, 0, 1_000, 3),
+            compute_wait_timeout_ms(true, false, false, false, false, ScreenId::Home, 0, None, None, 0, 0, 1_000, 3),
             13
         );
         // Pending texture stream paces at 60 Hz
         assert_eq!(
-            compute_wait_timeout_ms(false, true, false, false, false, ScreenId::Home, 0, 0, 1_000, 0),
+            compute_wait_timeout_ms(false, true, false, false, false, ScreenId::Home, 0, None, None, 0, 0, 1_000, 0),
             16
         );
-        // Backgrounded app sleeps 250ms
+        // Backgrounded app sleeps up to 30_000 ms (or exact next Web API poll deadline)
         assert_eq!(
-            compute_wait_timeout_ms(false, false, true, true, true, ScreenId::NowPlaying, 0, 0, 1_000, 0),
-            250
+            compute_wait_timeout_ms(false, false, true, true, true, ScreenId::NowPlaying, 0, None, None, 0, 0, 1_000, 0),
+            30_000
         );
-        // Idle paused screen sleeps 150ms (still wakes instantly on SDL key event)
         assert_eq!(
-            compute_wait_timeout_ms(false, false, false, false, false, ScreenId::Home, 0, 0, 1_000, 0),
-            150
+            compute_wait_timeout_ms(false, false, true, true, true, ScreenId::NowPlaying, 0, None, Some(12_000), 0, 0, 1_000, 0),
+            12_000
         );
-        // In-flight background work caps wait to <= 50ms for prompt UI wakeup
+        // Idle paused foreground screen sleeps up to 5_000 ms (woken immediately by wake_event_loop)
         assert_eq!(
-            compute_wait_timeout_ms(false, false, true, false, false, ScreenId::Home, 0, 0, 1_000, 0),
-            50
+            compute_wait_timeout_ms(false, false, false, false, false, ScreenId::Home, 0, None, None, 0, 0, 1_000, 0),
+            5_000
+        );
+        // Login & Devices screens cap idle sleep to 1_000 ms for timely mDNS discovery responses
+        assert_eq!(
+            compute_wait_timeout_ms(false, false, false, false, false, ScreenId::Login, 0, None, None, 0, 0, 1_000, 0),
+            1_000
+        );
+        assert_eq!(
+            compute_wait_timeout_ms(false, false, false, false, false, ScreenId::Devices, 0, None, None, 0, 0, 1_000, 0),
+            1_000
+        );
+        // Playing on rail screen wakes at exact next 250 ms progress-bar bucket
+        assert_eq!(
+            compute_wait_timeout_ms(false, false, false, true, true, ScreenId::Home, 1_120, None, Some(4_000), 0, 0, 1_000, 0),
+            130
+        );
+        // Search debounce clamps sleep to exact remaining debounce window
+        assert_eq!(
+            compute_wait_timeout_ms(false, false, false, false, false, ScreenId::Search, 0, Some(280), Some(4_000), 0, 0, 1_000, 0),
+            280
         );
         // Toast expiring in 45ms clamps idle sleep so banner clears promptly
         assert_eq!(
-            compute_wait_timeout_ms(false, false, false, false, false, ScreenId::Home, 1_045, 0, 1_000, 0),
+            compute_wait_timeout_ms(false, false, false, false, false, ScreenId::Home, 0, None, None, 1_045, 0, 1_000, 0),
             45
         );
         // Rate limit expiring in 30ms clamps sleep so polling resumes promptly
         assert_eq!(
-            compute_wait_timeout_ms(false, false, false, false, false, ScreenId::Home, 0, 1_030, 1_000, 0),
+            compute_wait_timeout_ms(false, false, false, false, false, ScreenId::Home, 0, None, None, 0, 1_030, 1_000, 0),
             30
         );
         // Playing on Lyrics & NowPlaying uses 16ms (60 FPS) for smooth timeline & lyrics interpolation
         assert_eq!(
-            compute_wait_timeout_ms(false, false, false, false, true, ScreenId::Lyrics, 0, 0, 1_000, 0),
+            compute_wait_timeout_ms(false, false, false, true, true, ScreenId::Lyrics, 500, None, Some(4_000), 0, 0, 1_000, 0),
             16
         );
         assert_eq!(
-            compute_wait_timeout_ms(false, false, false, false, true, ScreenId::NowPlaying, 0, 0, 1_000, 0),
+            compute_wait_timeout_ms(false, false, false, true, true, ScreenId::NowPlaying, 500, None, Some(4_000), 0, 0, 1_000, 0),
             16
         );
+    }
+
+    #[test]
+    fn test_should_handle_native_end_of_track_filters_stale_and_keeps_context_repeat_gapless() {
+        // 1. Drop stale EndOfTrack while a new spirc window is still activating.
+        assert!(!should_handle_native_end_of_track(
+            "t1",
+            Some("t2"),
+            Some("t2"),
+            true,
+            1,
+            RepeatMode::Track,
+        ));
+        // 2. Drop stale EndOfTrack whose track_id does not match queue.current.
+        assert!(!should_handle_native_end_of_track(
+            "t_old",
+            None,
+            Some("t_cur"),
+            true,
+            1,
+            RepeatMode::Track,
+        ));
+        // 3. RepeatMode::Context mid-window (remaining > 1, not dirty) stays gapless.
+        assert!(!should_handle_native_end_of_track(
+            "t_cur",
+            None,
+            Some("t_cur"),
+            false,
+            10,
+            RepeatMode::Context,
+        ));
+        // 4. RepeatMode::Context at end of window (remaining <= 1) triggers wrap.
+        assert!(should_handle_native_end_of_track(
+            "t_cur",
+            None,
+            Some("t_cur"),
+            false,
+            1,
+            RepeatMode::Context,
+        ));
+        // 5. RepeatMode::Track always triggers clean single replay on matching EndOfTrack.
+        assert!(should_handle_native_end_of_track(
+            "t_cur",
+            None,
+            Some("t_cur"),
+            false,
+            50,
+            RepeatMode::Track,
+        ));
+    }
+
+    #[test]
+    fn test_collection_pagination_ended_clears_lockout_only_for_matching_gen() {
+        let mut active = Some("spotify:collection:tracks".to_string());
+        let mut pending = Some(("spotify:collection:tracks".to_string(), true));
+
+        // Stale req_gen is ignored.
+        assert!(!apply_collection_pagination_ended(
+            "spotify:collection:tracks",
+            3,
+            4,
+            &mut active,
+            &mut pending,
+        ));
+        assert_eq!(active.as_deref(), Some("spotify:collection:tracks"));
+        assert!(pending.is_some());
+
+        // Matching req_gen clears both active_pagination_uri and pending_play_collection.
+        assert!(apply_collection_pagination_ended(
+            "spotify:collection:tracks",
+            4,
+            4,
+            &mut active,
+            &mut pending,
+        ));
+        assert!(active.is_none());
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn test_sync_liked_tracks_ui_views_mirrors_collection_detail_and_clamps_focus() {
+        let mut ui = UiState::new();
+        ui.liked_tracks = vec![sample_track("a", "A", 180_000), sample_track("b", "B", 180_000)];
+        ui.open_collection(
+            "spotify:collection:tracks".into(),
+            "Liked Songs".into(),
+            String::new(),
+            String::new(),
+            ContentKind::LikedSongs,
+        );
+        ui.set_collection_tracks("spotify:collection:tracks", ui.liked_tracks.clone());
+        ui.focus = spotirust_ui::FocusZone::CollectionTrack(1);
+
+        // Removing the second liked track mirrors into collection_detail and clamps focus to 0.
+        ui.liked_tracks.retain(|t| t.id != "b");
+        sync_liked_tracks_ui_views(&mut ui);
+        assert_eq!(ui.collection_detail.tracks.len(), 1);
+        assert_eq!(ui.collection_total, 1);
+        assert_eq!(ui.focus, spotirust_ui::FocusZone::CollectionTrack(0));
     }
 }

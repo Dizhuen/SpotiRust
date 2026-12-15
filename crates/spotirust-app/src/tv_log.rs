@@ -4,17 +4,21 @@
 //! Writes:
 //! - `/tmp/spotirust.log` (fallback `/var/tmp/spotirust.log`) + optional `<dir>/spotirust.log`:
 //!   timestamped lifecycle & event log (truncated on each launch, capped at 256 KB).
+//!   Uses 4 KiB `BufWriter`s and deferred flushing (every 32 lines or 2 s, or immediately on
+//!   `BOOT`/`ERROR`/`CRASH`/`PANIC`/`SHUTDOWN`) so UI-thread keypress logging never stalls
+//!   on synchronous LG webOS flash I/O.
 //! - `/tmp/spotirust_crash.log` (fallback `/var/tmp/spotirust_crash.log`) + optional
-//!   `<dir>/spotirust_crash.log`: panic hook + POSIX fatal signal crash log.
+//!   `<dir>/spotirust_crash.log`: panic hook + POSIX fatal signal crash log (always flushed).
 //! - Also mirrors lines to `stderr` for SSH / webOS journal visibility.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const RUNTIME_LOG_PATH: &str = "/tmp/spotirust.log";
 pub const FALLBACK_RUNTIME_LOG_PATH: &str = "/var/tmp/spotirust.log";
@@ -23,15 +27,27 @@ pub const FALLBACK_CRASH_LOG_PATH: &str = "/var/tmp/spotirust_crash.log";
 const MAX_LOG_BYTES: usize = 256 * 1024;
 const MAX_EARLY_BUFFER_BYTES: usize = 32 * 1024;
 const MAX_RING_LINES: usize = 400;
+/// Hard per-line cap in the in-memory diagnostic ring buffer so a huge error body
+/// or panic dump cannot blow the LG webOS 3.5 RSS budget.
+const MAX_RING_LINE_BYTES: usize = 512;
+/// Compact `BufWriter` capacity (4 KiB per log file instead of std's 8 KiB default).
+const LOG_BUF_CAPACITY: usize = 4096;
+/// Flush buffered runtime log files at least every N normal lines or 2 seconds.
+const FLUSH_INTERVAL_LINES: usize = 32;
+const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 
 struct LoggerState {
     start: Instant,
-    primary_file: Option<File>,
+    last_flush: Instant,
+    lines_since_flush: usize,
+    primary_file: Option<BufWriter<File>>,
     primary_path: String,
-    secondary_file: Option<File>,
+    secondary_file: Option<BufWriter<File>>,
     secondary_path: Option<PathBuf>,
     secondary_crash_path: Option<PathBuf>,
     early_buffer: Vec<u8>,
+    /// Reusable line formatting scratch buffer (0 heap allocs in steady-state `log_line`).
+    scratch: String,
     ring: VecDeque<String>,
     written: usize,
 }
@@ -71,6 +87,11 @@ pub const PHASE_TEXTURE_UPLOAD: usize = 7;
 pub const PHASE_RENDER_FRAME: usize = 8;
 pub const PHASE_SHUTDOWN: usize = 9;
 
+#[inline]
+fn is_urgent_tag(tag: &str) -> bool {
+    matches!(tag, "ERROR" | "CRASH" | "PANIC" | "SHUTDOWN" | "BOOT")
+}
+
 #[cfg(unix)]
 fn chmod_world_rw(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -102,16 +123,42 @@ fn open_log_file(path: &Path, truncate: bool) -> Option<File> {
     }
 }
 
-fn open_primary_runtime_log() -> (Option<File>, String) {
+fn open_primary_runtime_log() -> (Option<BufWriter<File>>, String) {
     let primary = Path::new(RUNTIME_LOG_PATH);
     if let Some(f) = open_log_file(primary, true) {
-        return (Some(f), RUNTIME_LOG_PATH.to_string());
+        return (
+            Some(BufWriter::with_capacity(LOG_BUF_CAPACITY, f)),
+            RUNTIME_LOG_PATH.to_string(),
+        );
     }
     let fallback = Path::new(FALLBACK_RUNTIME_LOG_PATH);
     if let Some(f) = open_log_file(fallback, true) {
-        return (Some(f), FALLBACK_RUNTIME_LOG_PATH.to_string());
+        return (
+            Some(BufWriter::with_capacity(LOG_BUF_CAPACITY, f)),
+            FALLBACK_RUNTIME_LOG_PATH.to_string(),
+        );
     }
     (None, "<stderr-only>".to_string())
+}
+
+fn new_logger_state(primary_file: Option<BufWriter<File>>, primary_path: String) -> LoggerState {
+    let now = Instant::now();
+    LoggerState {
+        start: now,
+        last_flush: now,
+        lines_since_flush: 0,
+        primary_file,
+        primary_path,
+        secondary_file: None,
+        secondary_path: None,
+        secondary_crash_path: None,
+        early_buffer: Vec::new(),
+        scratch: String::with_capacity(256),
+        // Grow lazily so short-lived CLI runs (--render-screens, --bench-budget)
+        // do not eagerly allocate 400 slots.
+        ring: VecDeque::new(),
+        written: 0,
+    }
 }
 
 fn write_crash_file(path: &Path, msg: &str, append: bool) -> bool {
@@ -151,17 +198,7 @@ pub fn init() {
         if guard.is_none() {
             let (primary_file, primary_path) = open_primary_runtime_log();
             let msg = primary_path.clone();
-            *guard = Some(LoggerState {
-                start: Instant::now(),
-                primary_file,
-                primary_path,
-                secondary_file: None,
-                secondary_path: None,
-                secondary_crash_path: None,
-                early_buffer: Vec::new(),
-                ring: VecDeque::with_capacity(MAX_RING_LINES),
-                written: 0,
-            });
+            *guard = Some(new_logger_state(primary_file, primary_path));
             msg
         } else if let Some(ref s) = *guard {
             s.primary_path.clone()
@@ -211,26 +248,18 @@ pub fn add_secondary_log_dir(dir: &Path) {
         let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             let (primary_file, primary_path) = open_primary_runtime_log();
-            *guard = Some(LoggerState {
-                start: Instant::now(),
-                primary_file,
-                primary_path,
-                secondary_file: None,
-                secondary_path: None,
-                secondary_crash_path: None,
-                early_buffer: Vec::new(),
-                ring: VecDeque::with_capacity(MAX_RING_LINES),
-                written: 0,
-            });
+            *guard = Some(new_logger_state(primary_file, primary_path));
         }
         if let Some(ref mut state) = *guard {
-            if let Some(mut sec_file) = open_log_file(&runtime_path, true) {
+            if let Some(sec_file) = open_log_file(&runtime_path, true) {
+                let mut writer = BufWriter::with_capacity(LOG_BUF_CAPACITY, sec_file);
                 if !state.early_buffer.is_empty() {
-                    let _ = sec_file.write_all(&state.early_buffer);
-                    let _ = sec_file.flush();
-                    state.early_buffer.clear();
+                    let _ = writer.write_all(&state.early_buffer);
+                    let _ = writer.flush();
+                    // Release early_buffer heap capacity once replayed.
+                    state.early_buffer = Vec::new();
                 }
-                state.secondary_file = Some(sec_file);
+                state.secondary_file = Some(writer);
                 state.secondary_path = Some(runtime_path.clone());
                 state.secondary_crash_path = Some(crash_path.clone());
                 attached = true;
@@ -258,49 +287,110 @@ pub fn add_secondary_log_dir(dir: &Path) {
     }
 }
 
-fn push_ring_line(ring: &mut VecDeque<String>, line: &str) {
-    if ring.len() >= MAX_RING_LINES {
-        ring.pop_front();
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 char boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
     }
-    ring.push_back(line.trim_end_matches('\n').to_string());
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
-fn write_line_locked(guard: &mut Option<LoggerState>, tag: &str, msg: &str) -> Option<String> {
+fn push_ring_line(ring: &mut VecDeque<String>, line: &str) {
+    let trimmed = line.trim_end_matches('\n');
+    let truncated = trimmed.len() > MAX_RING_LINE_BYTES;
+    let body = if truncated {
+        truncate_utf8(trimmed, MAX_RING_LINE_BYTES - 3)
+    } else {
+        trimmed
+    };
+
+    // Recycle the oldest String buffer in steady state (0 heap allocs when ring is full).
+    let mut slot = if ring.len() >= MAX_RING_LINES {
+        let mut old = ring.pop_front().unwrap_or_default();
+        old.clear();
+        if old.capacity() > MAX_RING_LINE_BYTES {
+            old.shrink_to(MAX_RING_LINE_BYTES);
+        }
+        old
+    } else {
+        String::with_capacity(body.len() + if truncated { 3 } else { 0 })
+    };
+    slot.push_str(body);
+    if truncated {
+        slot.push_str("...");
+    }
+    ring.push_back(slot);
+}
+
+fn flush_files_locked(state: &mut LoggerState, now: Instant) {
+    if let Some(ref mut f) = state.primary_file {
+        let _ = f.flush();
+    }
+    if let Some(ref mut sec) = state.secondary_file {
+        let _ = sec.flush();
+    }
+    state.lines_since_flush = 0;
+    state.last_flush = now;
+}
+
+fn write_line_locked(guard: &mut Option<LoggerState>, tag: &str, msg: &str) {
     if let Some(ref mut state) = *guard {
-        let elapsed = state.start.elapsed();
-        let line = format!(
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(state.start);
+        state.scratch.clear();
+        let _ = write!(
+            state.scratch,
             "[+{:4}.{:03}] [{}] {}\n",
             elapsed.as_secs(),
             elapsed.subsec_millis(),
             tag,
             msg.trim_end()
         );
-        push_ring_line(&mut state.ring, &line);
+        push_ring_line(&mut state.ring, &state.scratch);
         if state.written < MAX_LOG_BYTES {
-            let bytes = line.as_bytes();
+            let bytes = state.scratch.as_bytes();
+            let byte_len = bytes.len();
             let mut wrote_any = false;
             if let Some(ref mut f) = state.primary_file {
                 if f.write_all(bytes).is_ok() {
-                    let _ = f.flush();
                     wrote_any = true;
                 }
             }
             if let Some(ref mut sec) = state.secondary_file {
                 if sec.write_all(bytes).is_ok() {
-                    let _ = sec.flush();
                     wrote_any = true;
                 }
-            } else if state.early_buffer.len().saturating_add(bytes.len()) <= MAX_EARLY_BUFFER_BYTES
-            {
+            } else if state.early_buffer.len().saturating_add(byte_len) <= MAX_EARLY_BUFFER_BYTES {
                 state.early_buffer.extend_from_slice(bytes);
             }
             if wrote_any {
-                state.written = state.written.saturating_add(bytes.len());
+                state.written = state.written.saturating_add(byte_len);
+                if state.lines_since_flush == 0 {
+                    // Start the 2 s flush window from the first buffered line so a single
+                    // remote keypress after an idle period never triggers a sync flash flush.
+                    state.last_flush = now;
+                }
+                state.lines_since_flush = state.lines_since_flush.saturating_add(1);
+                if is_urgent_tag(tag)
+                    || state.lines_since_flush >= FLUSH_INTERVAL_LINES
+                    || now.saturating_duration_since(state.last_flush) >= FLUSH_INTERVAL
+                {
+                    flush_files_locked(state, now);
+                }
             }
+        } else if is_urgent_tag(tag) {
+            flush_files_locked(state, now);
         }
-        Some(line)
+        let _ = std::io::stderr().write_all(state.scratch.as_bytes());
+        if state.scratch.capacity() > MAX_RING_LINE_BYTES * 2 {
+            state.scratch.shrink_to(256);
+        }
     } else {
-        Some(format!("[+   0.000] [{}] {}\n", tag, msg.trim_end()))
+        let _ = writeln!(std::io::stderr(), "[+   0.000] [{}] {}", tag, msg.trim_end());
     }
 }
 
@@ -309,43 +399,50 @@ fn write_line_locked(guard: &mut Option<LoggerState>, tag: &str, msg: &str) -> O
 pub fn recent_lines() -> String {
     let guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
     match *guard {
-        Some(ref state) => state
-            .ring
-            .iter()
-            .cloned()
-            .collect::<Vec<String>>()
-            .join("\n"),
-        None => String::new(),
+        Some(ref state) if !state.ring.is_empty() => {
+            let total_bytes: usize = state.ring.iter().map(|s| s.len()).sum::<usize>()
+                + state.ring.len().saturating_sub(1);
+            let mut out = String::with_capacity(total_bytes);
+            for (i, line) in state.ring.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                out.push_str(line);
+            }
+            out
+        }
+        _ => String::new(),
     }
 }
 
 /// Non-blocking log attempt for panic/crash paths (never deadlocks if LOGGER is held).
 fn try_log_line(tag: &str, msg: &str) {
-    let formatted = match LOGGER.try_lock() {
+    match LOGGER.try_lock() {
         Ok(mut guard) => write_line_locked(&mut guard, tag, msg),
         Err(std::sync::TryLockError::Poisoned(e)) => {
             let mut guard = e.into_inner();
-            write_line_locked(&mut guard, tag, msg)
+            write_line_locked(&mut guard, tag, msg);
         }
         Err(std::sync::TryLockError::WouldBlock) => {
-            Some(format!("[+   0.000] [{}] {}\n", tag, msg.trim_end()))
+            let _ = writeln!(std::io::stderr(), "[+   0.000] [{}] {}", tag, msg.trim_end());
         }
-    };
-    if let Some(line) = formatted {
-        let _ = std::io::stderr().write_all(line.as_bytes());
     }
 }
 
 /// Appends a single timestamped line to `/tmp/spotirust.log`, the secondary log file
 /// (if configured), and `stderr`. Recovers from a poisoned mutex so logging stays alive.
 pub fn log_line(tag: &str, msg: &str) {
-    let formatted = {
-        let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
-        write_line_locked(&mut guard, tag, msg)
-    };
+    let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+    write_line_locked(&mut guard, tag, msg);
+}
 
-    if let Some(line) = formatted {
-        let _ = std::io::stderr().write_all(line.as_bytes());
+/// Explicitly flushes buffered runtime log files (safe to call before exit or sleep).
+#[allow(dead_code)]
+pub fn flush() {
+    let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref mut state) = *guard {
+        let now = Instant::now();
+        flush_files_locked(state, now);
     }
 }
 
@@ -473,5 +570,48 @@ mod tests {
         assert_eq!(lines.len(), MAX_RING_LINES);
         assert!(lines.last().unwrap().contains(&format!("entry-{}", MAX_RING_LINES + 24)));
         assert!(!dump.contains("entry-0\n"));
+
+        // Verify per-line cap bounds oversized messages safely on UTF-8 boundaries.
+        let huge = "Я".repeat(600);
+        log_line("RING_TEST", &huge);
+        let dump2 = recent_lines();
+        let last = dump2.lines().last().unwrap();
+        assert!(last.len() <= MAX_RING_LINE_BYTES);
+        assert!(last.ends_with("..."));
+
+        // Verify urgent tags trigger immediate flush without panicking.
+        assert!(is_urgent_tag("ERROR"));
+        assert!(is_urgent_tag("CRASH"));
+        assert!(is_urgent_tag("PANIC"));
+        assert!(is_urgent_tag("SHUTDOWN"));
+        assert!(is_urgent_tag("BOOT"));
+        assert!(!is_urgent_tag("KEY"));
+        // Simulate an idle gap > FLUSH_INTERVAL, then log a single KEY event:
+        // it must stay buffered (lines_since_flush == 1) with 0 sync flash flushes.
+        flush();
+        {
+            let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut state) = *guard {
+                state.last_flush = Instant::now() - Duration::from_secs(10);
+                state.lines_since_flush = 0;
+            }
+        }
+        log_line("KEY", "RemoteDown");
+        {
+            let guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref state) = *guard {
+                if state.primary_file.is_some() || state.secondary_file.is_some() {
+                    assert_eq!(state.lines_since_flush, 1);
+                }
+            }
+        }
+        log_line("SHUTDOWN", "buffered flush test");
+        {
+            let guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref state) = *guard {
+                assert_eq!(state.lines_since_flush, 0);
+            }
+        }
+        flush();
     }
 }
