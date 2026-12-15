@@ -1,0 +1,19 @@
+name: Apply Optimization Archive
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack and commit
+        run: |
+          unzip -o spotirust_6node_optimization.zip
+          rm -f spotirust_6node_optimization.zip
+          git config user.name "Dizhuen"
+          git config user.email "Dizhuen@users.noreply.github.com"
+          git add -A
+          git commit -m "perf(webos): deep 6-node optimization for LG webOS 3.5 (0-alloc render/input, O(1) LRU, CURLSH, opt-level=3 hot crates)"
+          git push origin main
