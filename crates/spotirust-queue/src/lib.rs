@@ -952,6 +952,11 @@ impl SmartQueue {
         self.bump_seq();
     }
 
+    /// Alias for [`Self::play_next`]: pushes `track` to the front of `playing_next`.
+    pub fn push_play_next(&mut self, track: Track) {
+        self.play_next(track);
+    }
+
     /// Inserts a selection of tracks at the front of `playing_next` in their displayed order,
     /// without interrupting `current`.
     pub fn play_next_batch(&mut self, tracks: Vec<Track>) {

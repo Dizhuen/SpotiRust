@@ -377,8 +377,25 @@ impl SoftwareRenderer {
             blend_span(fb, 0, px_count, [bg[0], bg[1], bg[2], 255]);
         }
 
+        let base_clip = (0i32, band_y0, self.width as i32, band_y1);
+        let mut clip_stack: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(8);
+        clip_stack.push(base_clip);
+
         for cmd in commands {
+            let clip = *clip_stack.last().unwrap_or(&base_clip);
             match cmd {
+                DrawCmd::ClipPush { x, y, w, h } => {
+                    let cx0 = ((*x * s).floor() as i32).max(clip.0).min(clip.2);
+                    let cy0 = ((*y * s).floor() as i32).max(clip.1).min(clip.3);
+                    let cx1 = (((*x + *w) * s).ceil() as i32).max(cx0).min(clip.2);
+                    let cy1 = (((*y + *h) * s).ceil() as i32).max(cy0).min(clip.3);
+                    clip_stack.push((cx0, cy0, cx1, cy1));
+                }
+                DrawCmd::ClipPop => {
+                    if clip_stack.len() > 1 {
+                        clip_stack.pop();
+                    }
+                }
                 DrawCmd::Rect {
                     x,
                     y,
@@ -390,7 +407,7 @@ impl SoftwareRenderer {
                     self.draw_rounded_rect(
                         fb,
                         band_y0,
-                        band_y1,
+                        clip,
                         *x * s,
                         *y * s,
                         *w * s,
@@ -411,7 +428,7 @@ impl SoftwareRenderer {
                     self.draw_stroke_rect(
                         fb,
                         band_y0,
-                        band_y1,
+                        clip,
                         *x * s,
                         *y * s,
                         *w * s,
@@ -432,7 +449,7 @@ impl SoftwareRenderer {
                     self.draw_gradient_rect(
                         fb,
                         band_y0,
-                        band_y1,
+                        clip,
                         *x * s,
                         *y * s,
                         *w * s,
@@ -453,7 +470,7 @@ impl SoftwareRenderer {
                     self.draw_text(
                         fb,
                         band_y0,
-                        band_y1,
+                        clip,
                         *x * s,
                         *y * s,
                         *size * s,
@@ -470,7 +487,7 @@ impl SoftwareRenderer {
                     color,
                     icon_idx,
                 } => {
-                    self.draw_icon(fb, band_y0, band_y1, *x * s, *y * s, *size * s, *color, *icon_idx);
+                    self.draw_icon(fb, band_y0, clip, *x * s, *y * s, *size * s, *color, *icon_idx);
                 }
                 DrawCmd::Image {
                     x,
@@ -484,7 +501,7 @@ impl SoftwareRenderer {
                     self.draw_image(
                         fb,
                         band_y0,
-                        band_y1,
+                        clip,
                         *x * s,
                         *y * s,
                         *w * s,
@@ -501,7 +518,7 @@ impl SoftwareRenderer {
                     modules_side,
                     modules,
                 } => {
-                    self.draw_qr(fb, band_y0, band_y1, *x * s, *y * s, *size * s, *modules_side, modules);
+                    self.draw_qr(fb, band_y0, clip, *x * s, *y * s, *size * s, *modules_side, modules);
                 }
             }
         }
@@ -533,13 +550,12 @@ impl SoftwareRenderer {
         y: f32,
         w: f32,
         h: f32,
-        band_y0: i32,
-        band_y1: i32,
+        clip: (i32, i32, i32, i32),
     ) -> (i32, i32, i32, i32) {
-        let x0 = (x.floor() as i32).max(0);
-        let y0 = (y.floor() as i32).max(band_y0);
-        let x1 = ((x + w).ceil() as i32).min(self.width as i32);
-        let y1 = ((y + h).ceil() as i32).min(band_y1);
+        let x0 = (x.floor() as i32).max(clip.0);
+        let y0 = (y.floor() as i32).max(clip.1);
+        let x1 = ((x + w).ceil() as i32).min(clip.2);
+        let y1 = ((y + h).ceil() as i32).min(clip.3);
         (x0, y0, x1, y1)
     }
 
@@ -548,7 +564,7 @@ impl SoftwareRenderer {
         &self,
         fb: &mut [u8],
         band_y0: i32,
-        band_y1: i32,
+        clip: (i32, i32, i32, i32),
         x: f32,
         y: f32,
         w: f32,
@@ -559,7 +575,7 @@ impl SoftwareRenderer {
         if w <= 0.0 || h <= 0.0 || color[3] == 0 {
             return;
         }
-        let (x0, y0, x1, y1) = self.bounds_i32(x, y, w, h, band_y0, band_y1);
+        let (x0, y0, x1, y1) = self.bounds_i32(x, y, w, h, clip);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -666,7 +682,7 @@ impl SoftwareRenderer {
         &self,
         fb: &mut [u8],
         band_y0: i32,
-        band_y1: i32,
+        clip: (i32, i32, i32, i32),
         x: f32,
         y: f32,
         w: f32,
@@ -682,7 +698,7 @@ impl SoftwareRenderer {
         let ry = y - stroke_w;
         let rw = w + stroke_w * 2.0;
         let rh = h + stroke_w * 2.0;
-        let (x0, y0, x1, y1) = self.bounds_i32(rx, ry, rw, rh, band_y0, band_y1);
+        let (x0, y0, x1, y1) = self.bounds_i32(rx, ry, rw, rh, clip);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -814,7 +830,7 @@ impl SoftwareRenderer {
         &self,
         fb: &mut [u8],
         band_y0: i32,
-        band_y1: i32,
+        clip: (i32, i32, i32, i32),
         x: f32,
         y: f32,
         w: f32,
@@ -825,7 +841,7 @@ impl SoftwareRenderer {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let (x0, y0, x1, y1) = self.bounds_i32(x, y, w, h, band_y0, band_y1);
+        let (x0, y0, x1, y1) = self.bounds_i32(x, y, w, h, clip);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -862,7 +878,7 @@ impl SoftwareRenderer {
         &self,
         fb: &mut [u8],
         band_y0: i32,
-        band_y1: i32,
+        clip: (i32, i32, i32, i32),
         x: f32,
         y: f32,
         size: f32,
@@ -874,8 +890,10 @@ impl SoftwareRenderer {
         if text.is_empty()
             || size <= 0.0
             || color[3] == 0
-            || y + size * 2.0 < band_y0 as f32
-            || y - size > band_y1 as f32
+            || clip.0 >= clip.2
+            || clip.1 >= clip.3
+            || y + size * 2.0 < clip.1 as f32
+            || y - size > clip.3 as f32
         {
             return;
         }
@@ -927,7 +945,7 @@ impl SoftwareRenderer {
                 self.blit_alpha_region(
                     fb,
                     band_y0,
-                    band_y1,
+                    clip,
                     &self.font_alpha,
                     ATLAS_W,
                     ATLAS_H,
@@ -951,7 +969,7 @@ impl SoftwareRenderer {
         &self,
         fb: &mut [u8],
         band_y0: i32,
-        band_y1: i32,
+        clip: (i32, i32, i32, i32),
         x: f32,
         y: f32,
         size: f32,
@@ -971,7 +989,7 @@ impl SoftwareRenderer {
         self.blit_alpha_region(
             fb,
             band_y0,
-            band_y1,
+            clip,
             &self.icon_alpha,
             ICON_ATLAS_W,
             ICON_ATLAS_H,
@@ -992,7 +1010,7 @@ impl SoftwareRenderer {
         &self,
         fb: &mut [u8],
         band_y0: i32,
-        band_y1: i32,
+        clip: (i32, i32, i32, i32),
         x: f32,
         y: f32,
         w: f32,
@@ -1005,7 +1023,7 @@ impl SoftwareRenderer {
             if img.width == 0 || img.height == 0 {
                 return;
             }
-            let (x0, y0, x1, y1) = self.bounds_i32(x, y, w, h, band_y0, band_y1);
+            let (x0, y0, x1, y1) = self.bounds_i32(x, y, w, h, clip);
             if x0 >= x1 || y0 >= y1 {
                 return;
             }
@@ -1061,7 +1079,7 @@ impl SoftwareRenderer {
         &self,
         fb: &mut [u8],
         band_y0: i32,
-        band_y1: i32,
+        clip: (i32, i32, i32, i32),
         x: f32,
         y: f32,
         size: f32,
@@ -1071,16 +1089,16 @@ impl SoftwareRenderer {
         if modules_side == 0 || size <= 0.0 {
             return;
         }
-        self.draw_rounded_rect(fb, band_y0, band_y1, x, y, size, size, 0.0, [255, 255, 255, 255]);
+        self.draw_rounded_rect(fb, band_y0, clip, x, y, size, size, 0.0, [255, 255, 255, 255]);
         let quiet = 2usize;
         let total_cells = modules_side + quiet * 2;
         let cell = size / total_cells as f32;
         let cell_ceil = cell.ceil();
-        let band_y0_f = band_y0 as f32;
-        let band_y1_f = band_y1 as f32;
+        let clip_y0_f = clip.1 as f32;
+        let clip_y1_f = clip.3 as f32;
         for row in 0..modules_side {
             let my = y + (row + quiet) as f32 * cell;
-            if my + cell_ceil <= band_y0_f || my >= band_y1_f {
+            if my + cell_ceil <= clip_y0_f || my >= clip_y1_f {
                 continue;
             }
             let row_base = row * modules_side;
@@ -1091,7 +1109,7 @@ impl SoftwareRenderer {
                     self.draw_rounded_rect(
                         fb,
                         band_y0,
-                        band_y1,
+                        clip,
                         mx,
                         my,
                         cell_ceil,
@@ -1109,7 +1127,7 @@ impl SoftwareRenderer {
         &self,
         fb: &mut [u8],
         band_y0: i32,
-        band_y1: i32,
+        clip: (i32, i32, i32, i32),
         atlas: &[u8],
         atlas_w: u32,
         atlas_h: u32,
@@ -1126,7 +1144,7 @@ impl SoftwareRenderer {
         if dw <= 0.0 || dh <= 0.0 {
             return;
         }
-        let (x0, y0, x1, y1) = self.bounds_i32(dx, dy, dw, dh, band_y0, band_y1);
+        let (x0, y0, x1, y1) = self.bounds_i32(dx, dy, dw, dh, clip);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -1398,4 +1416,34 @@ fn crc32(data: &[u8]) -> u32 {
         crc = CRC32_TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::*;
+
+    #[test]
+    fn test_software_renderer_clip_push_pop() {
+        let renderer = SoftwareRenderer::with_size(128, 72);
+        let mut dl = DrawList::new();
+        dl.push_clip(100.0, 100.0, 200.0, 200.0);
+        dl.push(DrawCmd::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1280.0,
+            h: 720.0,
+            radius: 0.0,
+            color: [29, 185, 84, 255],
+        });
+        dl.pop_clip();
+        let rgba = renderer.render_to_rgba(&dl.commands, [10, 10, 10, 255]);
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 128 + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        // Scale is 0.1 -> clip is [10..30, 10..30]
+        assert_eq!(px(5, 5), [10, 10, 10, 255]);
+        assert_eq!(px(15, 15), [29, 185, 84, 255]);
+        assert_eq!(px(35, 35), [10, 10, 10, 255]);
+    }
 }

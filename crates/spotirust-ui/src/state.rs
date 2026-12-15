@@ -3,9 +3,9 @@
 use spotirust_api::SearchGeneration;
 use spotirust_core::i18n::Lang;
 use spotirust_core::models::{
-    AlbumSummary, ArtistSummary, ConnectDevice, ContentKind, HomeFeed, HomeShelf, ImageRef,
-    JamGuest, JamSession, LyricLine, Lyrics, PlaybackState, PlaylistSummary, RadioStation,
-    RepeatMode, SearchResults, ShortcutCard, ShowSummary, Track, UserProfile,
+    AlbumSummary, ArtistPage, ArtistProfile, ArtistSummary, ConnectDevice, ContentKind, HomeFeed,
+    HomeShelf, ImageRef, JamGuest, JamSession, LyricLine, Lyrics, PlaybackState, PlaylistSummary,
+    RadioStation, RepeatMode, SearchResults, ShortcutCard, ShowSummary, Track, UserProfile,
 };
 use spotirust_webos::{PlatformEvent, RemoteKey, LOGICAL_HEIGHT};
 
@@ -24,6 +24,10 @@ pub const SEARCH_ROW_STRIDE: f32 = 58.0;
 pub const RADIO_LIST_TOP: f32 = 210.0;
 pub const LYRICS_LIST_TOP: f32 = 108.0;
 pub const LYRICS_ROW_STRIDE: f32 = 64.0;
+pub const ARTIST_BODY_TOP: f32 = 208.0;
+pub const ARTIST_CARD_H: f32 = 248.0;
+pub const ARTIST_CARD_ROW_STEP: f32 = 266.0;
+pub const ARTIST_RELATED_H: f32 = 216.0;
 
 #[inline]
 fn scroll_item_into_view(target_scroll_y: &mut f32, y: f32, item_h: f32, visible_h: f32) {
@@ -64,10 +68,11 @@ pub enum ScreenId {
     Login,
     Radio,
     Jam,
+    ArtistDetail,
 }
 
 impl ScreenId {
-    pub const ALL: [ScreenId; 11] = [
+    pub const ALL: [ScreenId; 12] = [
         ScreenId::Home,
         ScreenId::CollectionDetail,
         ScreenId::NowPlaying,
@@ -79,6 +84,7 @@ impl ScreenId {
         ScreenId::Login,
         ScreenId::Radio,
         ScreenId::Jam,
+        ScreenId::ArtistDetail,
     ];
 
     pub fn filename(self) -> &'static str {
@@ -94,6 +100,7 @@ impl ScreenId {
             ScreenId::Login => "09_login.png",
             ScreenId::Radio => "10_radio.png",
             ScreenId::Jam => "11_jam.png",
+            ScreenId::ArtistDetail => "12_artist_detail.png",
         }
     }
 
@@ -108,7 +115,7 @@ impl ScreenId {
             ScreenId::Library | ScreenId::CollectionDetail => Some(2),
             ScreenId::NowPlaying | ScreenId::Lyrics | ScreenId::Queue => Some(3),
             ScreenId::Devices | ScreenId::Jam => Some(4),
-            ScreenId::Radio | ScreenId::Login => None,
+            ScreenId::Radio | ScreenId::Login | ScreenId::ArtistDetail => None,
         }
     }
 }
@@ -209,6 +216,101 @@ pub struct CollectionDetailState {
     pub loading: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArtistDiscographyFilter {
+    #[default]
+    All,
+    Albums,
+    Singles,
+    AppearsOn,
+}
+
+impl ArtistDiscographyFilter {
+    pub const ALL: [ArtistDiscographyFilter; 4] = [
+        ArtistDiscographyFilter::All,
+        ArtistDiscographyFilter::Albums,
+        ArtistDiscographyFilter::Singles,
+        ArtistDiscographyFilter::AppearsOn,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            ArtistDiscographyFilter::All => 0,
+            ArtistDiscographyFilter::Albums => 1,
+            ArtistDiscographyFilter::Singles => 2,
+            ArtistDiscographyFilter::AppearsOn => 3,
+        }
+    }
+}
+
+/// State for `ScreenId::ArtistDetail` (opened when selecting any Artist).
+#[derive(Debug, Clone, Default)]
+pub struct ArtistDetailState {
+    pub artist_id: String,
+    pub page: ArtistPage,
+    pub loading: bool,
+    pub discography_filter: ArtistDiscographyFilter,
+}
+
+/// Individual row item inside the Long-Press OK Track Context Menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackMenuItem {
+    PlayNext,
+    AddToQueue,
+    ToggleLike,
+    AddToPlaylist,
+    RemoveFromPlaylist,
+    TrackRadio,
+    GoToArtist,
+    GoToAlbum,
+    Cancel,
+}
+
+/// Modal context menu state opened via long-press OK (>= 450 ms) or Yellow on a focused track.
+#[derive(Debug, Clone)]
+pub struct TrackContextMenuState {
+    pub track: Track,
+    pub source_playlist_id: Option<String>,
+    pub is_liked: bool,
+    pub selected_idx: usize,
+    pub picking_playlist: bool,
+    pub playlist_idx: usize,
+    pub return_focus: FocusZone,
+}
+
+impl TrackContextMenuState {
+    /// Zero-allocation list of visible menu items for this track context menu.
+    pub fn items(&self) -> ([TrackMenuItem; 9], usize) {
+        let mut out = [TrackMenuItem::Cancel; 9];
+        let mut n = 0usize;
+        out[n] = TrackMenuItem::PlayNext;
+        n += 1;
+        out[n] = TrackMenuItem::AddToQueue;
+        n += 1;
+        out[n] = TrackMenuItem::ToggleLike;
+        n += 1;
+        out[n] = TrackMenuItem::AddToPlaylist;
+        n += 1;
+        if self.source_playlist_id.is_some() {
+            out[n] = TrackMenuItem::RemoveFromPlaylist;
+            n += 1;
+        }
+        out[n] = TrackMenuItem::TrackRadio;
+        n += 1;
+        if !self.track.artists.is_empty() {
+            out[n] = TrackMenuItem::GoToArtist;
+            n += 1;
+        }
+        if !self.track.album.id.is_empty() || !self.track.album.uri.is_empty() {
+            out[n] = TrackMenuItem::GoToAlbum;
+            n += 1;
+        }
+        out[n] = TrackMenuItem::Cancel;
+        n += 1;
+        (out, n)
+    }
+}
+
 /// Explicit, type-safe focus targets across all screens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusZone {
@@ -261,6 +363,16 @@ pub enum FocusZone {
     RadioTrack(usize),
     /// Jam controls (`0 = Back`, `1 = End Jam`, `2 = Guests`).
     JamAction(usize),
+    /// ArtistDetail header actions (`0 = Play`, `1 = Shuffle`, `2 = Follow`, `3 = Artist Radio`).
+    ArtistAction(usize),
+    /// ArtistDetail popular tracks (`0..top_tracks.len().min(10)`).
+    ArtistTrack(usize),
+    /// ArtistDetail discography filter pills (`0 = All`, `1 = Albums`, `2 = Singles`, `3 = Appears On`).
+    ArtistFilter(usize),
+    /// ArtistDetail filtered discography release card index.
+    ArtistRelease(usize),
+    /// ArtistDetail related artist card index.
+    ArtistRelated(usize),
 }
 
 /// Actions emitted by `UiState::handle_event` for `spotirust-app` to execute.
@@ -275,6 +387,35 @@ pub enum UiAction {
         kind: ContentKind,
     },
     PlayCollectionShuffled(String),
+    OpenArtist {
+        artist_id: String,
+        name: String,
+        image_url: String,
+    },
+    ToggleFollowArtist {
+        artist_id: String,
+        currently_following: bool,
+    },
+    PlayArtistTopTracks {
+        artist_id: String,
+        start_index: usize,
+        shuffle: bool,
+    },
+    PlayTrackNext(Track),
+    AddTrackToQueue(Track),
+    ToggleLikeTrack(Track),
+    AddTrackToPlaylist {
+        playlist_id: String,
+        playlist_name: String,
+        track_uri: String,
+    },
+    RemoveTrackFromPlaylist {
+        playlist_id: String,
+        track_uri: String,
+    },
+    OpenAlbumFromTrack(Track),
+    Play,
+    Pause,
     TogglePlayPause,
     NextTrack,
     PrevTrack,
@@ -323,6 +464,10 @@ pub struct UiState {
     pub home: HomeFeed,
     pub playback: PlaybackState,
     pub collection_detail: CollectionDetailState,
+    pub artist_detail: ArtistDetailState,
+    pub track_menu: Option<TrackContextMenuState>,
+    pub enter_held_ms: Option<f32>,
+    pub enter_long_triggered: bool,
     pub lyrics: Lyrics,
     pub lyrics_auto_sync: bool,
     pub lyrics_active_index: Option<usize>,
@@ -359,6 +504,7 @@ pub struct UiState {
     pub crossfade_secs: u8,
     pub display_progress_ms: f64,
     pub now_playing_accent: Option<[u8; 3]>,
+    pub now_playing_palette: Option<([u8; 3], [u8; 3], [u8; 3])>,
     pub screen_enter_anim: f32,
     pub focus_anim: f32,
     pub toast_anim: f32,
@@ -383,6 +529,10 @@ impl UiState {
             home: HomeFeed::default(),
             playback: PlaybackState::default(),
             collection_detail: CollectionDetailState::default(),
+            artist_detail: ArtistDetailState::default(),
+            track_menu: None,
+            enter_held_ms: None,
+            enter_long_triggered: false,
             lyrics: Lyrics::default(),
             lyrics_auto_sync: true,
             lyrics_active_index: None,
@@ -419,6 +569,7 @@ impl UiState {
             crossfade_secs: 0,
             display_progress_ms: 0.0,
             now_playing_accent: None,
+            now_playing_palette: None,
             screen_enter_anim: 1.0,
             focus_anim: 1.0,
             toast_anim: 0.0,
@@ -440,6 +591,7 @@ impl UiState {
             ScreenId::Login => FocusZone::LoginAction(0),
             ScreenId::Radio => FocusZone::RadioAction(0),
             ScreenId::Jam => FocusZone::JamAction(0),
+            ScreenId::ArtistDetail => FocusZone::ArtistAction(0),
         }
     }
 
@@ -539,6 +691,193 @@ impl UiState {
             self.collection_detail.tracks.extend(tracks);
             self.collection_total = total.max(self.collection_detail.tracks.len());
         }
+    }
+
+    /// Extracts the Spotify artist ID from a `spotify:artist:<id>` URI or raw ID.
+    #[inline]
+    pub fn extract_artist_id(uri_or_id: &str) -> Option<&str> {
+        if let Some(id) = uri_or_id.strip_prefix("spotify:artist:") {
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Opens `ScreenId::ArtistDetail` in loading state for the specified artist.
+    pub fn open_artist(&mut self, artist_id: String, name: String, image_url: String) {
+        let images = if image_url.is_empty() {
+            Vec::new()
+        } else {
+            vec![ImageRef {
+                url: image_url,
+                width: 640,
+                height: 640,
+            }]
+        };
+        let uri = format!("spotify:artist:{}", artist_id);
+        self.artist_detail = ArtistDetailState {
+            artist_id: artist_id.clone(),
+            page: ArtistPage {
+                artist: ArtistProfile {
+                    id: artist_id,
+                    uri,
+                    name,
+                    images,
+                    genres: Vec::new(),
+                    followers: 0,
+                    popularity: 0,
+                },
+                top_tracks: Vec::new(),
+                albums: Vec::new(),
+                singles: Vec::new(),
+                appears_on: Vec::new(),
+                related_artists: Vec::new(),
+                is_following: false,
+            },
+            loading: true,
+            discography_filter: ArtistDiscographyFilter::All,
+        };
+        if self.screen == ScreenId::ArtistDetail {
+            self.focus = FocusZone::ArtistAction(0);
+            self.scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
+            self.screen_enter_anim = 0.0;
+            self.focus_anim = 0.0;
+        } else {
+            self.navigate(ScreenId::ArtistDetail);
+        }
+    }
+
+    /// Populates `ScreenId::ArtistDetail` with fetched `ArtistPage` data.
+    pub fn set_artist_page(&mut self, page: ArtistPage) {
+        if self.artist_detail.artist_id.is_empty()
+            || self.artist_detail.artist_id == page.artist.id
+        {
+            self.artist_detail.artist_id = page.artist.id.clone();
+            self.artist_detail.page = page;
+            self.artist_detail.loading = false;
+            if self.screen == ScreenId::ArtistDetail {
+                let max_s = self.max_scroll_for_screen();
+                self.scroll_y = self.scroll_y.min(max_s);
+                self.target_scroll_y = self.target_scroll_y.min(max_s);
+                self.ensure_focus_visible();
+            }
+        }
+    }
+
+    /// Zero-allocation count of discography releases matching the active `ArtistDiscographyFilter`.
+    pub fn artist_filtered_release_count(&self) -> usize {
+        let p = &self.artist_detail.page;
+        match self.artist_detail.discography_filter {
+            ArtistDiscographyFilter::All => p.albums.len() + p.singles.len() + p.appears_on.len(),
+            ArtistDiscographyFilter::Albums => p.albums.len(),
+            ArtistDiscographyFilter::Singles => p.singles.len(),
+            ArtistDiscographyFilter::AppearsOn => p.appears_on.len(),
+        }
+    }
+
+    /// Zero-allocation indexed lookup into filtered discography releases.
+    pub fn artist_filtered_release_at(&self, idx: usize) -> Option<&AlbumSummary> {
+        let p = &self.artist_detail.page;
+        match self.artist_detail.discography_filter {
+            ArtistDiscographyFilter::All => {
+                let mut rem = idx;
+                if rem < p.albums.len() {
+                    return p.albums.get(rem);
+                }
+                rem -= p.albums.len();
+                if rem < p.singles.len() {
+                    return p.singles.get(rem);
+                }
+                rem -= p.singles.len();
+                p.appears_on.get(rem)
+            }
+            ArtistDiscographyFilter::Albums => p.albums.get(idx),
+            ArtistDiscographyFilter::Singles => p.singles.get(idx),
+            ArtistDiscographyFilter::AppearsOn => p.appears_on.get(idx),
+        }
+    }
+
+    /// Shared vertical layout offsets inside `ScreenId::ArtistDetail`'s clipped scrollable body
+    /// (relative to `ARTIST_BODY_TOP`). Returns `(discog_y, releases_y, related_y, total_h)`.
+    pub fn artist_section_offsets(&self) -> (f32, f32, f32, f32) {
+        let top_n = self.artist_detail.page.top_tracks.len().min(10);
+        let discog_y = if top_n > 0 {
+            32.0 + top_n as f32 * TRACK_ROW_STRIDE + 20.0
+        } else {
+            0.0
+        };
+        let releases_y = discog_y + 48.0;
+        let rel_count = self.artist_filtered_release_count();
+        let rel_rows = (rel_count + 4) / 5;
+        let related_y = if rel_rows > 0 {
+            releases_y + rel_rows as f32 * ARTIST_CARD_ROW_STEP + 16.0
+        } else {
+            releases_y + 36.0
+        };
+        let related_n = self.artist_detail.page.related_artists.len().min(5);
+        let total_h = if related_n > 0 {
+            related_y + 34.0 + ARTIST_RELATED_H + 16.0
+        } else {
+            related_y + 16.0
+        };
+        (discog_y, releases_y, related_y, total_h)
+    }
+
+    /// Returns the currently focused track and optional source playlist ID for the Track Context Menu.
+    pub fn focused_track(&self) -> Option<(Track, Option<String>)> {
+        match (self.screen, self.focus) {
+            (ScreenId::CollectionDetail, FocusZone::CollectionTrack(idx)) => {
+                let tr = self.collection_detail.tracks.get(idx)?.clone();
+                let pl_id = self
+                    .collection_detail
+                    .uri
+                    .strip_prefix("spotify:playlist:")
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                Some((tr, pl_id))
+            }
+            (ScreenId::Library, FocusZone::LibraryItem(idx))
+                if self.library_tab == LibraryTab::LikedSongs =>
+            {
+                Some((self.liked_tracks.get(idx)?.clone(), None))
+            }
+            (ScreenId::Search, FocusZone::SearchResult(idx)) => match self.search_filter {
+                SearchFilter::Tracks | SearchFilter::All => {
+                    Some((self.search_results.tracks.get(idx)?.clone(), None))
+                }
+                _ => None,
+            },
+            (ScreenId::Queue, FocusZone::QueueTrack(idx)) => {
+                Some((self.queue_up_next.get(idx)?.clone(), None))
+            }
+            (ScreenId::Radio, FocusZone::RadioTrack(idx)) => {
+                Some((self.radio.tracks.get(idx)?.clone(), None))
+            }
+            (ScreenId::ArtistDetail, FocusZone::ArtistTrack(idx)) => {
+                Some((self.artist_detail.page.top_tracks.get(idx)?.clone(), None))
+            }
+            _ => None,
+        }
+    }
+
+    /// Opens the modal Track Context Menu for the currently focused track.
+    pub fn open_track_menu(&mut self) -> bool {
+        let Some((track, source_playlist_id)) = self.focused_track() else {
+            return false;
+        };
+        let is_liked = track.liked || self.liked_tracks.iter().any(|t| t.id == track.id);
+        self.track_menu = Some(TrackContextMenuState {
+            track,
+            source_playlist_id,
+            is_liked,
+            selected_idx: 0,
+            picking_playlist: false,
+            playlist_idx: 0,
+            return_focus: self.focus,
+        });
+        true
     }
 
     pub fn clear_lyrics(&mut self) {
@@ -807,10 +1146,23 @@ impl UiState {
             changed = true;
         }
 
+        // Long-press OK (>= 450 ms) opens the Track Context Menu
+        if let Some(ref mut held_ms) = self.enter_held_ms {
+            if !self.enter_long_triggered {
+                *held_ms += clamped_dt * 1000.0;
+                if *held_ms >= 450.0 {
+                    self.enter_long_triggered = true;
+                    if self.open_track_menu() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         changed
     }
 
-    /// Returns `true` while smooth scroll, rail, screen, focus, or toast animations are still settling.
+    /// Returns `true` while smooth scroll, rail, screen, focus, toast, or long-press timer is active.
     pub fn is_animating(&self) -> bool {
         let target_rail = if self.is_rail_expanded() {
             crate::theme::RAIL_EXPANDED_W
@@ -823,6 +1175,7 @@ impl UiState {
             || self.screen_enter_anim < 1.0
             || self.focus_anim < 1.0
             || (target_toast - self.toast_anim).abs() > 0.01
+            || (self.enter_held_ms.is_some() && !self.enter_long_triggered)
     }
 
     /// Builds up to 8 Quick-Access shortcut tiles for the Spotify TV 2×4 top grid.
@@ -845,7 +1198,9 @@ impl UiState {
                     ShortcutCard {
                         id: "liked".into(),
                         uri: "spotify:collection:tracks".into(),
-                        title: "Liked Songs".into(),
+                        title: spotirust_core::i18n::strings(self.ui_lang)
+                            .library_liked_songs
+                            .into(),
                         subtitle: format!("{} songs", self.liked_tracks.len()),
                         kind: ContentKind::LikedSongs,
                         image_url: String::new(),
@@ -1162,7 +1517,9 @@ impl UiState {
                 return Some(ShortcutCard {
                     id: "liked".into(),
                     uri: "spotify:collection:tracks".into(),
-                    title: "Liked Songs".into(),
+                    title: spotirust_core::i18n::strings(self.ui_lang)
+                        .library_liked_songs
+                        .into(),
                     subtitle: format!("{} songs", self.liked_tracks.len()),
                     kind: ContentKind::LikedSongs,
                     image_url: String::new(),
@@ -1446,6 +1803,11 @@ impl UiState {
                 let total_h = self.lyrics.lines.len() as f32 * LYRICS_ROW_STRIDE;
                 (total_h - vis).max(0.0)
             }
+            ScreenId::ArtistDetail => {
+                let vis = (limit_y - ARTIST_BODY_TOP).max(TRACK_ROW_H);
+                let (_, _, _, total_h) = self.artist_section_offsets();
+                (total_h - vis).max(0.0)
+            }
             ScreenId::Home => 640.0,
             _ => 0.0,
         }
@@ -1537,6 +1899,44 @@ impl UiState {
                     visible_h,
                 );
             }
+            (ScreenId::ArtistDetail, FocusZone::ArtistAction(_)) => {
+                self.target_scroll_y = 0.0;
+            }
+            (ScreenId::ArtistDetail, FocusZone::ArtistTrack(idx)) => {
+                let visible_h = (limit_y - ARTIST_BODY_TOP).max(TRACK_ROW_H);
+                scroll_item_into_view(
+                    &mut self.target_scroll_y,
+                    32.0 + idx as f32 * TRACK_ROW_STRIDE,
+                    TRACK_ROW_H,
+                    visible_h,
+                );
+            }
+            (ScreenId::ArtistDetail, FocusZone::ArtistFilter(_)) => {
+                let visible_h = (limit_y - ARTIST_BODY_TOP).max(TRACK_ROW_H);
+                let (discog_y, _, _, _) = self.artist_section_offsets();
+                scroll_item_into_view(&mut self.target_scroll_y, discog_y, 44.0, visible_h);
+            }
+            (ScreenId::ArtistDetail, FocusZone::ArtistRelease(idx)) => {
+                let visible_h = (limit_y - ARTIST_BODY_TOP).max(ARTIST_CARD_H);
+                let (_, releases_y, _, _) = self.artist_section_offsets();
+                let row = idx / 5;
+                scroll_item_into_view(
+                    &mut self.target_scroll_y,
+                    releases_y + row as f32 * ARTIST_CARD_ROW_STEP,
+                    ARTIST_CARD_H,
+                    visible_h,
+                );
+            }
+            (ScreenId::ArtistDetail, FocusZone::ArtistRelated(_)) => {
+                let visible_h = (limit_y - ARTIST_BODY_TOP).max(ARTIST_RELATED_H);
+                let (_, _, related_y, _) = self.artist_section_offsets();
+                scroll_item_into_view(
+                    &mut self.target_scroll_y,
+                    related_y + 34.0,
+                    ARTIST_RELATED_H,
+                    visible_h,
+                );
+            }
             _ => {}
         }
     }
@@ -1577,27 +1977,78 @@ impl UiState {
         let prev_repeat = self.playback.repeat;
         let prev_progress = self.playback.progress_ms;
         let prev_jam_guests = self.show_jam_guests;
+        let prev_artist_filter = self.artist_detail.discography_filter;
+        let prev_artist_follow = self.artist_detail.page.is_following;
+        let prev_menu_state = self
+            .track_menu
+            .as_ref()
+            .map(|m| (m.selected_idx, m.picking_playlist, m.playlist_idx, m.is_liked));
 
         match event {
             PlatformEvent::Quit => {
                 actions.push(UiAction::Quit);
             }
             PlatformEvent::Wheel(delta) => {
-                if self.screen == ScreenId::Lyrics {
-                    self.lyrics_auto_sync = false;
+                if self.track_menu.is_some() {
+                    if delta < 0 {
+                        self.handle_track_menu_key(RemoteKey::Down, actions);
+                    } else if delta > 0 {
+                        self.handle_track_menu_key(RemoteKey::Up, actions);
+                    }
+                } else {
+                    if self.screen == ScreenId::Lyrics {
+                        self.lyrics_auto_sync = false;
+                    }
+                    let step = -delta as f32 * 48.0;
+                    let max_scroll = self.max_scroll_for_screen();
+                    self.target_scroll_y = (self.target_scroll_y + step).clamp(0.0, max_scroll);
+                    // Do NOT call `ensure_focus_visible()` after wheel scrolling or it would
+                    // immediately reset `target_scroll_y` back to the focused item.
                 }
-                let step = -delta as f32 * 48.0;
-                let max_scroll = self.max_scroll_for_screen();
-                self.target_scroll_y = (self.target_scroll_y + step).clamp(0.0, max_scroll);
-                // Do NOT call `ensure_focus_visible()` after wheel scrolling or it would
-                // immediately reset `target_scroll_y` back to the focused item.
             }
             PlatformEvent::PointerClick { x, y } => {
-                self.handle_pointer_click(x as f32, y as f32, actions);
+                self.enter_held_ms = None;
+                self.enter_long_triggered = false;
+                if self.track_menu.is_some() {
+                    self.handle_track_menu_pointer_click(x as f32, y as f32, actions);
+                } else {
+                    self.handle_pointer_click(x as f32, y as f32, actions);
+                }
             }
-            PlatformEvent::Key(key) => {
-                self.handle_key(key, actions);
-                self.ensure_focus_visible();
+            PlatformEvent::Key(RemoteKey::Enter) => {
+                if self.track_menu.is_some() {
+                    self.handle_track_menu_key(RemoteKey::Enter, actions);
+                } else if self.focused_track().is_some() {
+                    // Defer short-press play until KeyUp(Enter); hold >= 450 ms opens TrackContextMenu
+                    self.enter_held_ms = Some(0.0);
+                    self.enter_long_triggered = false;
+                } else {
+                    self.handle_key(RemoteKey::Enter, actions);
+                    self.ensure_focus_visible();
+                }
+            }
+            PlatformEvent::KeyRepeat(RemoteKey::Enter) => {
+                // Keep long-press hold timer running without firing duplicate Enter
+            }
+            PlatformEvent::KeyUp(RemoteKey::Enter) => {
+                let was_held = self.enter_held_ms.take().is_some();
+                let long_fired = self.enter_long_triggered;
+                self.enter_long_triggered = false;
+                if was_held && !long_fired && self.track_menu.is_none() {
+                    self.handle_key(RemoteKey::Enter, actions);
+                    self.ensure_focus_visible();
+                }
+            }
+            PlatformEvent::KeyUp(_) => {}
+            PlatformEvent::Key(key) | PlatformEvent::KeyRepeat(key) => {
+                self.enter_held_ms = None;
+                self.enter_long_triggered = false;
+                if self.track_menu.is_some() {
+                    self.handle_track_menu_key(key, actions);
+                } else {
+                    self.handle_key(key, actions);
+                    self.ensure_focus_visible();
+                }
             }
             _ => {}
         }
@@ -1605,6 +2056,10 @@ impl UiState {
         if self.focus != prev_focus {
             self.focus_anim = 0.0;
         }
+        let cur_menu_state = self
+            .track_menu
+            .as_ref()
+            .map(|m| (m.selected_idx, m.picking_playlist, m.playlist_idx, m.is_liked));
         !actions.is_empty()
             || self.screen != prev_screen
             || self.focus != prev_focus
@@ -1621,6 +2076,9 @@ impl UiState {
             || self.playback.repeat != prev_repeat
             || self.playback.progress_ms != prev_progress
             || self.show_jam_guests != prev_jam_guests
+            || self.artist_detail.discography_filter != prev_artist_filter
+            || self.artist_detail.page.is_following != prev_artist_follow
+            || cur_menu_state != prev_menu_state
     }
 
     fn handle_pointer_click(&mut self, x: f32, y: f32, actions: &mut Vec<UiAction>) {
@@ -1860,9 +2318,32 @@ impl UiState {
                     {
                         self.focus = FocusZone::SearchResult(idx);
                         if let Some(item) = self.search_item_at(idx) {
-                            if item.kind == ContentKind::Track {
+                            if item.kind == ContentKind::Artist
+                                || Self::extract_artist_id(&item.uri).is_some()
+                            {
+                                let artist_id = Self::extract_artist_id(&item.uri)
+                                    .unwrap_or(&item.uri)
+                                    .to_string();
+                                self.open_artist(
+                                    artist_id.clone(),
+                                    item.title.clone(),
+                                    item.image_url.clone(),
+                                );
+                                actions.push(UiAction::OpenArtist {
+                                    artist_id,
+                                    name: item.title,
+                                    image_url: item.image_url,
+                                });
+                            } else if item.kind == ContentKind::Track {
                                 actions.push(UiAction::PlayUri(item.uri));
                             } else {
+                                self.open_collection(
+                                    item.uri.clone(),
+                                    item.title.clone(),
+                                    item.subtitle.clone(),
+                                    item.image_url.clone(),
+                                    item.kind,
+                                );
                                 actions.push(UiAction::OpenCollection {
                                     uri: item.uri,
                                     title: item.title,
@@ -1900,32 +2381,20 @@ impl UiState {
                 return;
             }
             RemoteKey::Play => {
-                if !self.playback.is_playing {
-                    self.playback.is_playing = true;
-                    actions.push(UiAction::TogglePlayPause);
-                }
+                self.playback.is_playing = true;
+                actions.push(UiAction::Play);
                 return;
             }
             RemoteKey::Pause | RemoteKey::Stop => {
-                if self.playback.is_playing {
-                    self.playback.is_playing = false;
-                    actions.push(UiAction::TogglePlayPause);
-                }
+                self.playback.is_playing = false;
+                actions.push(UiAction::Pause);
                 return;
             }
-            RemoteKey::FastForward => {
-                actions.push(UiAction::SeekRelativeMs(10_000));
-                return;
-            }
-            RemoteKey::Rewind => {
-                actions.push(UiAction::SeekRelativeMs(-10_000));
-                return;
-            }
-            RemoteKey::NextTrack => {
+            RemoteKey::FastForward | RemoteKey::NextTrack => {
                 actions.push(UiAction::NextTrack);
                 return;
             }
-            RemoteKey::PrevTrack => {
+            RemoteKey::Rewind | RemoteKey::PrevTrack => {
                 actions.push(UiAction::PrevTrack);
                 return;
             }
@@ -1987,7 +2456,8 @@ impl UiState {
                 | ScreenId::Lyrics
                 | ScreenId::Queue
                 | ScreenId::Radio
-                | ScreenId::Jam => {
+                | ScreenId::Jam
+                | ScreenId::ArtistDetail => {
                     if let Some(prev) = self.go_back() {
                         actions.push(UiAction::Navigate(prev));
                     }
@@ -2065,6 +2535,7 @@ impl UiState {
             ScreenId::Login => self.handle_login_key(key, actions),
             ScreenId::Radio => self.handle_radio_key(key, actions),
             ScreenId::Jam => self.handle_jam_key(key, actions),
+            ScreenId::ArtistDetail => self.handle_artist_key(key, actions),
         }
     }
 
@@ -2215,8 +2686,33 @@ impl UiState {
                     kind: ContentKind::Playlist,
                 });
             }
+            ContentKind::Artist => {
+                let artist_id = Self::extract_artist_id(&card.uri)
+                    .unwrap_or(&card.id)
+                    .to_string();
+                self.open_artist(
+                    artist_id.clone(),
+                    card.title.clone(),
+                    card.image_url.clone(),
+                );
+                actions.push(UiAction::OpenArtist {
+                    artist_id,
+                    name: card.title.clone(),
+                    image_url: card.image_url.clone(),
+                });
+            }
             _ => {
-                actions.push(UiAction::PlayUri(card.uri.clone()));
+                if let Some(artist_id) = Self::extract_artist_id(&card.uri) {
+                    let aid = artist_id.to_string();
+                    self.open_artist(aid.clone(), card.title.clone(), card.image_url.clone());
+                    actions.push(UiAction::OpenArtist {
+                        artist_id: aid,
+                        name: card.title.clone(),
+                        image_url: card.image_url.clone(),
+                    });
+                } else {
+                    actions.push(UiAction::PlayUri(card.uri.clone()));
+                }
             }
         }
     }
@@ -2541,7 +3037,9 @@ impl UiState {
             LibraryTab::Playlists => {
                 if idx == 0 {
                     let uri = "spotify:collection:tracks".to_string();
-                    let title = "Liked Songs".to_string();
+                    let title = spotirust_core::i18n::strings(self.ui_lang)
+                        .library_liked_songs
+                        .to_string();
                     let sub = format!("{} tracks", self.liked_tracks.len());
                     self.open_collection(
                         uri.clone(),
@@ -2606,8 +3104,20 @@ impl UiState {
                 }
             }
             LibraryTab::Artists => {
-                if let Some(ar) = self.artists.get(idx) {
-                    actions.push(UiAction::PlayUri(ar.uri.clone()));
+                if let Some(ar) = self.artists.get(idx).cloned() {
+                    let artist_id = if !ar.id.is_empty() {
+                        ar.id
+                    } else {
+                        Self::extract_artist_id(&ar.uri)
+                            .unwrap_or(&ar.uri)
+                            .to_string()
+                    };
+                    self.open_artist(artist_id.clone(), ar.name.clone(), String::new());
+                    actions.push(UiAction::OpenArtist {
+                        artist_id,
+                        name: ar.name,
+                        image_url: String::new(),
+                    });
                 }
             }
             LibraryTab::Podcasts => {
@@ -2793,8 +3303,37 @@ impl UiState {
                                 kind: item.kind,
                             });
                         }
+                        ContentKind::Artist => {
+                            let artist_id = Self::extract_artist_id(&item.uri)
+                                .unwrap_or(&item.uri)
+                                .to_string();
+                            self.open_artist(
+                                artist_id.clone(),
+                                item.title.clone(),
+                                item.image_url.clone(),
+                            );
+                            actions.push(UiAction::OpenArtist {
+                                artist_id,
+                                name: item.title,
+                                image_url: item.image_url,
+                            });
+                        }
                         _ => {
-                            actions.push(UiAction::PlayUri(item.uri));
+                            if let Some(artist_id) = Self::extract_artist_id(&item.uri) {
+                                let aid = artist_id.to_string();
+                                self.open_artist(
+                                    aid.clone(),
+                                    item.title.clone(),
+                                    item.image_url.clone(),
+                                );
+                                actions.push(UiAction::OpenArtist {
+                                    artist_id: aid,
+                                    name: item.title,
+                                    image_url: item.image_url,
+                                });
+                            } else {
+                                actions.push(UiAction::PlayUri(item.uri));
+                            }
                         }
                     }
                 }
@@ -2959,6 +3498,374 @@ impl UiState {
                 actions.push(UiAction::ToggleJamGuests);
             }
             _ => {}
+        }
+    }
+
+    fn handle_artist_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
+        let top_n = self.artist_detail.page.top_tracks.len().min(10);
+        let rel_n = self.artist_filtered_release_count();
+        let related_n = self.artist_detail.page.related_artists.len().min(5);
+        match (self.focus, key) {
+            (FocusZone::ArtistAction(idx), RemoteKey::Left) => {
+                if idx > 0 {
+                    self.focus = FocusZone::ArtistAction(idx - 1);
+                } else {
+                    self.focus_rail();
+                }
+            }
+            (FocusZone::ArtistAction(idx), RemoteKey::Right) => {
+                if idx + 1 < 4 {
+                    self.focus = FocusZone::ArtistAction(idx + 1);
+                }
+            }
+            (FocusZone::ArtistAction(_), RemoteKey::Up) => {
+                if self.playback.track.is_some() {
+                    self.focus = FocusZone::TopNowPlaying;
+                }
+            }
+            (FocusZone::ArtistAction(_), RemoteKey::Down) => {
+                if top_n > 0 {
+                    self.focus = FocusZone::ArtistTrack(0);
+                } else {
+                    self.focus = FocusZone::ArtistFilter(self.artist_detail.discography_filter.index());
+                }
+            }
+            (FocusZone::ArtistAction(0), RemoteKey::Enter) => {
+                actions.push(UiAction::PlayArtistTopTracks {
+                    artist_id: self.artist_detail.artist_id.clone(),
+                    start_index: 0,
+                    shuffle: false,
+                });
+            }
+            (FocusZone::ArtistAction(1), RemoteKey::Enter) => {
+                actions.push(UiAction::PlayArtistTopTracks {
+                    artist_id: self.artist_detail.artist_id.clone(),
+                    start_index: 0,
+                    shuffle: true,
+                });
+            }
+            (FocusZone::ArtistAction(2), RemoteKey::Enter) => {
+                let currently_following = self.artist_detail.page.is_following;
+                self.artist_detail.page.is_following = !currently_following;
+                actions.push(UiAction::ToggleFollowArtist {
+                    artist_id: self.artist_detail.artist_id.clone(),
+                    currently_following,
+                });
+            }
+            (FocusZone::ArtistAction(3), RemoteKey::Enter) => {
+                let uri = if !self.artist_detail.page.artist.uri.is_empty() {
+                    self.artist_detail.page.artist.uri.clone()
+                } else {
+                    format!("spotify:artist:{}", self.artist_detail.artist_id)
+                };
+                actions.push(UiAction::StartRadio(uri));
+            }
+            (FocusZone::ArtistTrack(_), RemoteKey::Left) => self.focus_rail(),
+            (FocusZone::ArtistTrack(idx), RemoteKey::Up) => {
+                if idx > 0 {
+                    self.focus = FocusZone::ArtistTrack(idx - 1);
+                } else {
+                    self.focus = FocusZone::ArtistAction(0);
+                }
+            }
+            (FocusZone::ArtistTrack(idx), RemoteKey::Down) => {
+                if idx + 1 < top_n {
+                    self.focus = FocusZone::ArtistTrack(idx + 1);
+                } else {
+                    self.focus = FocusZone::ArtistFilter(self.artist_detail.discography_filter.index());
+                }
+            }
+            (FocusZone::ArtistTrack(idx), RemoteKey::Enter) => {
+                actions.push(UiAction::PlayArtistTopTracks {
+                    artist_id: self.artist_detail.artist_id.clone(),
+                    start_index: idx,
+                    shuffle: false,
+                });
+            }
+            (FocusZone::ArtistFilter(i), RemoteKey::Left) => {
+                if i > 0 {
+                    let next = i - 1;
+                    self.artist_detail.discography_filter = ArtistDiscographyFilter::ALL[next];
+                    self.focus = FocusZone::ArtistFilter(next);
+                } else {
+                    self.focus_rail();
+                }
+            }
+            (FocusZone::ArtistFilter(i), RemoteKey::Right) => {
+                if i + 1 < ArtistDiscographyFilter::ALL.len() {
+                    let next = i + 1;
+                    self.artist_detail.discography_filter = ArtistDiscographyFilter::ALL[next];
+                    self.focus = FocusZone::ArtistFilter(next);
+                }
+            }
+            (FocusZone::ArtistFilter(_), RemoteKey::Up) => {
+                if top_n > 0 {
+                    self.focus = FocusZone::ArtistTrack(top_n - 1);
+                } else {
+                    self.focus = FocusZone::ArtistAction(0);
+                }
+            }
+            (FocusZone::ArtistFilter(_), RemoteKey::Down)
+            | (FocusZone::ArtistFilter(_), RemoteKey::Enter) => {
+                if rel_n > 0 {
+                    self.focus = FocusZone::ArtistRelease(0);
+                } else if related_n > 0 {
+                    self.focus = FocusZone::ArtistRelated(0);
+                }
+            }
+            (FocusZone::ArtistRelease(idx), RemoteKey::Left) => {
+                if idx % 5 == 0 {
+                    self.focus_rail();
+                } else {
+                    self.focus = FocusZone::ArtistRelease(idx - 1);
+                }
+            }
+            (FocusZone::ArtistRelease(idx), RemoteKey::Right) => {
+                if idx + 1 < rel_n {
+                    self.focus = FocusZone::ArtistRelease(idx + 1);
+                }
+            }
+            (FocusZone::ArtistRelease(idx), RemoteKey::Up) => {
+                if idx >= 5 {
+                    self.focus = FocusZone::ArtistRelease(idx - 5);
+                } else {
+                    self.focus = FocusZone::ArtistFilter(self.artist_detail.discography_filter.index());
+                }
+            }
+            (FocusZone::ArtistRelease(idx), RemoteKey::Down) => {
+                if idx + 5 < rel_n {
+                    self.focus = FocusZone::ArtistRelease(idx + 5);
+                } else if rel_n > 0 && (idx / 5) < (rel_n - 1) / 5 {
+                    self.focus = FocusZone::ArtistRelease(rel_n - 1);
+                } else if related_n > 0 {
+                    self.focus = FocusZone::ArtistRelated((idx % 5).min(related_n - 1));
+                }
+            }
+            (FocusZone::ArtistRelease(idx), RemoteKey::Enter) => {
+                if let Some(al) = self.artist_filtered_release_at(idx).cloned() {
+                    let img = al.best_image_url().unwrap_or("").to_string();
+                    let sub = al.year().unwrap_or("Album").to_string();
+                    self.open_collection(
+                        al.uri.clone(),
+                        al.name.clone(),
+                        sub.clone(),
+                        img.clone(),
+                        ContentKind::Album,
+                    );
+                    actions.push(UiAction::OpenCollection {
+                        uri: al.uri,
+                        title: al.name,
+                        subtitle: sub,
+                        image_url: img,
+                        kind: ContentKind::Album,
+                    });
+                }
+            }
+            (FocusZone::ArtistRelated(idx), RemoteKey::Left) => {
+                if idx > 0 {
+                    self.focus = FocusZone::ArtistRelated(idx - 1);
+                } else {
+                    self.focus_rail();
+                }
+            }
+            (FocusZone::ArtistRelated(idx), RemoteKey::Right) => {
+                if idx + 1 < related_n {
+                    self.focus = FocusZone::ArtistRelated(idx + 1);
+                }
+            }
+            (FocusZone::ArtistRelated(idx), RemoteKey::Up) => {
+                if rel_n > 0 {
+                    let last_row_start = ((rel_n - 1) / 5) * 5;
+                    self.focus = FocusZone::ArtistRelease((last_row_start + idx).min(rel_n - 1));
+                } else {
+                    self.focus = FocusZone::ArtistFilter(self.artist_detail.discography_filter.index());
+                }
+            }
+            (FocusZone::ArtistRelated(idx), RemoteKey::Enter) => {
+                if let Some(rel) = self.artist_detail.page.related_artists.get(idx).cloned() {
+                    let img = rel.best_image_url().unwrap_or("").to_string();
+                    self.open_artist(rel.id.clone(), rel.name.clone(), img.clone());
+                    actions.push(UiAction::OpenArtist {
+                        artist_id: rel.id,
+                        name: rel.name,
+                        image_url: img,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_track_menu_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
+        let Some(menu) = self.track_menu.as_mut() else {
+            return;
+        };
+        if menu.picking_playlist {
+            let pl_count = self.playlists.len();
+            match key {
+                RemoteKey::Up => {
+                    if menu.playlist_idx > 0 {
+                        menu.playlist_idx -= 1;
+                    }
+                }
+                RemoteKey::Down => {
+                    if menu.playlist_idx + 1 < pl_count {
+                        menu.playlist_idx += 1;
+                    }
+                }
+                RemoteKey::Back | RemoteKey::Left => {
+                    menu.picking_playlist = false;
+                }
+                RemoteKey::Enter => {
+                    let pl_idx = menu.playlist_idx;
+                    let return_focus = menu.return_focus;
+                    let track_uri = menu.track.uri.clone();
+                    if let Some(pl) = self.playlists.get(pl_idx) {
+                        actions.push(UiAction::AddTrackToPlaylist {
+                            playlist_id: pl.id.clone(),
+                            playlist_name: pl.name.clone(),
+                            track_uri,
+                        });
+                    }
+                    self.track_menu = None;
+                    self.focus = return_focus;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let (items, count) = menu.items();
+        match key {
+            RemoteKey::Up => {
+                if menu.selected_idx > 0 {
+                    menu.selected_idx -= 1;
+                } else if count > 0 {
+                    menu.selected_idx = count - 1;
+                }
+            }
+            RemoteKey::Down => {
+                if menu.selected_idx + 1 < count {
+                    menu.selected_idx += 1;
+                } else {
+                    menu.selected_idx = 0;
+                }
+            }
+            RemoteKey::Back | RemoteKey::Left => {
+                let return_focus = menu.return_focus;
+                self.track_menu = None;
+                self.focus = return_focus;
+            }
+            RemoteKey::Enter => {
+                let sel = items[menu.selected_idx.min(count.saturating_sub(1))];
+                if sel == TrackMenuItem::AddToPlaylist {
+                    if !self.playlists.is_empty() {
+                        menu.picking_playlist = true;
+                        menu.playlist_idx = 0;
+                    }
+                    return;
+                }
+                let menu_owned = self.track_menu.take().unwrap();
+                self.focus = menu_owned.return_focus;
+                match sel {
+                    TrackMenuItem::PlayNext => {
+                        actions.push(UiAction::PlayTrackNext(menu_owned.track));
+                    }
+                    TrackMenuItem::AddToQueue => {
+                        actions.push(UiAction::AddTrackToQueue(menu_owned.track));
+                    }
+                    TrackMenuItem::ToggleLike => {
+                        if let Some(ref mut cur) = self.playback.track {
+                            if cur.id == menu_owned.track.id {
+                                cur.liked = !cur.liked;
+                            }
+                        }
+                        actions.push(UiAction::ToggleLikeTrack(menu_owned.track));
+                    }
+                    TrackMenuItem::AddToPlaylist => {}
+                    TrackMenuItem::RemoveFromPlaylist => {
+                        if let Some(playlist_id) = menu_owned.source_playlist_id {
+                            actions.push(UiAction::RemoveTrackFromPlaylist {
+                                playlist_id,
+                                track_uri: menu_owned.track.uri,
+                            });
+                        }
+                    }
+                    TrackMenuItem::TrackRadio => {
+                        actions.push(UiAction::StartRadio(menu_owned.track.uri));
+                    }
+                    TrackMenuItem::GoToArtist => {
+                        if let Some(ar) = menu_owned.track.artists.first() {
+                            let artist_id = if !ar.id.is_empty() {
+                                ar.id.clone()
+                            } else {
+                                Self::extract_artist_id(&ar.uri)
+                                    .unwrap_or(&ar.uri)
+                                    .to_string()
+                            };
+                            self.open_artist(artist_id.clone(), ar.name.clone(), String::new());
+                            actions.push(UiAction::OpenArtist {
+                                artist_id,
+                                name: ar.name.clone(),
+                                image_url: String::new(),
+                            });
+                        }
+                    }
+                    TrackMenuItem::GoToAlbum => {
+                        let al = &menu_owned.track.album;
+                        let uri = if !al.uri.is_empty() {
+                            al.uri.clone()
+                        } else if !al.id.is_empty() {
+                            format!("spotify:album:{}", al.id)
+                        } else {
+                            String::new()
+                        };
+                        if !uri.is_empty() {
+                            let img = al.best_image_url().unwrap_or("").to_string();
+                            let sub = menu_owned.track.artists_display();
+                            self.open_collection(
+                                uri,
+                                al.name.clone(),
+                                sub,
+                                img,
+                                ContentKind::Album,
+                            );
+                        }
+                        actions.push(UiAction::OpenAlbumFromTrack(menu_owned.track));
+                    }
+                    TrackMenuItem::Cancel => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_track_menu_pointer_click(&mut self, x: f32, y: f32, actions: &mut Vec<UiAction>) {
+        // Modal card centered at x=390..890 (w=500), y=92..628
+        if x < 390.0 || x > 890.0 || y < 92.0 || y > 628.0 {
+            if let Some(menu) = self.track_menu.take() {
+                self.focus = menu.return_focus;
+            }
+            return;
+        }
+        let row_top = 192.0;
+        let row_h = 44.0;
+        if y >= row_top {
+            let idx = ((y - row_top) / row_h).floor() as usize;
+            if let Some(ref mut menu) = self.track_menu {
+                if menu.picking_playlist {
+                    if idx < self.playlists.len() {
+                        menu.playlist_idx = idx;
+                        self.handle_track_menu_key(RemoteKey::Enter, actions);
+                    }
+                } else {
+                    let (_, count) = menu.items();
+                    if idx < count {
+                        menu.selected_idx = idx;
+                        self.handle_track_menu_key(RemoteKey::Enter, actions);
+                    }
+                }
+            }
         }
     }
 
@@ -3278,6 +4185,72 @@ impl UiState {
         st.albums = albums.clone();
         st.artists = artists.clone();
         st.search_query = "LUNA".into();
+        st.artist_detail = ArtistDetailState {
+            artist_id: "ar1".into(),
+            page: ArtistPage {
+                artist: ArtistProfile {
+                    id: "ar1".into(),
+                    uri: "spotify:artist:ar1".into(),
+                    name: "Ethel Cain".into(),
+                    images: vec![ImageRef {
+                        url: "https://i.scdn.co/image/demo_al1".into(),
+                        width: 640,
+                        height: 640,
+                    }],
+                    genres: vec!["dream pop".into(), "indie rock".into()],
+                    followers: 1_842_300,
+                    popularity: 78,
+                },
+                top_tracks: tracks.clone(),
+                albums: albums.clone(),
+                singles: vec![albums[1].clone()],
+                appears_on: vec![albums[2].clone()],
+                related_artists: vec![
+                    ArtistProfile {
+                        id: "ar2".into(),
+                        uri: "spotify:artist:ar2".into(),
+                        name: "Luna Li".into(),
+                        images: vec![ImageRef {
+                            url: "https://i.scdn.co/image/demo_al2".into(),
+                            width: 640,
+                            height: 640,
+                        }],
+                        genres: Vec::new(),
+                        followers: 420_000,
+                        popularity: 64,
+                    },
+                    ArtistProfile {
+                        id: "ar3".into(),
+                        uri: "spotify:artist:ar3".into(),
+                        name: "M83".into(),
+                        images: vec![ImageRef {
+                            url: "https://i.scdn.co/image/demo_al3".into(),
+                            width: 640,
+                            height: 640,
+                        }],
+                        genres: Vec::new(),
+                        followers: 3_120_000,
+                        popularity: 75,
+                    },
+                    ArtistProfile {
+                        id: "ar4".into(),
+                        uri: "spotify:artist:ar4".into(),
+                        name: "Kavinsky".into(),
+                        images: vec![ImageRef {
+                            url: "https://i.scdn.co/image/demo_al4".into(),
+                            width: 640,
+                            height: 640,
+                        }],
+                        genres: Vec::new(),
+                        followers: 1_950_000,
+                        popularity: 71,
+                    },
+                ],
+                is_following: false,
+            },
+            loading: false,
+            discography_filter: ArtistDiscographyFilter::All,
+        };
         st.search_results = SearchResults {
             query: "LUNA".into(),
             tracks: tracks.clone(),
@@ -3393,10 +4366,12 @@ mod tests {
         let shuf = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
         assert_eq!(shuf, vec![UiAction::PlayCollectionShuffled("spotify:playlist:pl1".into())]);
 
-        // Down enters track list
+        // Down enters track list (short-press Enter fires on KeyUp)
         st.handle_event(PlatformEvent::Key(RemoteKey::Down));
         assert_eq!(st.focus, FocusZone::CollectionTrack(0));
-        let play_tr = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        let down_tr = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert!(down_tr.is_empty());
+        let play_tr = st.handle_event(PlatformEvent::KeyUp(RemoteKey::Enter));
         assert_eq!(play_tr, vec![UiAction::PlayUri("spotify:track:t1".into())]);
 
         // Back pops cleanly to Home
@@ -3659,9 +4634,10 @@ mod tests {
         assert_eq!(st_tabs.scroll_y, 0.0);
         assert_eq!(st_tabs.library_item_count(), st_tabs.liked_tracks.len());
 
-        // Liked Songs tab Enter plays the track directly
+        // Liked Songs tab short-press Enter (Key + KeyUp) plays the track directly
         st_tabs.handle_event(PlatformEvent::Key(RemoteKey::Down));
-        let play_acts = st_tabs.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        let _ = st_tabs.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        let play_acts = st_tabs.handle_event(PlatformEvent::KeyUp(RemoteKey::Enter));
         assert!(matches!(play_acts.first(), Some(UiAction::PlayUri(_))));
     }
 
@@ -4093,7 +5069,8 @@ mod tests {
 
         let mut st_q = UiState::demo_for_screen(ScreenId::Queue);
         st_q.focus = FocusZone::QueueTrack(2);
-        let a_enter = st_q.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        let _ = st_q.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        let a_enter = st_q.handle_event(PlatformEvent::KeyUp(RemoteKey::Enter));
         assert_eq!(a_enter, vec![UiAction::JumpToQueueIndex(2)]);
 
         let click_row1_y = (QUEUE_LIST_TOP + TRACK_ROW_STRIDE + 10.0) as i32;
@@ -4133,5 +5110,167 @@ mod tests {
         assert_eq!(st_s.search_filter, SearchFilter::Playlists);
         assert_eq!(st_s.scroll_y, 0.0);
         assert_eq!(st_s.target_scroll_y, 0.0);
+    }
+
+    #[test]
+    fn test_artist_detail_navigation_filters_follow_and_open_from_library_and_search() {
+        // Open from Library -> Artists
+        let mut st = UiState::demo_for_screen(ScreenId::Library);
+        st.library_tab = LibraryTab::Artists;
+        st.focus = FocusZone::LibraryItem(0);
+        let acts = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st.screen, ScreenId::ArtistDetail);
+        assert_eq!(st.focus, FocusZone::ArtistAction(0));
+        assert!(matches!(
+            acts.first(),
+            Some(UiAction::OpenArtist { artist_id, .. }) if artist_id == "ar1"
+        ));
+
+        // Open from Search -> Artists
+        let mut st_s = UiState::demo_for_screen(ScreenId::Search);
+        st_s.search_filter = SearchFilter::Artists;
+        st_s.focus = FocusZone::SearchResult(1);
+        let s_acts = st_s.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st_s.screen, ScreenId::ArtistDetail);
+        assert!(matches!(
+            s_acts.first(),
+            Some(UiAction::OpenArtist { artist_id, .. }) if artist_id == "ar2"
+        ));
+
+        // ArtistDetail actions: Play, Shuffle, Follow, Radio
+        let mut st_a = UiState::demo_for_screen(ScreenId::ArtistDetail);
+        assert_eq!(ScreenId::ArtistDetail.rail_index(), None);
+        assert_eq!(
+            st_a.handle_event(PlatformEvent::Key(RemoteKey::Enter)),
+            vec![UiAction::PlayArtistTopTracks {
+                artist_id: "ar1".into(),
+                start_index: 0,
+                shuffle: false
+            }]
+        );
+        st_a.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(st_a.focus, FocusZone::ArtistAction(1));
+        assert_eq!(
+            st_a.handle_event(PlatformEvent::Key(RemoteKey::Enter)),
+            vec![UiAction::PlayArtistTopTracks {
+                artist_id: "ar1".into(),
+                start_index: 0,
+                shuffle: true
+            }]
+        );
+        st_a.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(st_a.focus, FocusZone::ArtistAction(2));
+        assert_eq!(
+            st_a.handle_event(PlatformEvent::Key(RemoteKey::Enter)),
+            vec![UiAction::ToggleFollowArtist {
+                artist_id: "ar1".into(),
+                currently_following: false
+            }]
+        );
+        assert!(st_a.artist_detail.page.is_following);
+
+        // Discography filter switching
+        st_a.focus = FocusZone::ArtistFilter(0);
+        assert_eq!(st_a.artist_filtered_release_count(), 6); // 4 albums + 1 single + 1 appears_on
+        st_a.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(st_a.artist_detail.discography_filter, ArtistDiscographyFilter::Albums);
+        assert_eq!(st_a.artist_filtered_release_count(), 4);
+        st_a.handle_event(PlatformEvent::Key(RemoteKey::Right));
+        assert_eq!(st_a.artist_detail.discography_filter, ArtistDiscographyFilter::Singles);
+        assert_eq!(st_a.artist_filtered_release_count(), 1);
+
+        // Related artist opens new ArtistDetail
+        st_a.focus = FocusZone::ArtistRelated(0);
+        let rel_acts = st_a.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st_a.screen, ScreenId::ArtistDetail);
+        assert_eq!(st_a.artist_detail.artist_id, "ar2");
+        assert!(matches!(
+            rel_acts.first(),
+            Some(UiAction::OpenArtist { artist_id, .. }) if artist_id == "ar2"
+        ));
+    }
+
+    #[test]
+    fn test_long_press_ok_track_context_menu_and_playlist_picker() {
+        let mut st = UiState::demo_for_screen(ScreenId::CollectionDetail);
+        let _ = st.tick_changed(0.01); // settle initial lyric sync
+        st.focus = FocusZone::CollectionTrack(0);
+
+        // Short press (<450ms) plays track on KeyUp without opening menu
+        assert!(st.handle_event(PlatformEvent::Key(RemoteKey::Enter)).is_empty());
+        assert!(st.is_animating());
+        assert!(!st.tick_changed(0.10));
+        assert!(st.track_menu.is_none());
+        let play = st.handle_event(PlatformEvent::KeyUp(RemoteKey::Enter));
+        assert_eq!(play, vec![UiAction::PlayUri("spotify:track:t1".into())]);
+        assert!(st.track_menu.is_none());
+
+        // Long press (>= 450 ms) opens TrackContextMenu, and subsequent KeyUp does NOT play
+        assert!(st.handle_event(PlatformEvent::Key(RemoteKey::Enter)).is_empty());
+        assert!(st.handle_event(PlatformEvent::KeyRepeat(RemoteKey::Enter)).is_empty());
+        let mut opened = false;
+        for _ in 0..6 {
+            if st.tick_changed(0.10) && st.track_menu.is_some() {
+                opened = true;
+                break;
+            }
+        }
+        assert!(opened, "Long-press OK >= 450ms must open TrackContextMenu");
+        assert!(st.handle_event(PlatformEvent::KeyUp(RemoteKey::Enter)).is_empty());
+
+        // Item 0: Play Next
+        let a_next = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert!(matches!(a_next.first(), Some(UiAction::PlayTrackNext(t)) if t.id == "t1"));
+        assert!(st.track_menu.is_none());
+        assert_eq!(st.focus, FocusZone::CollectionTrack(0));
+
+        // Re-open menu -> select Add to Playlist (index 3) -> pick playlist 1
+        assert!(st.open_track_menu());
+        assert!(st.track_menu.is_some());
+        for _ in 0..3 {
+            st.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        }
+        st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert!(st.track_menu.as_ref().unwrap().picking_playlist);
+        st.handle_event(PlatformEvent::Key(RemoteKey::Down));
+        let a_add = st.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert!(matches!(
+            a_add.first(),
+            Some(UiAction::AddTrackToPlaylist { playlist_id, track_uri, .. })
+                if playlist_id == "pl2" && track_uri == "spotify:track:t1"
+        ));
+        assert!(st.track_menu.is_none());
+    }
+
+    #[test]
+    fn test_idempotent_media_keys_and_localized_liked_songs() {
+        let mut st = UiState::demo_for_screen(ScreenId::Home);
+        st.playback.is_playing = true;
+        // Play is idempotent: always emits UiAction::Play even when already playing
+        assert_eq!(st.handle_event(PlatformEvent::Key(RemoteKey::Play)), vec![UiAction::Play]);
+        assert!(st.playback.is_playing);
+        // Pause & Stop always emit UiAction::Pause even when already paused
+        assert_eq!(st.handle_event(PlatformEvent::Key(RemoteKey::Pause)), vec![UiAction::Pause]);
+        assert!(!st.playback.is_playing);
+        assert_eq!(st.handle_event(PlatformEvent::Key(RemoteKey::Stop)), vec![UiAction::Pause]);
+        // FastForward / Rewind emit NextTrack / PrevTrack
+        assert_eq!(st.handle_event(PlatformEvent::Key(RemoteKey::FastForward)), vec![UiAction::NextTrack]);
+        assert_eq!(st.handle_event(PlatformEvent::Key(RemoteKey::Rewind)), vec![UiAction::PrevTrack]);
+
+        // Russian localization for Liked Songs in Home shortcuts & Library
+        st.ui_lang = Lang::Ru;
+        let shortcuts = st.resolved_home_shortcuts();
+        assert_eq!(shortcuts[0].title, "Любимые треки");
+        assert_eq!(st.home_shortcut_at(0).unwrap().title, "Любимые треки");
+
+        let mut st_lib = UiState::demo_for_screen(ScreenId::Library);
+        st_lib.ui_lang = Lang::Ru;
+        st_lib.focus = FocusZone::LibraryItem(0);
+        let acts = st_lib.handle_event(PlatformEvent::Key(RemoteKey::Enter));
+        assert_eq!(st_lib.collection_detail.title, "Любимые треки");
+        assert!(matches!(
+            acts.first(),
+            Some(UiAction::OpenCollection { title, .. }) if title == "Любимые треки"
+        ));
     }
 }

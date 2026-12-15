@@ -23,7 +23,7 @@ use spotirust_core::error::{Error, Result};
 use spotirust_core::http::{url_encode, url_encode_into, HttpMethod, HttpRequest, HttpTransport, QueryBuilder};
 use spotirust_core::json::JsonValue;
 use spotirust_core::models::{
-    AlbumSummary, ArtistProfile, ArtistSummary, ConnectDevice, ContentKind, EpisodeSummary,
+    AlbumSummary, ArtistPage, ArtistProfile, ArtistSummary, ConnectDevice, ContentKind, EpisodeSummary,
     FullSearchResults, HomeFeed, HomeShelf, PlayHistoryEntry, PlaybackState, PlaylistSummary,
     PositionedItem, RadioStation, RepeatMode, SearchFilter, SearchResults, ShortcutCard,
     ShowSummary, Track, UserProfile,
@@ -1151,7 +1151,10 @@ impl<T: HttpTransport> SpotifyApi<T> {
         let path = format!("/me/tracks?limit={}&offset={}", lim, offset);
         let json = self.request_json_mode(HttpMethod::Get, &path, None, fail_fast_429)?;
         Ok(parse_paged(&json, |entry| {
-            let mut track = entry.get("track").and_then(parser::parse_track)?;
+            let mut track = entry
+                .get("track")
+                .or_else(|| entry.get("item"))
+                .and_then(parser::parse_track)?;
             track.liked = true;
             Some(track)
         }))
@@ -1429,6 +1432,31 @@ impl<T: HttpTransport> SpotifyApi<T> {
         })
     }
 
+    /// Adds a track (or episode) URI to a playlist (`POST /playlists/{id}/tracks`).
+    pub fn add_track_to_playlist(&self, playlist_id: &str, track_uri: &str) -> Result<()> {
+        let path = format!("/playlists/{}/tracks", url_encode(playlist_id));
+        let body = JsonValue::object(vec![(
+            "uris",
+            JsonValue::Array(vec![JsonValue::String(track_uri.to_string())]),
+        )]);
+        self.request_json(HttpMethod::Post, &path, Some(&body))?;
+        Ok(())
+    }
+
+    /// Removes all occurrences of a track (or episode) URI from a playlist (`DELETE /playlists/{id}/tracks`).
+    pub fn remove_track_from_playlist(&self, playlist_id: &str, track_uri: &str) -> Result<()> {
+        let path = format!("/playlists/{}/tracks", url_encode(playlist_id));
+        let body = JsonValue::object(vec![(
+            "tracks",
+            JsonValue::Array(vec![JsonValue::object(vec![(
+                "uri",
+                JsonValue::String(track_uri.to_string()),
+            )])]),
+        )]);
+        self.request_json(HttpMethod::Delete, &path, Some(&body))?;
+        Ok(())
+    }
+
     // ---- Saved Albums (`/me/albums`, `/albums/{id}`) -----------------------
 
     pub fn fetch_saved_albums(&self, limit: u32, offset: u32) -> Result<PagedItems<AlbumSummary>> {
@@ -1608,13 +1636,28 @@ impl<T: HttpTransport> SpotifyApi<T> {
             .ok_or_else(|| Error::Decode("Artist response missing id/name".into()))
     }
 
+    /// Alias for [`Self::fetch_artist`] (`GET /artists/{id}`).
+    pub fn get_artist(&self, artist_id: &str) -> Result<ArtistProfile> {
+        self.fetch_artist(artist_id)
+    }
+
     pub fn fetch_artist_top_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
-        let path = format!(
-            "/artists/{}/top-tracks?market=from_token",
-            url_encode(artist_id)
-        );
-        let json = self.request_json(HttpMethod::Get, &path, None)?;
+        let encoded_id = url_encode(artist_id);
+        let path_with_market = format!("/artists/{}/top-tracks?market=from_token", encoded_id);
+        let json = match self.request_json(HttpMethod::Get, &path_with_market, None) {
+            Ok(j) => j,
+            Err(Error::HttpStatus { status: 400, .. }) => {
+                let fallback_path = format!("/artists/{}/top-tracks", encoded_id);
+                self.request_json(HttpMethod::Get, &fallback_path, None)?
+            }
+            Err(e) => return Err(e),
+        };
         Ok(parse_tracks_array(json.get("tracks")))
+    }
+
+    /// Alias for [`Self::fetch_artist_top_tracks`] (`GET /artists/{id}/top-tracks`).
+    pub fn get_artist_top_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        self.fetch_artist_top_tracks(artist_id)
     }
 
     pub fn fetch_artist_albums(
@@ -1634,6 +1677,53 @@ impl<T: HttpTransport> SpotifyApi<T> {
         Ok(parse_paged(&json, parser::parse_album_summary))
     }
 
+    /// Fetches an artist's albums for `include_groups` (e.g. `"album"`, `"single"`, `"appears_on"`)
+    /// and deduplicates regional/deluxe re-issues by normalized lowercase album name.
+    pub fn get_artist_albums(
+        &self,
+        artist_id: &str,
+        include_groups: &str,
+        limit: u32,
+    ) -> Result<Vec<AlbumSummary>> {
+        let groups = if include_groups.trim().is_empty() {
+            None
+        } else {
+            Some(include_groups)
+        };
+        let page = self.fetch_artist_albums(artist_id, groups, limit, 0)?;
+        let mut seen: HashSet<String> = HashSet::with_capacity(page.items.len());
+        let mut deduped = Vec::with_capacity(page.items.len());
+        for album in page.items {
+            let key = album.name.trim().to_lowercase();
+            if key.is_empty() || seen.insert(key) {
+                deduped.push(album);
+            }
+        }
+        Ok(deduped)
+    }
+
+    /// Fetches related artists (`GET /artists/{id}/related-artists`), returning `Ok(Vec::new())`
+    /// gracefully on HTTP 403/404 (deprecated for some Spotify app tiers).
+    pub fn get_related_artists(&self, artist_id: &str) -> Result<Vec<ArtistProfile>> {
+        let path = format!("/artists/{}/related-artists", url_encode(artist_id));
+        match self.request_json(HttpMethod::Get, &path, None) {
+            Ok(json) => {
+                let items = json
+                    .get("artists")
+                    .and_then(JsonValue::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(parser::parse_artist_profile)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(items)
+            }
+            Err(Error::HttpStatus { status: 403 | 404, .. }) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn check_following_artists(&self, artist_ids: &[&str]) -> Result<Vec<bool>> {
         self.check_library_uris_or_legacy(
             "artist",
@@ -1643,6 +1733,11 @@ impl<T: HttpTransport> SpotifyApi<T> {
             40,
             MAX_LIBRARY_BATCH_IDS,
         )
+    }
+
+    pub fn is_following_artist(&self, artist_id: &str) -> Result<bool> {
+        let res = self.check_following_artists(&[artist_id])?;
+        Ok(res.first().copied().unwrap_or(false))
     }
 
     pub fn follow_artists(&self, artist_ids: &[&str]) -> Result<()> {
@@ -1667,6 +1762,80 @@ impl<T: HttpTransport> SpotifyApi<T> {
             40,
             MAX_LIBRARY_BATCH_IDS,
         )
+    }
+
+    pub fn set_following_artist(&self, artist_id: &str, follow: bool) -> Result<()> {
+        if follow {
+            self.follow_artists(&[artist_id])
+        } else {
+            self.unfollow_artists(&[artist_id])
+        }
+    }
+
+    /// Aggregates a complete [`ArtistPage`] (profile, top tracks, albums/singles/appears_on
+    /// split by `album_group` / `album_type` and deduplicated by normalized lowercase name,
+    /// related artists, and follow state).
+    pub fn fetch_artist_page(&self, artist_id: &str) -> Result<ArtistPage> {
+        let artist = self.get_artist(artist_id)?;
+        let top_tracks = self.get_artist_top_tracks(artist_id).unwrap_or_default();
+
+        let mut albums: Vec<AlbumSummary> = Vec::new();
+        let mut singles: Vec<AlbumSummary> = Vec::new();
+        let mut appears_on: Vec<AlbumSummary> = Vec::new();
+        let albums_path = QueryBuilder::new()
+            .param("include_groups", "album,single,appears_on")
+            .param("limit", "50")
+            .build_url(&format!("/artists/{}/albums", url_encode(artist_id)));
+        if let Ok(json) = self.request_json(HttpMethod::Get, &albums_path, None) {
+            if let Some(items) = json.get("items").and_then(JsonValue::as_array) {
+                let mut seen_albums: HashSet<String> = HashSet::new();
+                let mut seen_singles: HashSet<String> = HashSet::new();
+                let mut seen_appears: HashSet<String> = HashSet::new();
+                for entry in items {
+                    let group = entry
+                        .get("album_group")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| entry.get("album_type").and_then(JsonValue::as_str))
+                        .unwrap_or("album");
+                    let album = match parser::parse_album_summary(entry) {
+                        Some(a) => a,
+                        None => continue,
+                    };
+                    let key = album.name.trim().to_lowercase();
+                    match group {
+                        "single" => {
+                            if key.is_empty() || seen_singles.insert(key) {
+                                singles.push(album);
+                            }
+                        }
+                        "appears_on" | "compilation" => {
+                            if key.is_empty() || seen_appears.insert(key) {
+                                appears_on.push(album);
+                            }
+                        }
+                        _ => {
+                            if key.is_empty() || seen_albums.insert(key) {
+                                albums.push(album);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let related_artists = self.get_related_artists(artist_id).unwrap_or_default();
+        let is_following = self.is_following_artist(artist_id).unwrap_or(false);
+
+        Ok(ArtistPage {
+            artist,
+            top_tracks,
+            albums,
+            singles,
+            appears_on,
+            related_artists,
+            is_following,
+        })
     }
 
     // ---- Saved Shows & Episodes (`/me/shows`, `/me/episodes`, `/shows/{id}`) ----
@@ -3944,5 +4113,104 @@ mod tests {
         assert_eq!(api.load_cached_liked_tracks("alice"), None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_artist_page_api_dedup_fallbacks_and_follow() {
+        let transport = SequenceTransport::new(vec![
+            // 1. get_artist
+            resp(
+                200,
+                vec![],
+                r#"{"id":"art1","uri":"spotify:artist:art1","name":"Daft Punk","followers":{"total":10500000},"popularity":84,"genres":["french house"],"images":[{"url":"https://i.scdn.co/1000","width":1000,"height":667},{"url":"https://i.scdn.co/300","width":300,"height":300}]}"#,
+            ),
+            // 2. get_artist_top_tracks: first call with market=from_token returns 400 -> fallback without market
+            resp(400, vec![], r#"{"error":{"status":400,"message":"Invalid market"}}"#),
+            resp(
+                200,
+                vec![],
+                r#"{"tracks":[{"id":"t1","uri":"spotify:track:t1","name":"One More Time","duration_ms":320000,"artists":[{"id":"art1","name":"Daft Punk"}],"album":{"id":"al1","name":"Discovery"}}]}"#,
+            ),
+            // 3. /artists/art1/albums?include_groups=album,single,appears_on&limit=50 with duplicate names
+            resp(
+                200,
+                vec![],
+                r#"{"items":[
+                    {"id":"a1","uri":"spotify:album:a1","name":"Discovery","album_group":"album","album_type":"album","release_date":"2001-03-12","total_tracks":14},
+                    {"id":"a1_dup","uri":"spotify:album:a1_dup","name":"  discovery ","album_group":"album","album_type":"album","release_date":"2001-03-12","total_tracks":14},
+                    {"id":"s1","uri":"spotify:album:s1","name":"Get Lucky","album_group":"single","album_type":"single","release_date":"2013-04-19","total_tracks":1},
+                    {"id":"ap1","uri":"spotify:album:ap1","name":"Starboy","album_group":"appears_on","album_type":"album","release_date":"2016-11-25","total_tracks":18}
+                ],"total":4,"limit":50,"offset":0,"next":null}"#,
+            ),
+            // 4. get_related_artists returns 403 -> graceful empty Vec
+            resp(403, vec![], r#"{"error":{"status":403,"message":"Forbidden"}}"#),
+            // 5. is_following_artist -> /me/library/contains returns [true]
+            resp(200, vec![], r#"[true]"#),
+            // 6. set_following_artist(false) -> DELETE /me/library
+            resp(200, vec![], r#"{}"#),
+            // 7. get_artist_albums standalone dedup check
+            resp(
+                200,
+                vec![],
+                r#"{"items":[
+                    {"id":"a2","uri":"spotify:album:a2","name":"Homework","release_date":"1997-01-20","total_tracks":16},
+                    {"id":"a2b","uri":"spotify:album:a2b","name":"HOMEWORK","release_date":"1997-01-20","total_tracks":16}
+                ],"total":2,"limit":20,"offset":0,"next":null}"#,
+            ),
+        ]);
+
+        let api = SpotifyApi::new(transport, valid_token_manager("TOK"));
+        let page = api.fetch_artist_page("art1").expect("fetch_artist_page failed");
+        assert_eq!(page.artist.name, "Daft Punk");
+        assert_eq!(page.artist.best_image_url(), Some("https://i.scdn.co/300"));
+        assert_eq!(page.top_tracks.len(), 1);
+        assert_eq!(page.top_tracks[0].name, "One More Time");
+        assert_eq!(page.albums.len(), 1);
+        assert_eq!(page.albums[0].name, "Discovery");
+        assert_eq!(page.singles.len(), 1);
+        assert_eq!(page.singles[0].name, "Get Lucky");
+        assert_eq!(page.appears_on.len(), 1);
+        assert_eq!(page.appears_on[0].name, "Starboy");
+        assert!(page.related_artists.is_empty());
+        assert!(page.is_following);
+
+        api.set_following_artist("art1", false)
+            .expect("unfollow failed");
+        let deduped = api
+            .get_artist_albums("art1", "album", 20)
+            .expect("get_artist_albums failed");
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].id, "a2");
+
+        let reqs = api.transport().recorded();
+        assert!(reqs[1].url.ends_with("/artists/art1/top-tracks?market=from_token"));
+        assert!(reqs[2].url.ends_with("/artists/art1/top-tracks"));
+        assert!(reqs[4].url.ends_with("/artists/art1/related-artists"));
+    }
+
+    #[test]
+    fn test_playlist_add_and_remove_track_endpoints() {
+        let transport = SequenceTransport::new(vec![
+            resp(201, vec![], r#"{"snapshot_id":"snap1"}"#),
+            resp(200, vec![], r#"{"snapshot_id":"snap2"}"#),
+        ]);
+
+        let api = SpotifyApi::new(transport, valid_token_manager("TOK"));
+        api.add_track_to_playlist("pl_123", "spotify:track:abc")
+            .expect("add_track_to_playlist failed");
+        api.remove_track_from_playlist("pl_123", "spotify:track:abc")
+            .expect("remove_track_from_playlist failed");
+
+        let reqs = api.transport().recorded();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, HttpMethod::Post);
+        assert!(reqs[0].url.ends_with("/playlists/pl_123/tracks"));
+        let add_body = String::from_utf8(reqs[0].body.clone().unwrap_or_default()).unwrap();
+        assert_eq!(add_body, r#"{"uris":["spotify:track:abc"]}"#);
+
+        assert_eq!(reqs[1].method, HttpMethod::Delete);
+        assert!(reqs[1].url.ends_with("/playlists/pl_123/tracks"));
+        let rm_body = String::from_utf8(reqs[1].body.clone().unwrap_or_default()).unwrap();
+        assert_eq!(rm_body, r#"{"tracks":[{"uri":"spotify:track:abc"}]}"#);
     }
 }

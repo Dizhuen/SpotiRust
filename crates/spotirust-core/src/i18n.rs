@@ -193,6 +193,30 @@ pub struct Strings {
     pub status_signed_out: &'static str,
     pub status_tv_ready: &'static str,
     pub status_no_liked_yet: &'static str,
+
+    // Artist Page extended labels
+    pub artist_label: &'static str,
+    pub artist_popular: &'static str,
+    pub artist_discography: &'static str,
+    pub artist_singles: &'static str,
+    pub artist_appears_on: &'static str,
+    pub artist_followers: &'static str,
+    pub artist_all: &'static str,
+
+    // Track Context Menu
+    pub menu_track_options: &'static str,
+    pub menu_play_next: &'static str,
+    pub menu_add_to_queue: &'static str,
+    pub menu_save_liked: &'static str,
+    pub menu_remove_liked: &'static str,
+    pub menu_add_to_playlist: &'static str,
+    pub menu_remove_from_playlist: &'static str,
+    pub menu_go_to_artist: &'static str,
+    pub menu_go_to_album: &'static str,
+    pub menu_track_radio: &'static str,
+    pub menu_choose_playlist: &'static str,
+    pub menu_cancel: &'static str,
+    pub menu_hold_hint: &'static str,
 }
 
 pub const RU: Strings = Strings {
@@ -331,6 +355,28 @@ pub const RU: Strings = Strings {
     status_signed_out: "Выход из аккаунта выполнен",
     status_tv_ready: "Звук ТВ готов",
     status_no_liked_yet: "Любимые треки ещё загружаются",
+
+    artist_label: "Исполнитель",
+    artist_popular: "Популярное",
+    artist_discography: "Дискография",
+    artist_singles: "Синглы и EP",
+    artist_appears_on: "Участвует в",
+    artist_followers: "подписчиков",
+    artist_all: "Все",
+
+    menu_track_options: "Действия с треком",
+    menu_play_next: "Воспроизвести следующим",
+    menu_add_to_queue: "Добавить в очередь",
+    menu_save_liked: "Добавить в Любимые",
+    menu_remove_liked: "Удалить из Любимых",
+    menu_add_to_playlist: "Добавить в плейлист",
+    menu_remove_from_playlist: "Удалить из плейлиста",
+    menu_go_to_artist: "Перейти к исполнителю",
+    menu_go_to_album: "Перейти к альбому",
+    menu_track_radio: "Перейти к радио по треку",
+    menu_choose_playlist: "Выберите плейлист",
+    menu_cancel: "Отмена",
+    menu_hold_hint: "Удерживайте OK для меню",
 };
 
 pub const EN: Strings = Strings {
@@ -469,6 +515,28 @@ pub const EN: Strings = Strings {
     status_signed_out: "Signed out of Spotify",
     status_tv_ready: "LG TV Audio Ready",
     status_no_liked_yet: "Liked Songs are still loading",
+
+    artist_label: "Artist",
+    artist_popular: "Popular",
+    artist_discography: "Discography",
+    artist_singles: "Singles & EPs",
+    artist_appears_on: "Appears On",
+    artist_followers: "followers",
+    artist_all: "All",
+
+    menu_track_options: "Track options",
+    menu_play_next: "Play next",
+    menu_add_to_queue: "Add to queue",
+    menu_save_liked: "Save to Liked Songs",
+    menu_remove_liked: "Remove from Liked Songs",
+    menu_add_to_playlist: "Add to playlist",
+    menu_remove_from_playlist: "Remove from playlist",
+    menu_go_to_artist: "Go to artist",
+    menu_go_to_album: "Go to album",
+    menu_track_radio: "Go to song radio",
+    menu_choose_playlist: "Choose a playlist",
+    menu_cancel: "Cancel",
+    menu_hold_hint: "Hold OK for options",
 };
 
 pub fn strings(lang: Lang) -> &'static Strings {
@@ -530,6 +598,12 @@ mod tests {
                 s.auth_waiting, s.auth_expired, s.auth_retry,
                 s.common_on, s.common_off, s.common_loading, s.common_error,
                 s.common_back, s.common_ok,
+                s.artist_label, s.artist_popular, s.artist_discography, s.artist_singles,
+                s.artist_appears_on, s.artist_followers, s.artist_all,
+                s.menu_track_options, s.menu_play_next, s.menu_add_to_queue,
+                s.menu_save_liked, s.menu_remove_liked, s.menu_add_to_playlist,
+                s.menu_remove_from_playlist, s.menu_go_to_artist, s.menu_go_to_album,
+                s.menu_track_radio, s.menu_choose_playlist, s.menu_cancel, s.menu_hold_hint,
             ];
             for entry in all {
                 assert!(!entry.trim().is_empty(), "empty i18n string for {:?}", lang);

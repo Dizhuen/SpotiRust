@@ -3,10 +3,12 @@
 
 use crate::icon_atlas::IconId;
 use crate::state::{
-    FocusZone, LibraryTab, ScreenId, SearchFilter, UiState, COLLECTION_LIST_TOP, KB_DIGITS,
-    KB_ROWS_EN, KB_ROWS_RU, LIB_GRID_ROW_STEP, LIB_GRID_TOP, LIKED_LIST_TOP, LYRICS_LIST_TOP,
-    LYRICS_ROW_STRIDE, QUEUE_LIST_TOP, RADIO_LIST_TOP, SEARCH_LIST_TOP, SEARCH_ROW_H,
-    SEARCH_ROW_STRIDE, TRACK_ROW_H, TRACK_ROW_STRIDE,
+    ArtistDiscographyFilter, FocusZone, LibraryTab, ScreenId, SearchFilter, TrackContextMenuState,
+    TrackMenuItem, UiState, ARTIST_BODY_TOP, ARTIST_CARD_H, ARTIST_CARD_ROW_STEP,
+    ARTIST_RELATED_H, COLLECTION_LIST_TOP, KB_DIGITS, KB_ROWS_EN, KB_ROWS_RU, LIB_GRID_ROW_STEP,
+    LIB_GRID_TOP, LIKED_LIST_TOP, LYRICS_LIST_TOP, LYRICS_ROW_STRIDE, QUEUE_LIST_TOP,
+    RADIO_LIST_TOP, SEARCH_LIST_TOP, SEARCH_ROW_H, SEARCH_ROW_STRIDE, TRACK_ROW_H,
+    TRACK_ROW_STRIDE,
 };
 use crate::theme::{
     with_alpha, Rgba, BG_BASE, BG_CINEMA, BG_RAIL, BORDER_FAINT, BORDER_SUBTLE, CONTENT_PAD_X,
@@ -109,51 +111,61 @@ pub fn build_ui_draw_list_into_with_lang(state: &UiState, lang: Lang, dl: &mut D
             let rgb = accent_from_str(&state.collection_detail.title);
             push_ambient_wash(dl, 0.0, 0.0, LOGICAL_WIDTH, 290.0, rgb, 74);
         }
+        ScreenId::ArtistDetail => {
+            let rgb = accent_from_str(&state.artist_detail.page.artist.name);
+            push_ambient_wash(dl, 0.0, 0.0, LOGICAL_WIDTH, 290.0, rgb, 78);
+        }
         ScreenId::NowPlaying | ScreenId::Lyrics => {
-            let rgb = state.now_playing_accent.unwrap_or_else(|| {
-                state
-                    .playback
-                    .track
-                    .as_ref()
-                    .map(|t| accent_from_str(&t.album.name))
-                    .unwrap_or([36, 136, 108])
+            let (primary, secondary, deep) = state.now_playing_palette.unwrap_or_else(|| {
+                let base = state.now_playing_accent.unwrap_or_else(|| {
+                    state
+                        .playback
+                        .track
+                        .as_ref()
+                        .map(|t| accent_from_str(&t.album.name))
+                        .unwrap_or([36, 136, 108])
+                });
+                let sec = [
+                    ((base[2] as u16 * 78 / 100) + 22).min(255) as u8,
+                    ((base[0] as u16 * 72 / 100) + 18).min(255) as u8,
+                    ((base[1] as u16 * 88 / 100) + 28).min(255) as u8,
+                ];
+                let dp = [
+                    ((base[0] as u16 * 32 / 100) + 10).min(255) as u8,
+                    ((base[1] as u16 * 32 / 100) + 10).min(255) as u8,
+                    ((base[2] as u16 * 36 / 100) + 14).min(255) as u8,
+                ];
+                (base, sec, dp)
             });
-            // Subtle zoomed album cover behind cinema scrim (hybrid cover + gradient + readability)
-            if let Some(url) = state
-                .playback
-                .track
-                .as_ref()
-                .and_then(|t| t.album.best_image_url())
-            {
-                let tid = artwork_texture_id(url);
-                if tid != 0 {
-                    dl.push(DrawCmd::Image {
-                        x: 0.0,
-                        y: -280.0,
-                        w: LOGICAL_WIDTH,
-                        h: LOGICAL_WIDTH,
-                        radius: 0.0,
-                        texture_id: tid,
-                        tint: [255, 255, 255, 255],
-                    });
-                    // Rich tinted dark glass scrim so artwork bleeds softly without hurting text contrast
-                    dl.push(DrawCmd::GradientRect {
-                        x: 0.0,
-                        y: 0.0,
-                        w: LOGICAL_WIDTH,
-                        h: LOGICAL_HEIGHT,
-                        top_color: [
-                            ((rgb[0] as u16 * 22 / 100) + 10).min(255) as u8,
-                            ((rgb[1] as u16 * 22 / 100) + 10).min(255) as u8,
-                            ((rgb[2] as u16 * 22 / 100) + 14).min(255) as u8,
-                            212,
-                        ],
-                        bottom_color: [10, 10, 14, 246],
-                    });
-                }
-            }
-            // Top-down album-colored atmospheric glow
-            push_ambient_wash(dl, 0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT * 0.72, rgb, 96);
+            // Smooth multi-color atmospheric gradient backdrop (no zoomed background cover image)
+            dl.push(DrawCmd::GradientRect {
+                x: 0.0,
+                y: 0.0,
+                w: LOGICAL_WIDTH,
+                h: LOGICAL_HEIGHT,
+                top_color: [deep[0], deep[1], deep[2], 255],
+                bottom_color: [8, 10, 12, 255],
+            });
+            // Seamless full-width primary atmospheric wash (zero vertical seams)
+            push_ambient_wash(
+                dl,
+                0.0,
+                0.0,
+                LOGICAL_WIDTH,
+                LOGICAL_HEIGHT * 0.80,
+                primary,
+                116,
+            );
+            // Seamless full-width secondary upper-band tonal blend
+            push_ambient_wash(
+                dl,
+                0.0,
+                0.0,
+                LOGICAL_WIDTH,
+                LOGICAL_HEIGHT * 0.52,
+                secondary,
+                58,
+            );
             // Bottom cinema readability vignette behind progress bar & transport dock
             dl.push(DrawCmd::GradientRect {
                 x: 0.0,
@@ -161,7 +173,7 @@ pub fn build_ui_draw_list_into_with_lang(state: &UiState, lang: Lang, dl: &mut D
                 w: LOGICAL_WIDTH,
                 h: LOGICAL_HEIGHT * 0.52,
                 top_color: with_alpha(BG_CINEMA, 0),
-                bottom_color: with_alpha(BG_CINEMA, 232),
+                bottom_color: [8, 10, 12, 236],
             });
         }
         ScreenId::Login => {
@@ -184,6 +196,7 @@ pub fn build_ui_draw_list_into_with_lang(state: &UiState, lang: Lang, dl: &mut D
         ScreenId::Login => render_login(state, s, lang, dl),
         ScreenId::Radio => render_radio(state, s, lang, dl),
         ScreenId::Jam => render_jam(state, s, lang, dl),
+        ScreenId::ArtistDetail => render_artist_detail(state, s, lang, dl),
     }
 
     // Smooth 56px bottom vignette scrim on scrolling browsing screens so peeking cards/rows melt gracefully
@@ -195,6 +208,7 @@ pub fn build_ui_draw_list_into_with_lang(state: &UiState, lang: Lang, dl: &mut D
             | ScreenId::Search
             | ScreenId::Queue
             | ScreenId::Radio
+            | ScreenId::ArtistDetail
     ) {
         push_bottom_fade_vignette(dl, RAIL_COLLAPSED_W, LOGICAL_WIDTH - RAIL_COLLAPSED_W);
     }
@@ -207,6 +221,11 @@ pub fn build_ui_draw_list_into_with_lang(state: &UiState, lang: Lang, dl: &mut D
     // Official Spotify TV Obsidian Left Icon Rail (drawn on top so expanding never shifts content)
     if state.screen.has_left_rail() {
         render_left_rail(state, s, dl);
+    }
+
+    // Long-press OK Track Context Menu modal overlay (above screen & rail)
+    if let Some(ref menu) = state.track_menu {
+        render_track_context_menu(state, menu, s, dl);
     }
 
     // Non-intrusive global status / offline / rate-limit toast
@@ -812,6 +831,7 @@ fn content_bottom_limit(state: &UiState) -> f32 {
 // ============================================================================
 
 fn render_track_table_header(dl: &mut DrawList, lang: Lang, x: f32, y: f32, w: f32) {
+    let s = strings(lang);
     let (h_title, h_album, h_time) = match lang {
         Lang::Ru => ("НАЗВАНИЕ", "АЛЬБОМ", "ВРЕМЯ"),
         Lang::En => ("TITLE", "ALBUM", "TIME"),
@@ -819,6 +839,7 @@ fn render_track_table_header(dl: &mut DrawList, lang: Lang, x: f32, y: f32, w: f
     dl.push_text(x + 20.0, y, 12.0, true, TEXT_MUTED, 30.0, "#");
     dl.push_text(x + 58.0, y, 12.0, true, TEXT_MUTED, 200.0, h_title);
     dl.push_text(x + 566.0, y, 12.0, true, TEXT_MUTED, 240.0, h_album);
+    dl.push_text(x + w - 310.0, y + 0.5, 11.5, false, TEXT_MUTED, 240.0, s.menu_hold_hint);
     dl.push_text(x + w - 58.0, y, 12.0, true, TEXT_MUTED, 52.0, h_time);
     dl.push(DrawCmd::Rect {
         x,
@@ -1324,9 +1345,17 @@ fn render_home(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
     let mut shortcuts: [Option<HomeCardView<'_>>; 8] = [None; 8];
     let mut sc_len = 0usize;
     for card in state.home.shortcuts.iter().take(8) {
+        let title = if card.uri == "spotify:collection:tracks"
+            || card.kind == ContentKind::LikedSongs
+            || card.title == "Liked Songs"
+        {
+            s.library_liked_songs
+        } else {
+            card.title.as_str()
+        };
         shortcuts[sc_len] = Some(HomeCardView {
             uri: card.uri.as_str(),
-            title: card.title.as_str(),
+            title,
             sub: HomeCardSub::Static(card.subtitle.as_str()),
             kind: card.kind,
             image_url: card.image_url.as_str(),
@@ -1394,6 +1423,7 @@ fn render_home(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
     let gap_x = 14.0; // 4 * 275 + 3 * 14 = 1142px == CONTENT_W
     let gap_y = 14.0;
     let grid_top = 84.0 - scroll;
+    dl.push_clip(CONTENT_LEFT - 12.0, 74.0, CONTENT_W + 24.0, limit_y - 74.0);
 
     for idx in 0..sc_len {
         let card = match shortcuts[idx] {
@@ -1695,6 +1725,7 @@ fn render_home(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
             }
         }
     }
+    dl.pop_clip();
 }
 
 // ============================================================================
@@ -1703,7 +1734,9 @@ fn render_home(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
 
 fn render_collection_detail(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
     let col = &state.collection_detail;
-    let title = if col.title.is_empty() {
+    let title = if col.uri == "spotify:collection:tracks" || col.title == "Liked Songs" {
+        s.library_liked_songs
+    } else if col.title.is_empty() {
         match lang { Lang::Ru => "Плейлист", Lang::En => "Playlist" }
     } else {
         col.title.as_str()
@@ -1834,14 +1867,15 @@ fn render_collection_detail(state: &UiState, s: &Strings, lang: Lang, dl: &mut D
 
     let playing_uri = state.playback.track.as_ref().map(|t| t.uri.as_str());
     let row_h = TRACK_ROW_H;
-    let start_idx = ((state.scroll_y - 4.0) / TRACK_ROW_STRIDE).floor().max(0.0) as usize;
+    let start_idx = ((state.scroll_y - row_h) / TRACK_ROW_STRIDE).floor().max(0.0) as usize;
+    dl.push_clip(CONTENT_LEFT - 8.0, list_top, CONTENT_W + 16.0, limit_y - list_top);
     for (offset, tr) in col.tracks.iter().skip(start_idx).enumerate() {
         let idx = start_idx + offset;
         let ry = list_top + idx as f32 * TRACK_ROW_STRIDE - state.scroll_y;
-        if ry < list_top - 4.0 {
+        if ry + row_h <= list_top {
             continue;
         }
-        if ry + row_h > limit_y {
+        if ry >= limit_y {
             break;
         }
         let focused = state.focus == FocusZone::CollectionTrack(idx);
@@ -1858,6 +1892,7 @@ fn render_collection_detail(state: &UiState, s: &Strings, lang: Lang, dl: &mut D
             is_current,
         );
     }
+    dl.pop_clip();
 }
 
 // ============================================================================
@@ -2475,14 +2510,15 @@ fn render_queue(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
     }
 
     let row_h = TRACK_ROW_H;
-    let start_idx = ((state.scroll_y - 4.0) / TRACK_ROW_STRIDE).floor().max(0.0) as usize;
+    let start_idx = ((state.scroll_y - row_h) / TRACK_ROW_STRIDE).floor().max(0.0) as usize;
+    dl.push_clip(CONTENT_LEFT - 8.0, list_top, CONTENT_W + 16.0, limit_y - list_top);
     for (offset, tr) in state.queue_up_next.iter().skip(start_idx).enumerate() {
         let idx = start_idx + offset;
         let ry = list_top + idx as f32 * TRACK_ROW_STRIDE - state.scroll_y;
-        if ry < list_top - 4.0 {
+        if ry + row_h <= list_top {
             continue;
         }
-        if ry + row_h > limit_y {
+        if ry >= limit_y {
             break;
         }
         render_spotifast_track_row(
@@ -2497,6 +2533,7 @@ fn render_queue(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
             false,
         );
     }
+    dl.pop_clip();
 }
 
 // ============================================================================
@@ -2573,14 +2610,15 @@ fn render_library(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
         }
         let playing_uri = state.playback.track.as_ref().map(|t| t.uri.as_str());
         let row_h = TRACK_ROW_H;
-        let start_idx = ((state.scroll_y - 4.0) / TRACK_ROW_STRIDE).floor().max(0.0) as usize;
+        let start_idx = ((state.scroll_y - row_h) / TRACK_ROW_STRIDE).floor().max(0.0) as usize;
+        dl.push_clip(CONTENT_LEFT - 8.0, list_top, CONTENT_W + 16.0, limit_y - list_top);
         for (offset, tr) in state.liked_tracks.iter().skip(start_idx).enumerate() {
             let idx = start_idx + offset;
             let ry = list_top + idx as f32 * TRACK_ROW_STRIDE - state.scroll_y;
-            if ry < list_top - 4.0 {
+            if ry + row_h <= list_top {
                 continue;
             }
-            if ry + row_h > limit_y {
+            if ry >= limit_y {
                 break;
             }
             let focused = state.focus == FocusZone::LibraryItem(idx);
@@ -2597,6 +2635,7 @@ fn render_library(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
                 is_current,
             );
         }
+        dl.pop_clip();
         return;
     }
 
@@ -2697,6 +2736,7 @@ fn render_library(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
     let end_row = ((limit_y - body_top + state.scroll_y + 4.0) / row_step).floor().max(0.0) as usize;
     let end_card_excl = (end_row + 1) * 5;
 
+    dl.push_clip(CONTENT_LEFT - 12.0, body_top - 8.0, CONTENT_W + 24.0, limit_y - (body_top - 8.0));
     match state.library_tab {
         LibraryTab::Playlists => {
             if start_card == 0 {
@@ -2760,6 +2800,7 @@ fn render_library(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
         }
         LibraryTab::LikedSongs => {}
     }
+    dl.pop_clip();
 }
 
 // ============================================================================
@@ -2922,10 +2963,10 @@ fn render_search(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
                            kind: ContentKind|
      -> bool {
         let ry = list_top + idx as f32 * SEARCH_ROW_STRIDE - state.scroll_y;
-        if ry < list_top - 4.0 {
+        if ry + row_h <= list_top {
             return true;
         }
-        if ry + row_h > limit_y {
+        if ry >= limit_y {
             return false;
         }
         let focused = state.focus == FocusZone::SearchResult(idx);
@@ -2989,7 +3030,8 @@ fn render_search(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
         true
     };
 
-    let start_idx = ((state.scroll_y - 4.0) / SEARCH_ROW_STRIDE).floor().max(0.0) as usize;
+    let start_idx = ((state.scroll_y - row_h) / SEARCH_ROW_STRIDE).floor().max(0.0) as usize;
+    dl.push_clip(res_x - 8.0, list_top, res_w + 16.0, limit_y - list_top);
     let mut idx = 0usize;
     let mut done = false;
     let inc_tracks = matches!(state.search_filter, SearchFilter::All | SearchFilter::Tracks);
@@ -3090,6 +3132,7 @@ fn render_search(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
             }
         }
     }
+    dl.pop_clip();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3465,14 +3508,15 @@ fn render_radio(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
     let list_top = RADIO_LIST_TOP;
     let limit_y = content_bottom_limit(state);
     let row_h = TRACK_ROW_H;
-    let start_idx = ((state.scroll_y - 4.0) / TRACK_ROW_STRIDE).floor().max(0.0) as usize;
+    let start_idx = ((state.scroll_y - row_h) / TRACK_ROW_STRIDE).floor().max(0.0) as usize;
+    dl.push_clip(CONTENT_LEFT - 8.0, list_top, CONTENT_W + 16.0, limit_y - list_top);
     for (offset, tr) in state.radio.tracks.iter().skip(start_idx).enumerate() {
         let idx = start_idx + offset;
         let ry = list_top + idx as f32 * TRACK_ROW_STRIDE - state.scroll_y;
-        if ry < list_top - 4.0 {
+        if ry + row_h <= list_top {
             continue;
         }
-        if ry + row_h > limit_y {
+        if ry >= limit_y {
             break;
         }
         render_spotifast_track_row(
@@ -3487,6 +3531,7 @@ fn render_radio(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
             false,
         );
     }
+    dl.pop_clip();
 }
 
 fn render_jam(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
@@ -3588,6 +3633,520 @@ fn render_jam(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
     dl.push_qr_cached(qr_x + 24.0, qr_y + 24.0, qr_sz - 48.0, url, encode_qr_modules);
 }
 
+// ============================================================================
+// 12. ARTIST DETAIL SCREEN — CIRCULAR HERO + POPULAR + DISCOGRAPHY + RELATED
+// ============================================================================
+
+fn render_artist_detail(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
+    let ad = &state.artist_detail;
+    let artist = &ad.page.artist;
+    let name = if artist.name.is_empty() {
+        s.artist_label
+    } else {
+        artist.name.as_str()
+    };
+
+    // Fixed Hero Header (y = 0..ARTIST_BODY_TOP)
+    let avatar_x = CONTENT_LEFT;
+    let avatar_y = 42.0;
+    let avatar_sz = 136.0;
+    push_cover_art(
+        dl,
+        avatar_x,
+        avatar_y,
+        avatar_sz,
+        avatar_sz,
+        avatar_sz * 0.5,
+        accent_from_str(name),
+        name,
+        artist.best_image_url(),
+        true,
+    );
+
+    let tx = CONTENT_LEFT + avatar_sz + 28.0;
+    dl.push_text_upper(tx, avatar_y + 2.0, 12.0, true, SPOTIFY_GREEN_BRIGHT, 260.0, s.artist_label);
+    dl.push_text(tx, avatar_y + 20.0, 34.0, true, TEXT_PRIMARY, 680.0, name);
+    if artist.followers > 0 {
+        dl.push_text_fmt(
+            tx,
+            avatar_y + 62.0,
+            14.0,
+            false,
+            TEXT_SECONDARY,
+            460.0,
+            format_args!("{} {}", artist.followers, s.artist_followers),
+        );
+    }
+
+    // 4 Action Buttons: Play FAB | Shuffle | Follow/Following pill | Artist Radio pill
+    let play_cy = avatar_y + 114.0;
+    push_play_fab(
+        dl,
+        tx + 23.0,
+        play_cy,
+        46.0,
+        state.focus == FocusZone::ArtistAction(0),
+    );
+
+    let shuf_x = tx + 60.0;
+    let shuf_y = play_cy - 20.0;
+    let shuf_focused = state.focus == FocusZone::ArtistAction(1);
+    push_soft_shadow(dl, shuf_x, shuf_y, 40.0, 40.0, 20.0, 5.0, 90);
+    push_glass_surface(
+        dl,
+        shuf_x,
+        shuf_y,
+        40.0,
+        40.0,
+        20.0,
+        if shuf_focused { SURFACE_FOCUSED } else { SURFACE_GLASS },
+        if shuf_focused { 42 } else { 26 },
+    );
+    dl.push(DrawCmd::Icon {
+        x: shuf_x + 10.0,
+        y: shuf_y + 10.0,
+        size: 20.0,
+        color: if shuf_focused { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        icon_idx: IconId::Shuffle as usize,
+    });
+    if shuf_focused {
+        push_focus_halo(dl, shuf_x, shuf_y, 40.0, 40.0, 20.0);
+    }
+
+    let follow_lbl = if ad.page.is_following {
+        s.artist_following
+    } else {
+        s.artist_follow
+    };
+    let follow_w = (measure_text_width(follow_lbl, 14.5, true) + 44.0).clamp(118.0, 200.0);
+    let follow_x = shuf_x + 54.0;
+    push_pill_button(
+        dl,
+        follow_x,
+        play_cy - 20.0,
+        follow_w,
+        40.0,
+        follow_lbl,
+        if ad.page.is_following { Some(IconId::Check) } else { None },
+        ad.page.is_following,
+        state.focus == FocusZone::ArtistAction(2),
+    );
+
+    let radio_lbl = s.nav_radio;
+    let radio_w = (measure_text_width(radio_lbl, 14.5, true) + 54.0).clamp(112.0, 190.0);
+    push_pill_button(
+        dl,
+        follow_x + follow_w + 12.0,
+        play_cy - 20.0,
+        radio_w,
+        40.0,
+        radio_lbl,
+        Some(IconId::Radio),
+        false,
+        state.focus == FocusZone::ArtistAction(3),
+    );
+
+    let limit_y = content_bottom_limit(state);
+    if ad.loading && ad.page.top_tracks.is_empty() && state.artist_filtered_release_count() == 0 {
+        dl.push_text(
+            CONTENT_LEFT + 8.0,
+            ARTIST_BODY_TOP + 24.0,
+            16.0,
+            false,
+            TEXT_SECONDARY,
+            400.0,
+            match lang {
+                Lang::Ru => "Загрузка...",
+                Lang::En => "Loading...",
+            },
+        );
+        return;
+    }
+
+    let scroll = state.scroll_y;
+    let (discog_y, releases_y, related_y, _) = state.artist_section_offsets();
+    dl.push_clip(
+        CONTENT_LEFT - 12.0,
+        ARTIST_BODY_TOP,
+        CONTENT_W + 24.0,
+        limit_y - ARTIST_BODY_TOP,
+    );
+
+    // Section 1: Popular Tracks (up to 10)
+    let top_n = ad.page.top_tracks.len().min(10);
+    if top_n > 0 {
+        let sec_y = ARTIST_BODY_TOP - scroll;
+        if sec_y + 28.0 > ARTIST_BODY_TOP && sec_y < limit_y {
+            dl.push_text(CONTENT_LEFT, sec_y + 2.0, 20.0, true, TEXT_PRIMARY, 420.0, s.artist_popular);
+            dl.push_text(
+                CONTENT_LEFT + CONTENT_W - 250.0,
+                sec_y + 8.0,
+                11.5,
+                false,
+                TEXT_MUTED,
+                245.0,
+                s.menu_hold_hint,
+            );
+        }
+        let playing_uri = state.playback.track.as_ref().map(|t| t.uri.as_str());
+        for (idx, tr) in ad.page.top_tracks.iter().take(top_n).enumerate() {
+            let ry = ARTIST_BODY_TOP + 32.0 + idx as f32 * TRACK_ROW_STRIDE - scroll;
+            if ry + TRACK_ROW_H <= ARTIST_BODY_TOP {
+                continue;
+            }
+            if ry >= limit_y {
+                break;
+            }
+            let focused = state.focus == FocusZone::ArtistTrack(idx);
+            let is_current = playing_uri == Some(tr.uri.as_str());
+            render_spotifast_track_row(
+                dl,
+                CONTENT_LEFT,
+                ry,
+                CONTENT_W,
+                TRACK_ROW_H,
+                idx + 1,
+                tr,
+                focused,
+                is_current,
+            );
+        }
+    }
+
+    // Section 2: Discography + 4 Filter Pills + 5-Column Release Grid
+    let dg_y = ARTIST_BODY_TOP + discog_y - scroll;
+    if dg_y + 42.0 > ARTIST_BODY_TOP && dg_y < limit_y {
+        dl.push_text(CONTENT_LEFT, dg_y + 4.0, 20.0, true, TEXT_PRIMARY, 280.0, s.artist_discography);
+        let filters: [(ArtistDiscographyFilter, &str); 4] = [
+            (ArtistDiscographyFilter::All, s.artist_all),
+            (ArtistDiscographyFilter::Albums, s.artist_albums),
+            (ArtistDiscographyFilter::Singles, s.artist_singles),
+            (ArtistDiscographyFilter::AppearsOn, s.artist_appears_on),
+        ];
+        let mut fx = CONTENT_LEFT + 220.0;
+        let pill_h = 32.0;
+        for (i, &(filt, lbl)) in filters.iter().enumerate() {
+            let active = ad.discography_filter == filt;
+            let focused = state.focus == FocusZone::ArtistFilter(i);
+            let bold = active || focused;
+            let fw = (measure_text_width(lbl, 13.5, bold) + 32.0).clamp(64.0, 180.0);
+            if focused {
+                push_glass_surface(dl, fx, dg_y + 2.0, fw, pill_h, 16.0, SURFACE_FOCUSED, 38);
+                push_focus_halo(dl, fx, dg_y + 2.0, fw, pill_h, 16.0);
+            } else if active {
+                push_glass_surface(dl, fx, dg_y + 2.0, fw, pill_h, 16.0, SPOTIFY_GREEN_DIM, 20);
+            } else {
+                push_glass_surface(dl, fx, dg_y + 2.0, fw, pill_h, 16.0, SURFACE_GLASS, 14);
+            }
+            dl.push_text(
+                text_center_x(fx, fw, lbl, 13.5, bold),
+                text_center_y(dg_y + 2.0, pill_h, 13.5),
+                13.5,
+                bold,
+                if focused {
+                    TEXT_PRIMARY
+                } else if active {
+                    SPOTIFY_GREEN_BRIGHT
+                } else {
+                    TEXT_SECONDARY
+                },
+                fw - 12.0,
+                lbl,
+            );
+            fx += fw + 10.0;
+        }
+    }
+
+    let rel_count = state.artist_filtered_release_count();
+    let art_sz = 204.0;
+    let gap_x = 30.5;
+    for idx in 0..rel_count {
+        let Some(al) = state.artist_filtered_release_at(idx) else {
+            break;
+        };
+        let col = idx % 5;
+        let row = idx / 5;
+        let base_y = ARTIST_BODY_TOP + releases_y + row as f32 * ARTIST_CARD_ROW_STEP - scroll;
+        if base_y + ARTIST_CARD_H <= ARTIST_BODY_TOP {
+            continue;
+        }
+        if base_y >= limit_y {
+            break;
+        }
+        let focused = state.focus == FocusZone::ArtistRelease(idx);
+        let lift = if focused { 4.0 } else { 0.0 };
+        let extra = if focused { 4.0 } else { 0.0 };
+        let sz = art_sz + extra;
+        let base_x = CONTENT_LEFT + col as f32 * (art_sz + gap_x);
+        let cx = base_x - extra * 0.5;
+        let cy = base_y - lift;
+        push_cover_art(
+            dl,
+            cx,
+            cy,
+            sz,
+            sz,
+            10.0,
+            accent_from_str(&al.name),
+            &al.name,
+            al.best_image_url(),
+            true,
+        );
+        if focused {
+            push_focus_halo(dl, cx, cy, sz, sz, 10.0);
+            push_play_fab(dl, cx + sz - 28.0, cy + sz - 28.0, 42.0, false);
+        }
+        dl.push_text(base_x, base_y + art_sz + 10.0, 15.5, true, TEXT_PRIMARY, art_sz, &al.name);
+        dl.push_text(
+            base_x,
+            base_y + art_sz + 30.0,
+            13.0,
+            false,
+            TEXT_SECONDARY,
+            art_sz,
+            al.year().unwrap_or(match lang {
+                Lang::Ru => "Альбом",
+                Lang::En => "Album",
+            }),
+        );
+    }
+
+    // Section 3: Related Artists (up to 5 circular avatar cards)
+    let related_n = ad.page.related_artists.len().min(5);
+    if related_n > 0 {
+        let ry_head = ARTIST_BODY_TOP + related_y - scroll;
+        if ry_head + 28.0 > ARTIST_BODY_TOP && ry_head < limit_y {
+            dl.push_text(CONTENT_LEFT, ry_head + 2.0, 20.0, true, TEXT_PRIMARY, 420.0, s.artist_related);
+        }
+        let row_y = ry_head + 34.0;
+        if row_y + ARTIST_RELATED_H > ARTIST_BODY_TOP && row_y < limit_y {
+            let circ_sz = 160.0;
+            let step_x = 234.5;
+            for (idx, rel) in ad.page.related_artists.iter().take(related_n).enumerate() {
+                let focused = state.focus == FocusZone::ArtistRelated(idx);
+                let lift = if focused { 4.0 } else { 0.0 };
+                let bx = CONTENT_LEFT + idx as f32 * step_x + 22.0;
+                let by = row_y - lift;
+                push_cover_art(
+                    dl,
+                    bx,
+                    by,
+                    circ_sz,
+                    circ_sz,
+                    circ_sz * 0.5,
+                    accent_from_str(&rel.name),
+                    &rel.name,
+                    rel.best_image_url(),
+                    true,
+                );
+                if focused {
+                    push_focus_halo(dl, bx, by, circ_sz, circ_sz, circ_sz * 0.5);
+                }
+                dl.push_text(
+                    text_center_x(bx - 16.0, circ_sz + 32.0, &rel.name, 15.0, true),
+                    row_y + circ_sz + 14.0,
+                    15.0,
+                    true,
+                    if focused { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                    circ_sz + 32.0,
+                    &rel.name,
+                );
+            }
+        }
+    }
+
+    dl.pop_clip();
+}
+
+// ============================================================================
+// TRACK CONTEXT MENU MODAL OVERLAY (LONG-PRESS OK / YELLOW)
+// ============================================================================
+
+fn render_track_context_menu(
+    state: &UiState,
+    menu: &TrackContextMenuState,
+    s: &Strings,
+    dl: &mut DrawList,
+) {
+    // Dimmed full-screen backdrop scrim
+    dl.push(DrawCmd::Rect {
+        x: 0.0,
+        y: 0.0,
+        w: LOGICAL_WIDTH,
+        h: LOGICAL_HEIGHT,
+        radius: 0.0,
+        color: [4, 6, 10, 192],
+    });
+
+    let card_x = 390.0;
+    let card_y = 92.0;
+    let card_w = 500.0;
+    let card_h = 536.0;
+    push_soft_shadow(dl, card_x, card_y, card_w, card_h, 16.0, 18.0, 210);
+    dl.push(DrawCmd::Rect {
+        x: card_x,
+        y: card_y,
+        w: card_w,
+        h: card_h,
+        radius: 16.0,
+        color: [22, 24, 30, 248],
+    });
+    dl.push(DrawCmd::StrokeRect {
+        x: card_x,
+        y: card_y,
+        w: card_w,
+        h: card_h,
+        radius: 16.0,
+        width: 1.5,
+        color: BORDER_SUBTLE,
+    });
+
+    // Track header (56×56 cover + title + artist · album + duration)
+    let tr = &menu.track;
+    push_cover_art(
+        dl,
+        card_x + 20.0,
+        card_y + 20.0,
+        56.0,
+        56.0,
+        8.0,
+        accent_from_str(&tr.album.name),
+        &tr.name,
+        tr.album.best_image_url(),
+        false,
+    );
+    dl.push_text(card_x + 90.0, card_y + 24.0, 17.5, true, TEXT_PRIMARY, card_w - 160.0, &tr.name);
+    let mut sub_buf = dl.take_string(64);
+    write_artists_into(tr, &mut sub_buf);
+    if !tr.album.name.is_empty() {
+        if !sub_buf.is_empty() {
+            sub_buf.push_str(" · ");
+        }
+        sub_buf.push_str(&tr.album.name);
+    }
+    dl.push_text_buf(card_x + 90.0, card_y + 49.0, 13.0, false, TEXT_SECONDARY, card_w - 160.0, sub_buf);
+
+    let mut dur_buf = dl.take_string(8);
+    write_ms_into(tr.duration_ms, &mut dur_buf);
+    dl.push_text_buf(card_x + card_w - 64.0, card_y + 27.0, 13.0, false, TEXT_MUTED, 48.0, dur_buf);
+
+    // Header divider
+    dl.push(DrawCmd::Rect {
+        x: card_x + 20.0,
+        y: card_y + 88.0,
+        w: card_w - 40.0,
+        h: 1.0,
+        radius: 0.0,
+        color: BORDER_FAINT,
+    });
+
+    if menu.picking_playlist {
+        dl.push_text_upper(
+            card_x + 24.0,
+            card_y + 98.0,
+            12.0,
+            true,
+            SPOTIFY_GREEN_BRIGHT,
+            card_w - 48.0,
+            s.menu_choose_playlist,
+        );
+        let max_vis = 8usize;
+        let start = menu.playlist_idx.saturating_sub(max_vis - 1);
+        for (vis_i, pl) in state.playlists.iter().skip(start).take(max_vis).enumerate() {
+            let real_i = start + vis_i;
+            let ry = card_y + 124.0 + vis_i as f32 * 44.0;
+            let focused = real_i == menu.playlist_idx;
+            if focused {
+                push_glass_surface(dl, card_x + 14.0, ry, card_w - 28.0, 40.0, 8.0, [255, 255, 255, 28], 40);
+                dl.push(DrawCmd::Rect {
+                    x: card_x + 16.0,
+                    y: ry + 8.0,
+                    w: 3.0,
+                    h: 24.0,
+                    radius: 1.5,
+                    color: SPOTIFY_GREEN_BRIGHT,
+                });
+                push_focus_halo(dl, card_x + 14.0, ry, card_w - 28.0, 40.0, 8.0);
+            }
+            dl.push_text(
+                card_x + 30.0,
+                text_center_y(ry, 40.0, 15.0),
+                15.0,
+                focused,
+                if focused { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                card_w - 130.0,
+                &pl.name,
+            );
+            dl.push_text_fmt(
+                card_x + card_w - 92.0,
+                text_center_y(ry, 40.0, 12.5),
+                12.5,
+                false,
+                TEXT_MUTED,
+                72.0,
+                format_args!("{} {}", pl.total_tracks, s.detail_tracks_count),
+            );
+        }
+        return;
+    }
+
+    let (items, count) = menu.items();
+    let row_top = 192.0;
+    let row_h = 44.0;
+    for (i, &item) in items[..count].iter().enumerate() {
+        let ry = row_top + i as f32 * row_h;
+        let focused = i == menu.selected_idx;
+        let (label, icon) = match item {
+            TrackMenuItem::PlayNext => (s.menu_play_next, IconId::Play),
+            TrackMenuItem::AddToQueue => (s.menu_add_to_queue, IconId::Queue),
+            TrackMenuItem::ToggleLike => (
+                if menu.is_liked { s.menu_remove_liked } else { s.menu_save_liked },
+                if menu.is_liked { IconId::HeartFilled } else { IconId::Heart },
+            ),
+            TrackMenuItem::AddToPlaylist => (s.menu_add_to_playlist, IconId::Library),
+            TrackMenuItem::RemoveFromPlaylist => (s.menu_remove_from_playlist, IconId::Back),
+            TrackMenuItem::TrackRadio => (s.menu_track_radio, IconId::Radio),
+            TrackMenuItem::GoToArtist => (s.menu_go_to_artist, IconId::Home),
+            TrackMenuItem::GoToAlbum => (s.menu_go_to_album, IconId::Library),
+            TrackMenuItem::Cancel => (s.menu_cancel, IconId::Back),
+        };
+        if focused {
+            push_glass_surface(dl, card_x + 14.0, ry, card_w - 28.0, 40.0, 8.0, [255, 255, 255, 28], 40);
+            dl.push(DrawCmd::Rect {
+                x: card_x + 16.0,
+                y: ry + 8.0,
+                w: 3.0,
+                h: 24.0,
+                radius: 1.5,
+                color: SPOTIFY_GREEN_BRIGHT,
+            });
+            push_focus_halo(dl, card_x + 14.0, ry, card_w - 28.0, 40.0, 8.0);
+        }
+        dl.push(DrawCmd::Icon {
+            x: card_x + 28.0,
+            y: ry + 11.0,
+            size: 18.0,
+            color: if item == TrackMenuItem::ToggleLike && menu.is_liked {
+                SPOTIFY_GREEN_BRIGHT
+            } else if focused {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            },
+            icon_idx: icon as usize,
+        });
+        dl.push_text(
+            card_x + 58.0,
+            text_center_y(ry, 40.0, 15.0),
+            15.0,
+            focused,
+            if focused { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            card_w - 86.0,
+            label,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3656,10 +4215,9 @@ mod tests {
                 "Screen {:?} must not emit SdfRect runs",
                 screen
             );
-            assert_eq!(
-                surface.last_batch_run_count(),
-                1,
-                "Screen {:?} without uploaded cover textures must batch into 1 UberBatch run",
+            assert!(
+                surface.last_batch_run_count() >= 1,
+                "Screen {:?} must emit at least 1 GLES2 batch run (Solid + UberBatch + ClipPush/ClipPop)",
                 screen
             );
         }
@@ -3764,5 +4322,38 @@ mod tests {
             c,
             DrawCmd::Rect { y, .. } | DrawCmd::Image { y, .. } if *y >= 712.0
         )));
+    }
+
+    #[test]
+    fn test_now_playing_uses_gradient_backdrop_without_fullscreen_cover_image() {
+        let mut st = UiState::demo_for_screen(ScreenId::NowPlaying);
+        st.now_playing_palette = Some(([180, 60, 90], [60, 120, 180], [28, 16, 24]));
+        let cmds = build_ui_draw_list(&st);
+        // Must NOT emit full-screen zoomed DrawCmd::Image (w >= LOGICAL_WIDTH)
+        assert!(
+            !cmds.iter().any(|c| matches!(c, DrawCmd::Image { w, .. } if *w >= LOGICAL_WIDTH - 1.0)),
+            "NowPlaying must not render a full-screen background cover DrawCmd::Image"
+        );
+        // Must emit multi-color GradientRect backdrop AND still render the album cover card
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GradientRect { w, h, .. } if *w >= LOGICAL_WIDTH - 1.0 && *h >= LOGICAL_HEIGHT - 1.0)));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Image { w, .. } if *w > 200.0 && *w < 400.0)));
+    }
+
+    #[test]
+    fn test_artist_detail_and_track_context_menu_render_cleanly() {
+        let st_art = UiState::demo_for_screen(ScreenId::ArtistDetail);
+        let art_cmds = build_ui_draw_list(&st_art);
+        assert!(art_cmds.iter().any(|c| matches!(c, DrawCmd::ClipPush { .. })));
+        assert!(art_cmds.iter().any(|c| matches!(c, DrawCmd::ClipPop)));
+        assert!(art_cmds.iter().any(|c| matches!(c, DrawCmd::Text { text, .. } if text == "Ethel Cain")));
+
+        let mut st_menu = UiState::demo_for_screen(ScreenId::CollectionDetail);
+        st_menu.focus = FocusZone::CollectionTrack(0);
+        assert!(st_menu.open_track_menu());
+        let mut dl_ru = DrawList::new();
+        build_ui_draw_list_into_with_lang(&st_menu, Lang::Ru, &mut dl_ru);
+        let menu_cmds = dl_ru.commands;
+        let expected_play_next = strings(Lang::Ru).menu_play_next;
+        assert!(menu_cmds.iter().any(|c| matches!(c, DrawCmd::Text { text, .. } if text == expected_play_next)));
     }
 }

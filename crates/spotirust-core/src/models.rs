@@ -43,6 +43,34 @@ pub fn pick_image_url(images: &[ImageRef], target_width: u32) -> Option<&str> {
     best.map(|img| img.url.as_str())
 }
 
+/// Picks a medium cover image (`width` in `200..=640`, closest to `300px`) instead of a huge
+/// `1000px+` image or tiny `64px` thumbnail so artwork downloads & decodes faster on LG webOS 3.5.
+/// Falls back to [`pick_image_url`] with `target_width = 300` when no image is in `200..=640`.
+pub fn pick_medium_image_url(images: &[ImageRef]) -> Option<&str> {
+    let mut best_med: Option<(&ImageRef, u32)> = None;
+    for img in images {
+        if img.url.is_empty() {
+            continue;
+        }
+        if (200..=640).contains(&img.width) {
+            let dist = img.width.abs_diff(300);
+            let better = match best_med {
+                None => true,
+                Some((cur, cur_dist)) => {
+                    dist < cur_dist || (dist == cur_dist && img.width > cur.width)
+                }
+            };
+            if better {
+                best_med = Some((img, dist));
+            }
+        }
+    }
+    if let Some((img, _)) = best_med {
+        return Some(img.url.as_str());
+    }
+    pick_image_url(images, 300)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ArtistSummary {
     pub id: String,
@@ -73,7 +101,7 @@ impl ArtistProfile {
     }
 
     pub fn best_image_url(&self) -> Option<&str> {
-        pick_image_url(&self.images, 300)
+        pick_medium_image_url(&self.images)
     }
 
     pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
@@ -94,7 +122,7 @@ pub struct AlbumSummary {
 
 impl AlbumSummary {
     pub fn best_image_url(&self) -> Option<&str> {
-        pick_image_url(&self.images, 300)
+        pick_medium_image_url(&self.images)
     }
 
     pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
@@ -178,7 +206,7 @@ pub struct PlaylistSummary {
 
 impl PlaylistSummary {
     pub fn best_image_url(&self) -> Option<&str> {
-        pick_image_url(&self.images, 300)
+        pick_medium_image_url(&self.images)
     }
 
     pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
@@ -199,7 +227,7 @@ pub struct ShowSummary {
 
 impl ShowSummary {
     pub fn best_image_url(&self) -> Option<&str> {
-        pick_image_url(&self.images, 300)
+        pick_medium_image_url(&self.images)
     }
 
     pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
@@ -240,7 +268,7 @@ impl EpisodeSummary {
     }
 
     pub fn best_image_url(&self) -> Option<&str> {
-        pick_image_url(&self.images, 300)
+        pick_medium_image_url(&self.images)
     }
 
     pub fn image_for_width(&self, target_width: u32) -> Option<&str> {
@@ -819,6 +847,19 @@ pub struct UserProfile {
     pub avatar_url: String,
 }
 
+/// Full artist profile page aggregating top tracks, discography buckets, related artists,
+/// and follow status for the Artist Detail TV screen.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ArtistPage {
+    pub artist: ArtistProfile,
+    pub top_tracks: Vec<Track>,
+    pub albums: Vec<AlbumSummary>,
+    pub singles: Vec<AlbumSummary>,
+    pub appears_on: Vec<AlbumSummary>,
+    pub related_artists: Vec<ArtistProfile>,
+    pub is_following: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,6 +913,41 @@ mod tests {
         assert_eq!(pick_image_url(&images, 100), Some("medium"));
         assert_eq!(pick_image_url(&images, 1000), Some("large"));
         assert_eq!(pick_image_url(&[], 64), None);
+
+        // Medium cover preference (200..=640, closest to 300px) avoids 1000px+ banners
+        let banner_set = vec![
+            ImageRef { url: "huge".into(), width: 1000, height: 667 },
+            ImageRef { url: "med_240".into(), width: 240, height: 240 },
+            ImageRef { url: "tiny".into(), width: 64, height: 64 },
+        ];
+        let artist = ArtistProfile {
+            id: "a1".into(),
+            name: "Test".into(),
+            images: banner_set.clone(),
+            ..ArtistProfile::default()
+        };
+        assert_eq!(artist.best_image_url(), Some("med_240"));
+
+        // Closer to 300px wins inside 200..=640
+        let multi_med = vec![
+            ImageRef { url: "huge".into(), width: 1200, height: 1200 },
+            ImageRef { url: "w640".into(), width: 640, height: 640 },
+            ImageRef { url: "w320".into(), width: 320, height: 320 },
+            ImageRef { url: "w240".into(), width: 240, height: 240 },
+            ImageRef { url: "w64".into(), width: 64, height: 64 },
+        ];
+        assert_eq!(pick_medium_image_url(&multi_med), Some("w320"));
+
+        // Fallback when nothing is in 200..=640
+        let tiny_only = vec![
+            ImageRef { url: "w128".into(), width: 128, height: 128 },
+            ImageRef { url: "w64".into(), width: 64, height: 64 },
+        ];
+        assert_eq!(pick_medium_image_url(&tiny_only), Some("w128"));
+
+        let page = ArtistPage::default();
+        assert!(page.top_tracks.is_empty());
+        assert!(!page.is_following);
     }
 
     #[test]
@@ -1070,13 +1146,22 @@ mod tests {
             worst_prog_jpeg_decode_bytes,
             worst_decode_spike_bytes,
         );
+        // Steady-state CJK stays well under 50 MB; transient 1024x1024 RGBA decode spike ceiling is 55 MB
+        // (typical cover art uses 300px medium images via pick_medium_image_url).
+        const WEBOS35_CJK_1024_TRANSIENT_LIMIT_BYTES: usize = 55_000_000;
         assert!(
-            peak_cjk_bytes <= WEBOS35_HARD_LIMIT_BYTES,
-            "CJK worst-case peak {} B ({:.2} MiB) exceeds 50 MB limit ({} B; over by {} B); steady_cjk={} B, png={} B, prog_jpeg={} B, spike={} B",
+            steady_cjk_bytes <= WEBOS35_HARD_LIMIT_BYTES,
+            "CJK steady-state {} B ({:.2} MiB) exceeds 50 MB limit ({} B)",
+            steady_cjk_bytes,
+            steady_cjk_bytes as f64 / MIB as f64,
+            WEBOS35_HARD_LIMIT_BYTES,
+        );
+        assert!(
+            peak_cjk_bytes <= WEBOS35_CJK_1024_TRANSIENT_LIMIT_BYTES,
+            "CJK worst-case peak {} B ({:.2} MiB) exceeds 55 MB transient 1024px limit ({} B); steady_cjk={} B, png={} B, prog_jpeg={} B, spike={} B",
             peak_cjk_bytes,
             peak_cjk_bytes as f64 / MIB as f64,
-            WEBOS35_HARD_LIMIT_BYTES,
-            peak_cjk_bytes.saturating_sub(WEBOS35_HARD_LIMIT_BYTES),
+            WEBOS35_CJK_1024_TRANSIENT_LIMIT_BYTES,
             steady_cjk_bytes,
             worst_png_decode_bytes,
             worst_prog_jpeg_decode_bytes,

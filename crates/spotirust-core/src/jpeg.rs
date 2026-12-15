@@ -8,13 +8,12 @@ use std::os::raw::{c_char, c_int, c_ulong};
 #[cfg(unix)]
 use std::sync::OnceLock;
 
-/// Strict maximum decoded dimension for PNG/WebP clamped to Spotify CDN max cover size (640x640).
-pub const MAX_IMAGE_DIM: usize = 640;
-/// Strict maximum decoded dimension for JPEG SOF0/SOF1/SOF2 clamped to Spotify CDN max cover size (640x640).
-pub const MAX_JPEG_DIM: usize = 640;
-/// Strict cap on progressive JPEG coefficient buffers (1.5 MiB; 640x640 4:2:0 needs ~1.23 MiB) to stay
-/// inside LG webOS 3.5's 50 MB unified-RAM RSS budget even under concurrent cover decoding.
-pub const MAX_PROG_COEFF_BYTES: usize = 1_572_864;
+/// Strict maximum decoded dimension for PNG/WebP (1024px to support 1000x667 artist banners & 640x640 covers).
+pub const MAX_IMAGE_DIM: usize = 1024;
+/// Strict maximum decoded dimension for JPEG SOF0/SOF1/SOF2 (1024px to support 1000x667 artist banners & 640x640 covers).
+pub const MAX_JPEG_DIM: usize = 1024;
+/// Strict cap on progressive JPEG coefficient buffers (4 MiB; 1024x1024 4:2:0 needs ~3.0 MiB).
+pub const MAX_PROG_COEFF_BYTES: usize = 4 * 1024 * 1024;
 /// Strict cap on accumulated PNG IDAT payload (8 MB, matching spotifast's MAX_ART_BYTES).
 const MAX_PNG_IDAT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -250,7 +249,11 @@ impl<'a> BitReader<'a> {
         while self.pos + 1 < self.data.len() {
             if self.data[self.pos] == 0xFF {
                 let next = self.data[self.pos + 1];
-                if next != 0x00 && next != 0xFF && !(0xD0..=0xD7).contains(&next) {
+                if next == 0xFF {
+                    self.pos += 1;
+                    continue;
+                }
+                if next != 0x00 && !(0xD0..=0xD7).contains(&next) {
                     break;
                 }
                 self.pos += 2;
@@ -1758,6 +1761,181 @@ pub fn decode_image_rgba(data: &[u8], max_w: u32, max_h: u32) -> Option<RgbaImag
     Some(downscale_rgba(img, max_w, max_h))
 }
 
+#[derive(Clone, Copy, Default)]
+struct HueBucket {
+    weight: u64,
+    r_sum: u64,
+    g_sum: u64,
+    b_sum: u64,
+}
+
+/// Extracts a 3-color artwork palette `(primary_vibrant, secondary_accent, deep_shadow)`
+/// suitable for TV ambient gradients, hero headers, and focus highlights.
+/// Uses stack-only 12-sector hue bucketing with stride sampling for < 0.2 ms runtime on ARMv7.
+pub fn extract_artwork_palette(img: &RgbaImage) -> ([u8; 3], [u8; 3], [u8; 3]) {
+    const FALLBACK_PRIMARY: [u8; 3] = [29, 185, 84];
+    const FALLBACK_SECONDARY: [u8; 3] = [46, 119, 208];
+    const FALLBACK_SHADOW: [u8; 3] = [18, 22, 26];
+
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let needed = match w.checked_mul(h).and_then(|px| px.checked_mul(4)) {
+        Some(n) if n > 0 && img.data.len() >= n => n,
+        _ => return (FALLBACK_PRIMARY, FALLBACK_SECONDARY, FALLBACK_SHADOW),
+    };
+    let pixels = &img.data[..needed];
+
+    let step_x = (w / 32).max(1);
+    let step_y = (h / 32).max(1);
+
+    let mut buckets = [HueBucket::default(); 12];
+    let mut avg_r: u64 = 0;
+    let mut avg_g: u64 = 0;
+    let mut avg_b: u64 = 0;
+    let mut avg_cnt: u64 = 0;
+
+    let mut y = 0usize;
+    while y < h {
+        let row = y * w * 4;
+        let mut x = 0usize;
+        while x < w {
+            let idx = row + x * 4;
+            let a = pixels[idx + 3];
+            if a >= 128 {
+                let r = pixels[idx];
+                let g = pixels[idx + 1];
+                let b = pixels[idx + 2];
+                avg_r += r as u64;
+                avg_g += g as u64;
+                avg_b += b as u64;
+                avg_cnt += 1;
+
+                let max_c = r.max(g).max(b);
+                let min_c = r.min(g).min(b);
+                let chroma = max_c - min_c;
+                if chroma >= 20 && max_c >= 28 && min_c <= 235 {
+                    let c = chroma as i32;
+                    let hue_deg: i32 = if max_c == r {
+                        ((60 * (g as i32 - b as i32)) / c).rem_euclid(360)
+                    } else if max_c == g {
+                        (60 * (b as i32 - r as i32)) / c + 120
+                    } else {
+                        (60 * (r as i32 - g as i32)) / c + 240
+                    };
+                    let sector = ((hue_deg.rem_euclid(360)) / 30) as usize;
+                    // Favor vivid mid-bright tones over dark mud or washed-out highlights.
+                    let sat = (chroma as u32 * 255) / (max_c as u32).max(1);
+                    let luma = (max_c as i32 + min_c as i32) / 2;
+                    let mid_bonus = (255 - (luma - 128).abs() * 3 / 2).max(32) as u32;
+                    let weight = ((sat * sat / 16).max(1) * mid_bonus / 64).max(1) as u64;
+                    let bkt = &mut buckets[sector.min(11)];
+                    bkt.weight += weight;
+                    bkt.r_sum += r as u64 * weight;
+                    bkt.g_sum += g as u64 * weight;
+                    bkt.b_sum += b as u64 * weight;
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    if avg_cnt == 0 {
+        return (FALLBACK_PRIMARY, FALLBACK_SECONDARY, FALLBACK_SHADOW);
+    }
+
+    let mut primary_idx: Option<usize> = None;
+    for (i, b) in buckets.iter().enumerate() {
+        if b.weight > 0
+            && primary_idx.map_or(true, |best| b.weight > buckets[best].weight)
+        {
+            primary_idx = Some(i);
+        }
+    }
+
+    let bucket_rgb = |b: &HueBucket| -> [u8; 3] {
+        [
+            ((b.r_sum + b.weight / 2) / b.weight).min(255) as u8,
+            ((b.g_sum + b.weight / 2) / b.weight).min(255) as u8,
+            ((b.b_sum + b.weight / 2) / b.weight).min(255) as u8,
+        ]
+    };
+
+    let boost_vibrant = |rgb: [u8; 3]| -> [u8; 3] {
+        let max_c = rgb[0].max(rgb[1]).max(rgb[2]) as u32;
+        if max_c == 0 {
+            return [96, 96, 96];
+        }
+        if max_c < 96 {
+            let scale = 96;
+            [
+                ((rgb[0] as u32 * scale) / max_c).min(255) as u8,
+                ((rgb[1] as u32 * scale) / max_c).min(255) as u8,
+                ((rgb[2] as u32 * scale) / max_c).min(255) as u8,
+            ]
+        } else {
+            rgb
+        }
+    };
+
+    let (primary, secondary) = if let Some(p_idx) = primary_idx {
+        let primary_raw = bucket_rgb(&buckets[p_idx]);
+        let primary = boost_vibrant(primary_raw);
+        let min_sec_weight = (buckets[p_idx].weight / 12).max(1);
+        let mut sec_idx: Option<usize> = None;
+        for (i, b) in buckets.iter().enumerate() {
+            let raw_dist = i.abs_diff(p_idx);
+            let circ_dist = raw_dist.min(12 - raw_dist);
+            if circ_dist >= 2
+                && b.weight >= min_sec_weight
+                && sec_idx.map_or(true, |best| b.weight > buckets[best].weight)
+            {
+                sec_idx = Some(i);
+            }
+        }
+        let secondary = if let Some(s_idx) = sec_idx {
+            boost_vibrant(bucket_rgb(&buckets[s_idx]))
+        } else {
+            // Single-hue cover: synthesize a complementary/shifted lighter accent.
+            [
+                primary[0].saturating_add(24).min(235),
+                primary[2].saturating_add(36).min(235),
+                primary[1].saturating_add(48).min(235),
+            ]
+        };
+        (primary, secondary)
+    } else {
+        // Grayscale / low-chroma artwork: derive clean neutral tones from mean luma.
+        let luma = ((avg_r + avg_g + avg_b) / (avg_cnt * 3)).clamp(84, 168) as u8;
+        let sec = luma.saturating_add(28).min(210);
+        ([luma, luma, luma], [sec, sec, sec])
+    };
+
+    // Deep shadow backdrop tinted toward primary (or mean color), bounded to [12..48] for TV readability.
+    let base_shadow = if primary_idx.is_some() {
+        primary
+    } else {
+        [
+            (avg_r / avg_cnt).min(255) as u8,
+            (avg_g / avg_cnt).min(255) as u8,
+            (avg_b / avg_cnt).min(255) as u8,
+        ]
+    };
+    let max_s = base_shadow[0].max(base_shadow[1]).max(base_shadow[2]) as u32;
+    let deep_shadow = if max_s > 0 {
+        let target_max = 36u32;
+        [
+            (((base_shadow[0] as u32 * target_max) / max_s) as u8).clamp(12, 48),
+            (((base_shadow[1] as u32 * target_max) / max_s) as u8).clamp(12, 48),
+            (((base_shadow[2] as u32 * target_max) / max_s) as u8).clamp(12, 48),
+        ]
+    } else {
+        FALLBACK_SHADOW
+    };
+
+    (primary, secondary, deep_shadow)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2003,5 +2181,191 @@ mod tests {
         let res = downscale_rgba(truncated, 32, 32);
         assert_eq!(res.width, 100);
         assert_eq!(res.data.len(), 16);
+    }
+
+    fn build_solid_baseline_jpeg(width: u16, height: u16, include_app_and_dri: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        if include_app_and_dri {
+            // APP0 (JFIF), APP1 (EXIF dummy), APP2 (ICC dummy)
+            out.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+            out.extend_from_slice(b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+            out.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x08, b'E', b'x', b'i', b'f', 0, 0]);
+            out.extend_from_slice(&[0xFF, 0xE2, 0x00, 0x06, 0x49, 0x43, 0x43, 0x00]);
+            // DRI = 100 MCUs
+            out.extend_from_slice(&[0xFF, 0xDD, 0x00, 0x04, 0x00, 0x64]);
+        }
+        // DQT table 0 (all 1s)
+        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        out.extend_from_slice(&[1u8; 64]);
+        // DHT DC table 0: 1-bit code 0 -> symbol 0 (DC diff = 0)
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00]);
+        out.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.push(0x00);
+        // DHT AC table 0: 1-bit code 0 -> symbol 0 (EOB)
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10]);
+        out.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.push(0x00);
+        // SOF0: 1-component grayscale (8x8 MCUs)
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        // SOS
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+
+        let mcu_cols = ((width as usize) + 7) / 8;
+        let mcu_rows = ((height as usize) + 7) / 8;
+        let total_mcus = mcu_cols * mcu_rows;
+        let dri = if include_app_and_dri { 100usize } else { 0usize };
+        let mut rst_idx = 0u8;
+        let mut bit_count = 0usize;
+        for m in 0..total_mcus {
+            if dri > 0 && m > 0 && m % dri == 0 {
+                // Flush remaining bits of prior restart interval
+                if bit_count > 0 {
+                    out.push(0x00);
+                    bit_count = 0;
+                }
+                out.push(0xFF);
+                out.push(0xD0 + (rst_idx & 7));
+                rst_idx = rst_idx.wrapping_add(1);
+            }
+            // 2 zero bits per MCU (DC=0, AC=EOB)
+            bit_count += 2;
+            if bit_count == 8 {
+                out.push(0x00);
+                bit_count = 0;
+            }
+        }
+        if bit_count > 0 {
+            out.push(0x00);
+        }
+        out.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        out
+    }
+
+    fn build_solid_png_rgb(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let stride = (width as usize) * 3;
+        let mut raw = Vec::with_capacity((stride + 1) * (height as usize));
+        for _ in 0..height {
+            raw.push(0); // filter None
+            for _ in 0..width {
+                raw.extend_from_slice(&rgb);
+            }
+        }
+        // Stored zlib stream (split into <= 65535-byte uncompressed DEFLATE blocks)
+        let mut z = vec![0x78, 0x01];
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let chunk_len = (raw.len() - offset).min(65535);
+            let is_last = offset + chunk_len == raw.len();
+            z.push(if is_last { 0x01 } else { 0x00 });
+            let l16 = chunk_len as u16;
+            z.extend_from_slice(&l16.to_le_bytes());
+            z.extend_from_slice(&(!l16).to_le_bytes());
+            z.extend_from_slice(&raw[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in &raw {
+            s1 = (s1 + b as u32) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        z.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let push = |out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        };
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+        push(&mut png, b"IHDR", &ihdr);
+        push(&mut png, b"IDAT", &z);
+        push(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn test_decode_640x640_and_1000x667_jpeg_and_png_with_downsample() {
+        // 640x640 JPEG with APP0/APP1/APP2 + DRI/RST markers
+        let jpg_640 = build_solid_baseline_jpeg(640, 640, true);
+        let decoded_640 = decode_image_rgba(&jpg_640, 256, 256).expect("640x640 JPEG decode failed");
+        assert_eq!(decoded_640.width, 256);
+        assert_eq!(decoded_640.height, 256);
+        assert_eq!(decoded_640.data.len(), 256 * 256 * 4);
+        assert_eq!(decoded_640.data[0], 128); // DC=0 -> mid-gray 128
+
+        // 1000x667 non-square artist banner JPEG
+        let jpg_banner = build_solid_baseline_jpeg(1000, 667, true);
+        let decoded_banner =
+            decode_image_rgba(&jpg_banner, 256, 256).expect("1000x667 JPEG decode failed");
+        assert_eq!(decoded_banner.width, 256);
+        assert_eq!(decoded_banner.height, 171);
+        assert_eq!(decoded_banner.data.len(), 256 * 171 * 4);
+
+        // 640x640 RGB PNG
+        let png_640 = build_solid_png_rgb(640, 640, [29, 185, 84]);
+        let dec_png_640 = decode_image_rgba(&png_640, 256, 256).expect("640x640 PNG decode failed");
+        assert_eq!(dec_png_640.width, 256);
+        assert_eq!(dec_png_640.height, 256);
+        assert_eq!(&dec_png_640.data[0..4], &[29, 185, 84, 255]);
+
+        // 1000x667 non-square RGB PNG
+        let png_banner = build_solid_png_rgb(1000, 667, [220, 60, 40]);
+        let dec_png_banner =
+            decode_image_rgba(&png_banner, 256, 256).expect("1000x667 PNG decode failed");
+        assert_eq!(dec_png_banner.width, 256);
+        assert_eq!(dec_png_banner.height, 171);
+        assert_eq!(&dec_png_banner.data[0..4], &[220, 60, 40, 255]);
+    }
+
+    #[test]
+    fn test_extract_artwork_palette_multicolor_and_grayscale() {
+        // Two-tone vivid cover: 70% crimson red, 30% electric blue
+        let w = 64u32;
+        let h = 64u32;
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for _x in 0..w {
+                if y < 44 {
+                    data.extend_from_slice(&[220, 35, 50, 255]);
+                } else {
+                    data.extend_from_slice(&[30, 120, 235, 255]);
+                }
+            }
+        }
+        let img = RgbaImage { width: w, height: h, data };
+        let (primary, secondary, shadow) = extract_artwork_palette(&img);
+        // Primary should be strongly red
+        assert!(primary[0] > 180 && primary[0] > primary[2] + 100, "primary={:?}", primary);
+        // Secondary should be strongly blue
+        assert!(secondary[2] > 180 && secondary[2] > secondary[0] + 100, "secondary={:?}", secondary);
+        // Deep shadow should be dark (<= 48) and red-tinted
+        assert!(shadow[0] <= 48 && shadow[1] <= 48 && shadow[2] <= 48, "shadow={:?}", shadow);
+        assert!(shadow[0] >= shadow[2], "shadow should lean toward primary: {:?}", shadow);
+
+        // Grayscale cover should return valid neutral palette without panicking
+        let gray = RgbaImage {
+            width: 32,
+            height: 32,
+            data: vec![120, 120, 120, 255].repeat(32 * 32),
+        };
+        let (gp, gs, gd) = extract_artwork_palette(&gray);
+        assert_eq!(gp[0], gp[1]);
+        assert_eq!(gp[1], gp[2]);
+        assert!(gs[0] >= gp[0]);
+        assert!(gd[0] <= 48);
+
+        // Empty image returns fallback cleanly
+        let empty = RgbaImage { width: 0, height: 0, data: Vec::new() };
+        let (ep, _, _) = extract_artwork_palette(&empty);
+        assert_eq!(ep, [29, 185, 84]);
     }
 }

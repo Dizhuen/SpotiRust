@@ -83,6 +83,8 @@ pub enum RemoteKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlatformEvent {
     Key(RemoteKey),
+    KeyUp(RemoteKey),
+    KeyRepeat(RemoteKey),
     Quit,
     Background,
     Foreground,
@@ -111,28 +113,30 @@ pub mod keymap {
     pub const WEBOS_KEY_CH_DOWN: i32 = 428;
 
     pub fn is_exit_keycode(sym: i32, webos_runtime: bool) -> bool {
-        sym == WEBOS_KEY_EXIT
-            || sym == 0x4000_010F
-            || sym == 0x4000_010D
-            || (webos_runtime && sym == 27)
+        matches!(
+            sym,
+            WEBOS_KEY_EXIT | 483 | 0x4000_01E3 | 0x4000_010F | 0x4000_010D
+        ) || (webos_runtime && sym == 27)
     }
 
     pub fn is_exit_scancode(scancode: i32, webos_runtime: bool) -> bool {
-        scancode == WEBOS_KEY_EXIT || (webos_runtime && scancode == 41)
+        matches!(scancode, WEBOS_KEY_EXIT | 483) || (webos_runtime && scancode == 41)
     }
 
     /// Maps an LG webOS 3.5 SDL2 keycode or scancode to a `PlatformEvent`.
     ///
     /// Critical RustTube invariants:
-    /// - LG `EXIT` (`1001` / `0x4000_010F` / `0x4000_010D` / `27` `SDLK_ESCAPE`) -> `PlatformEvent::Quit`
+    /// - LG `EXIT` (`1001` / `483` / `0x4000_01E3` / `0x4000_010F` / `0x4000_010D` / `27` `SDLK_ESCAPE`) -> `PlatformEvent::Quit`
     /// - LG `Back` (`461` / `Backspace` `8` / `0x4000_010E` `SDLK_AC_BACK`) -> `PlatformEvent::Key(RemoteKey::Back)`
-    /// - LG media keys: `415` Play, `19` Pause, `413` Stop, `412` Rewind, `417` FastForward
+    /// - LG media keys: `415`/`207`/`0x4000_01CF` Play, `19`/`0x4000_01CE` Pause, `413` Stop, `412`/`168` Rewind, `417`/`208` FastForward
     /// - LG color keys: `403` Red, `404` Green, `405` Yellow, `406` Blue
     /// - `CH+`/`CH-`: `33`/`34` and `427`/`428`
     pub fn map_sdl_scancode_or_key(keycode: i32) -> Option<PlatformEvent> {
         match keycode {
             // LG EXIT -> Quit
-            WEBOS_KEY_EXIT | 0x4000_010F | 0x4000_010D | 27 => Some(PlatformEvent::Quit),
+            WEBOS_KEY_EXIT | 483 | 0x4000_01E3 | 0x4000_010F | 0x4000_010D | 27 => {
+                Some(PlatformEvent::Quit)
+            }
 
             // Navigation
             0x4000_0052 | 82 => Some(PlatformEvent::Key(RemoteKey::Up)),
@@ -146,16 +150,22 @@ pub mod keymap {
             | 0x4000_01CD => Some(PlatformEvent::Key(RemoteKey::Back)),
 
             // Media keys
-            WEBOS_KEY_PLAY => Some(PlatformEvent::Key(RemoteKey::Play)),
-            WEBOS_KEY_PAUSE | 0x4000_0048 | 72 => Some(PlatformEvent::Key(RemoteKey::Pause)),
+            WEBOS_KEY_PLAY | 207 | 285 | 463 | 0x4000_019F | 0x4000_011B | 0x4000_01CF => {
+                Some(PlatformEvent::Key(RemoteKey::Play))
+            }
+            WEBOS_KEY_PAUSE | 72 | 462 | 0x4000_0048 | 0x4000_01CE => {
+                Some(PlatformEvent::Key(RemoteKey::Pause))
+            }
             32 | 0x4000_0105 | 261 => Some(PlatformEvent::Key(RemoteKey::PlayPause)),
             WEBOS_KEY_STOP | 0x4000_0104 | 260 => Some(PlatformEvent::Key(RemoteKey::Stop)),
-            WEBOS_KEY_REWIND | 0x4000_011E | 286 => Some(PlatformEvent::Key(RemoteKey::Rewind)),
-            WEBOS_KEY_FASTFORWARD | 0x4000_011F | 287 => {
+            WEBOS_KEY_REWIND | 168 | 286 | 0x4000_011E => {
+                Some(PlatformEvent::Key(RemoteKey::Rewind))
+            }
+            WEBOS_KEY_FASTFORWARD | 208 | 287 | 0x4000_011F => {
                 Some(PlatformEvent::Key(RemoteKey::FastForward))
             }
-            0x4000_0103 | 259 | 424 => Some(PlatformEvent::Key(RemoteKey::PrevTrack)),
-            0x4000_0102 | 258 | 425 => Some(PlatformEvent::Key(RemoteKey::NextTrack)),
+            0x4000_0103 | 259 | 424 | 165 => Some(PlatformEvent::Key(RemoteKey::PrevTrack)),
+            0x4000_0102 | 258 | 425 | 163 => Some(PlatformEvent::Key(RemoteKey::NextTrack)),
 
             // Channel & Volume
             33 | WEBOS_KEY_CH_UP | 0x4000_01E0 | 0x4000_004B | 480 | 75 => {
@@ -194,15 +204,17 @@ pub mod keymap {
             0x4000_0050 => Some(RemoteKey::Left),
             0x4000_004F => Some(RemoteKey::Right),
             13 | 0x4000_0058 | 0x4000_0077 => Some(RemoteKey::Enter),
-            27 | 8 | 0x4000_010E | 0x4000_01E2 | 0x4000_01CD | WEBOS_KEY_BACK => Some(RemoteKey::Back),
+            27 | 8 | 0x4000_010E | 0x4000_01E2 | 0x4000_01CD | WEBOS_KEY_BACK => {
+                Some(RemoteKey::Back)
+            }
             32 | 0x4000_0105 => Some(RemoteKey::PlayPause),
-            WEBOS_KEY_PLAY => Some(RemoteKey::Play),
-            WEBOS_KEY_PAUSE | 0x4000_0048 => Some(RemoteKey::Pause),
+            WEBOS_KEY_PLAY | 207 | 0x4000_019F | 0x4000_011B | 0x4000_01CF => Some(RemoteKey::Play),
+            WEBOS_KEY_PAUSE | 0x4000_0048 | 0x4000_01CE => Some(RemoteKey::Pause),
             WEBOS_KEY_STOP | 0x4000_0104 => Some(RemoteKey::Stop),
-            WEBOS_KEY_REWIND | 0x4000_011E => Some(RemoteKey::Rewind),
-            WEBOS_KEY_FASTFORWARD | 0x4000_011F => Some(RemoteKey::FastForward),
-            0x4000_0103 | 424 => Some(RemoteKey::PrevTrack),
-            0x4000_0102 | 425 => Some(RemoteKey::NextTrack),
+            WEBOS_KEY_REWIND | 168 | 0x4000_011E => Some(RemoteKey::Rewind),
+            WEBOS_KEY_FASTFORWARD | 208 | 0x4000_011F => Some(RemoteKey::FastForward),
+            0x4000_0103 | 424 | 165 => Some(RemoteKey::PrevTrack),
+            0x4000_0102 | 425 | 163 => Some(RemoteKey::NextTrack),
             WEBOS_KEY_RED | 0x4000_01E6 => Some(RemoteKey::Red),
             WEBOS_KEY_GREEN | 0x4000_01E7 => Some(RemoteKey::Green),
             WEBOS_KEY_YELLOW | 0x4000_01E8 => Some(RemoteKey::Yellow),
@@ -228,12 +240,13 @@ pub mod keymap {
             40 | 88 | 119 => Some(RemoteKey::Enter),
             41 | 42 | 270 | 374 | 461 | 482 | 505 => Some(RemoteKey::Back),
             44 | 261 => Some(RemoteKey::PlayPause),
-            72 => Some(RemoteKey::Pause),
-            260 => Some(RemoteKey::Stop),
-            286 => Some(RemoteKey::Rewind),
-            287 => Some(RemoteKey::FastForward),
-            259 => Some(RemoteKey::PrevTrack),
-            258 => Some(RemoteKey::NextTrack),
+            WEBOS_KEY_PLAY | 207 | 285 | 463 => Some(RemoteKey::Play),
+            WEBOS_KEY_PAUSE | 72 | 462 => Some(RemoteKey::Pause),
+            WEBOS_KEY_STOP | 260 => Some(RemoteKey::Stop),
+            WEBOS_KEY_REWIND | 286 | 168 => Some(RemoteKey::Rewind),
+            WEBOS_KEY_FASTFORWARD | 287 | 208 => Some(RemoteKey::FastForward),
+            424 | 259 | 165 => Some(RemoteKey::PrevTrack),
+            425 | 258 | 163 => Some(RemoteKey::NextTrack),
             486 => Some(RemoteKey::Red),
             487 => Some(RemoteKey::Green),
             488 => Some(RemoteKey::Yellow),
@@ -250,9 +263,9 @@ pub mod keymap {
         }
     }
 
-    /// Decodes a raw 64-byte `SDL_KeyboardEvent`, handling both LG webOS 3.5's
-    /// shifted struct layout (scancode @ 20..24, sym @ 24..28) and standard Linux
-    /// SDL2 layout (scancode @ 16..20, sym @ 20..24).
+    /// Decodes a raw 64-byte `SDL_KeyboardEvent` (`SDL_KEYDOWN`), handling both LG webOS 3.5's
+    /// shifted struct layout (repeat @ 17, scancode @ 20..24, sym @ 24..28) and standard Linux
+    /// SDL2 layout (repeat @ 13, scancode @ 16..20, sym @ 20..24).
     pub fn decode_sdl_keydown_event(raw: &[u8; 64], webos_abi: bool) -> Option<PlatformEvent> {
         let sc_webos = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
         let sym_webos = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]);
@@ -266,8 +279,14 @@ pub mod keymap {
             if is_exit_keycode(sym_webos, is_webos) || is_exit_scancode(sc_webos, is_webos) {
                 return Some(PlatformEvent::Quit);
             }
-            if let Some(k) = map_sdl_keycode_only(sym_webos).or_else(||  map_sdl_scancode_only(sc_webos)) {
-                return Some(PlatformEvent::Key(k));
+            if let Some(k) =
+                map_sdl_keycode_only(sym_webos).or_else(|| map_sdl_scancode_only(sc_webos))
+            {
+                return Some(if raw[17] != 0 {
+                    PlatformEvent::KeyRepeat(k)
+                } else {
+                    PlatformEvent::Key(k)
+                });
             }
         }
 
@@ -276,7 +295,39 @@ pub mod keymap {
         }
         map_sdl_keycode_only(sym_std)
             .or_else(|| map_sdl_scancode_only(sc_std))
-            .map(PlatformEvent::Key)
+            .map(|k| {
+                if raw[13] != 0 {
+                    PlatformEvent::KeyRepeat(k)
+                } else {
+                    PlatformEvent::Key(k)
+                }
+            })
+    }
+
+    /// Decodes a raw 64-byte `SDL_KeyboardEvent` (`SDL_KEYUP`) into `PlatformEvent::KeyUp`.
+    pub fn decode_sdl_keyup_event(raw: &[u8; 64], webos_abi: bool) -> Option<PlatformEvent> {
+        let sc_webos = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+        let sym_webos = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]);
+        let sc_std = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        let sym_std = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+
+        if webos_abi {
+            if is_exit_keycode(sym_webos, true) || is_exit_scancode(sc_webos, true) {
+                return None;
+            }
+            if let Some(k) =
+                map_sdl_keycode_only(sym_webos).or_else(|| map_sdl_scancode_only(sc_webos))
+            {
+                return Some(PlatformEvent::KeyUp(k));
+            }
+        }
+
+        if is_exit_keycode(sym_std, webos_abi) || is_exit_scancode(sc_std, webos_abi) {
+            return None;
+        }
+        map_sdl_keycode_only(sym_std)
+            .or_else(|| map_sdl_scancode_only(sc_std))
+            .map(PlatformEvent::KeyUp)
     }
 }
 
@@ -342,6 +393,13 @@ pub enum DrawCmd {
         modules_side: usize,
         modules: Vec<bool>,
     },
+    ClipPush {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+    ClipPop,
 }
 
 /// Reusable frame draw list (clear & reuse each frame for zero-allocation steady state).
@@ -401,6 +459,14 @@ impl DrawList {
 
     pub fn push(&mut self, cmd: DrawCmd) {
         self.commands.push(cmd);
+    }
+
+    pub fn push_clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.commands.push(DrawCmd::ClipPush { x, y, w, h });
+    }
+
+    pub fn pop_clip(&mut self) {
+        self.commands.push(DrawCmd::ClipPop);
     }
 
     /// Borrows a cleared `String` buffer from the internal pool (zero-alloc on warm frames).
@@ -841,8 +907,23 @@ struct BatchVert {
     mode: [u8; 4],
 }
 
+/// Physical framebuffer scissor rectangle in OpenGL bottom-left pixel coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScissorRect {
+    x: c_int,
+    y: c_int,
+    w: c_int,
+    h: c_int,
+    top_x0: i32,
+    top_y0: i32,
+    top_x1: i32,
+    top_y1: i32,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum DrawRunKind {
+    /// Branchless `lowp` solid/gradient shader (0 texture fetches, 0 branches, 1 cycle/px on Mali-450).
+    Solid,
     UberBatch,
     RgbaTex(c_uint),
     #[allow(dead_code)]
@@ -869,6 +950,7 @@ struct DrawRun {
     kind: DrawRunKind,
     start: c_int,
     count: c_int,
+    clip: Option<ScissorRect>,
 }
 
 #[inline]
@@ -911,8 +993,24 @@ fn is_offscreen(x: f32, y: f32, w: f32, h: f32) -> bool {
         || y >= LOGICAL_HEIGHT
 }
 
-/// Generates the pre-baked 64×64 antialiased circle/corner alpha texture used
-/// for 9-slice filled rounded rectangles (eliminates Mali-450 SDF `sqrt()`).
+/// Generates a pre-baked 128×128 smoothstep-antialiased circle/corner alpha texture
+/// for crisp 9-slice filled rounded rectangles without Mali-450 SDF `sqrt()` stalls.
+pub fn generate_circle_atlas_128() -> Vec<u8> {
+    let mut data = vec![0u8; 128 * 128];
+    for y in 0..128 {
+        for x in 0..128 {
+            let dx = x as f32 - 63.5;
+            let dy = y as f32 - 63.5;
+            let d = (dx * dx + dy * dy).sqrt() - 62.5;
+            let t = (0.5 - d).clamp(0.0, 1.0);
+            let a = t * t * (3.0 - 2.0 * t);
+            data[y * 128 + x] = (a * 255.0).round() as u8;
+        }
+    }
+    data
+}
+
+/// Generates the legacy 64×64 antialiased circle/corner alpha texture (retained for compatibility).
 pub fn generate_circle_atlas_64() -> Vec<u8> {
     let mut data = vec![0u8; 64 * 64];
     for y in 0..64 {
@@ -1038,7 +1136,7 @@ impl SdlContext {
                 dlclose(handle);
                 return Err(Error::Io("SDL_Init(SDL_INIT_VIDEO) failed".into()));
             }
-            // RGBA8888 + OpenGL ES 2.0 context profile
+            // RGBA8888 + OpenGL ES 2.0 context profile + opportunistic 4x hardware MSAA
             gl_set_attr(0, 8);
             gl_set_attr(1, 8);
             gl_set_attr(2, 8);
@@ -1046,6 +1144,8 @@ impl SdlContext {
             gl_set_attr(21, 4);
             gl_set_attr(17, 2);
             gl_set_attr(18, 0);
+            gl_set_attr(13, 1); // SDL_GL_MULTISAMPLEBUFFERS
+            gl_set_attr(14, 4); // SDL_GL_MULTISAMPLESAMPLES
 
             let c_title_owned = CString::new(title).ok();
             let c_title_ptr = match &c_title_owned {
@@ -1053,18 +1153,34 @@ impl SdlContext {
                 None => b"SpotiRust\0".as_ptr() as *const c_char,
             };
             let flags = 0x02 | 0x04 | if fullscreen { 0x01 } else { 0 };
-            let window = create_window(c_title_ptr, 0x1FFF_0000, 0x1FFF_0000, width, height, flags);
-            if window.is_null() {
-                quit_fn();
-                dlclose(handle);
-                return Err(Error::Io("SDL_CreateWindow failed".into()));
-            }
-            let gl_ctx = gl_create_ctx(window);
+            let mut window =
+                create_window(c_title_ptr, 0x1FFF_0000, 0x1FFF_0000, width, height, flags);
+            let mut gl_ctx = if !window.is_null() {
+                gl_create_ctx(window)
+            } else {
+                std::ptr::null_mut()
+            };
+            // Automatic fallback to MSAA=0 so Mali-450 / headless drivers never fail to boot
             if gl_ctx.is_null() {
-                destroy_window_fn(window);
-                quit_fn();
-                dlclose(handle);
-                return Err(Error::Io("SDL_GL_CreateContext failed".into()));
+                if !window.is_null() {
+                    destroy_window_fn(window);
+                }
+                gl_set_attr(13, 0);
+                gl_set_attr(14, 0);
+                window =
+                    create_window(c_title_ptr, 0x1FFF_0000, 0x1FFF_0000, width, height, flags);
+                if window.is_null() {
+                    quit_fn();
+                    dlclose(handle);
+                    return Err(Error::Io("SDL_CreateWindow failed".into()));
+                }
+                gl_ctx = gl_create_ctx(window);
+                if gl_ctx.is_null() {
+                    destroy_window_fn(window);
+                    quit_fn();
+                    dlclose(handle);
+                    return Err(Error::Io("SDL_GL_CreateContext failed".into()));
+                }
             }
             if let Some(set_swap) = gl_set_swap {
                 let _ = set_swap(1);
@@ -1115,7 +1231,7 @@ pub fn decode_sdl_event_bytes(raw: &[u8; 64], webos_abi: bool) -> Option<Platfor
         return Some(PlatformEvent::Tick);
     }
     match event_type {
-        0x100 => Some(PlatformEvent::Quit),
+        0x100 | 0x101 => Some(PlatformEvent::Quit),
         0x103 => Some(PlatformEvent::Background),
         0x106 => Some(PlatformEvent::Foreground),
         0x200 => {
@@ -1135,6 +1251,7 @@ pub fn decode_sdl_event_bytes(raw: &[u8; 64], webos_abi: bool) -> Option<Platfor
             }
         }
         0x300 => keymap::decode_sdl_keydown_event(raw, webos_abi),
+        0x301 => keymap::decode_sdl_keyup_event(raw, webos_abi),
         0x401 => {
             let off = if webos_abi { 24 } else { 20 };
             let x = i32::from_ne_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
@@ -1181,6 +1298,7 @@ impl Drop for SdlContext {
 
 struct Gles2Context {
     _lib: *mut c_void,
+    solid_prog: c_uint,
     uber_prog: c_uint,
     rgba_prog: c_uint,
     rect_prog: c_uint,
@@ -1211,6 +1329,9 @@ struct Gles2Context {
     sdf_top_bot_zero: bool,
 
     gl_viewport: unsafe extern "C" fn(c_int, c_int, c_int, c_int),
+    gl_enable: unsafe extern "C" fn(c_uint),
+    gl_disable: unsafe extern "C" fn(c_uint),
+    gl_scissor: unsafe extern "C" fn(c_int, c_int, c_int, c_int),
     gl_clear_color: unsafe extern "C" fn(c_float, c_float, c_float, c_float),
     gl_clear: unsafe extern "C" fn(c_uint),
     gl_use_program: unsafe extern "C" fn(c_uint),
@@ -1390,6 +1511,7 @@ impl Gles2Context {
                 Ok(p)
             };
 
+            let solid_prog = compile_prog(shaders::TEX_BATCH_VS, shaders::SOLID_FS, true, false)?;
             let uber_prog = compile_prog(shaders::UBER_BATCH_VS, shaders::UBER_BATCH_FS, true, true)?;
             let rgba_prog = compile_prog(shaders::TEX_BATCH_VS, shaders::RGBA_TEX_FS, true, false)?;
             let rect_prog = compile_prog(shaders::SDF_RECT_VS, shaders::SDF_RECT_FS, false, false)?;
@@ -1491,7 +1613,7 @@ impl Gles2Context {
 
             gl_pixel_store_i(0x0CF5, 1);
 
-            // Pre-baked 64x64 antialiased circle / 9-slice corner alpha texture
+            // Pre-baked 128x128 smoothstep-antialiased circle / 9-slice corner alpha texture
             let mut circle_tex: c_uint = 0;
             gl_gen_textures(1, &mut circle_tex);
             gl_bind_texture(0x0DE1, circle_tex);
@@ -1499,13 +1621,13 @@ impl Gles2Context {
             gl_tex_param_i(0x0DE1, 0x2800, 0x2601);
             gl_tex_param_i(0x0DE1, 0x2802, 0x812F);
             gl_tex_param_i(0x0DE1, 0x2803, 0x812F);
-            let circle_alpha = generate_circle_atlas_64();
+            let circle_alpha = generate_circle_atlas_128();
             gl_tex_image_2d(
                 0x0DE1,
                 0,
                 0x1906,
-                64,
-                64,
+                128,
+                128,
                 0,
                 0x1906,
                 0x1401,
@@ -1561,8 +1683,11 @@ impl Gles2Context {
             gl_active_texture(0x84C0); // GL_TEXTURE0 = circle_tex / dynamic art
             gl_bind_texture(0x0DE1, circle_tex);
 
+            let gl_scissor = sym!("glScissor", unsafe extern "C" fn(c_int, c_int, c_int, c_int));
+
             Ok(Self {
                 _lib: handle,
+                solid_prog,
                 uber_prog,
                 rgba_prog,
                 rect_prog,
@@ -1589,6 +1714,9 @@ impl Gles2Context {
                 viewport_h: 0,
                 sdf_top_bot_zero: true,
                 gl_viewport: sym!("glViewport", unsafe extern "C" fn(c_int, c_int, c_int, c_int)),
+                gl_enable,
+                gl_disable,
+                gl_scissor,
                 gl_clear_color: sym!(
                     "glClearColor",
                     unsafe extern "C" fn(c_float, c_float, c_float, c_float)
@@ -1652,6 +1780,7 @@ impl Drop for Gles2Context {
                 del_buf(2, self.batch_vbos.as_ptr());
             }
             if let Some(del_prog) = self.gl_delete_program {
+                del_prog(self.solid_prog);
                 del_prog(self.uber_prog);
                 del_prog(self.rgba_prog);
                 del_prog(self.rect_prog);
@@ -1668,6 +1797,11 @@ impl Drop for Gles2Context {
 /// Native 1280×720 EGL + GLES2 Mali-450 surface with double-buffered VBO ring,
 /// 9-slice `circle_tex`, `SdfRect` focus stroke shader, `highp` UV font shader,
 /// zero-allocation steady-state frame flush, and safe headless CI fallback.
+/// Maximum number of album/artist cover GL textures kept resident in the LRU cache.
+pub const MAX_CACHED_TEXTURES: usize = 64;
+/// Maximum GPU texture memory budget (12 MiB) for resident cover textures on LG webOS 3.5.
+pub const MAX_TEXTURE_CACHE_BYTES: usize = 12 * 1024 * 1024;
+
 pub struct WebOsSurface {
     // CRITICAL INVARIANT: `gl` MUST be declared before `sdl` so GL resources
     // (textures, VBOs, shader programs) are always destroyed while the EGL/GLES2
@@ -1678,6 +1812,7 @@ pub struct WebOsSurface {
     height: u32,
     batch_verts: Vec<BatchVert>,
     runs: Vec<DrawRun>,
+    clip_stack: Vec<ScissorRect>,
     textures: LruCache<u64, c_uint>,
     next_headless_tex: c_uint,
 }
@@ -1700,7 +1835,8 @@ impl WebOsSurface {
             height: h,
             batch_verts: Vec::with_capacity(4096),
             runs: Vec::with_capacity(128),
-            textures: LruCache::new(32, 8 * 1024 * 1024),
+            clip_stack: Vec::with_capacity(8),
+            textures: LruCache::new(MAX_CACHED_TEXTURES, MAX_TEXTURE_CACHE_BYTES),
             next_headless_tex: 10,
         })
     }
@@ -1727,7 +1863,8 @@ impl WebOsSurface {
             height: height.max(1),
             batch_verts: Vec::with_capacity(4096),
             runs: Vec::with_capacity(128),
-            textures: LruCache::new(32, 8 * 1024 * 1024),
+            clip_stack: Vec::with_capacity(8),
+            textures: LruCache::new(MAX_CACHED_TEXTURES, MAX_TEXTURE_CACHE_BYTES),
             next_headless_tex: 10,
         }
     }
@@ -1958,12 +2095,15 @@ impl WebOsSurface {
             BatchVert { x: x1, y: y1, u: u1, v: v1, col: bot, mode: m },
             BatchVert { x: x0, y: y1, u: u0, v: v1, col: bot, mode: m },
         ]);
+        let clip = self.clip_stack.last().copied();
         if let Some(last) = self.runs.last_mut() {
-            let can_merge = match (last.kind, kind) {
-                (DrawRunKind::UberBatch, DrawRunKind::UberBatch) => true,
-                (DrawRunKind::RgbaTex(lt), DrawRunKind::RgbaTex(t)) => lt == t,
-                _ => false,
-            };
+            let can_merge = last.clip == clip
+                && match (last.kind, kind) {
+                    (DrawRunKind::Solid, DrawRunKind::Solid) => true,
+                    (DrawRunKind::UberBatch, DrawRunKind::UberBatch) => true,
+                    (DrawRunKind::RgbaTex(lt), DrawRunKind::RgbaTex(t)) => lt == t,
+                    _ => false,
+                };
             if can_merge {
                 last.count += 6;
                 return;
@@ -1973,12 +2113,13 @@ impl WebOsSurface {
             kind,
             start,
             count: 6,
+            clip,
         });
     }
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn push_uber_solid_quad_pts(
+    fn push_solid_quad_pts(
         &mut self,
         ax: f32,
         ay: f32,
@@ -1988,34 +2129,38 @@ impl WebOsSurface {
         cy: f32,
         dx: f32,
         dy: f32,
-        col: [u8; 4],
+        col_ab: [u8; 4],
+        col_cd: [u8; 4],
     ) {
         let start = self.batch_verts.len() as c_int;
         let m = [UBER_MODE_SOLID, 0, 0, 0];
         self.batch_verts.extend_from_slice(&[
-            BatchVert { x: ax, y: ay, u: 0.5, v: 0.5, col, mode: m },
-            BatchVert { x: bx, y: by, u: 0.5, v: 0.5, col, mode: m },
-            BatchVert { x: cx, y: cy, u: 0.5, v: 0.5, col, mode: m },
-            BatchVert { x: bx, y: by, u: 0.5, v: 0.5, col, mode: m },
-            BatchVert { x: dx, y: dy, u: 0.5, v: 0.5, col, mode: m },
-            BatchVert { x: cx, y: cy, u: 0.5, v: 0.5, col, mode: m },
+            BatchVert { x: ax, y: ay, u: 0.5, v: 0.5, col: col_ab, mode: m },
+            BatchVert { x: bx, y: by, u: 0.5, v: 0.5, col: col_ab, mode: m },
+            BatchVert { x: cx, y: cy, u: 0.5, v: 0.5, col: col_cd, mode: m },
+            BatchVert { x: bx, y: by, u: 0.5, v: 0.5, col: col_ab, mode: m },
+            BatchVert { x: dx, y: dy, u: 0.5, v: 0.5, col: col_cd, mode: m },
+            BatchVert { x: cx, y: cy, u: 0.5, v: 0.5, col: col_cd, mode: m },
         ]);
+        let clip = self.clip_stack.last().copied();
         if let Some(last) = self.runs.last_mut() {
-            if matches!(last.kind, DrawRunKind::UberBatch) {
+            if last.clip == clip && matches!(last.kind, DrawRunKind::Solid) {
                 last.count += 6;
                 return;
             }
         }
         self.runs.push(DrawRun {
-            kind: DrawRunKind::UberBatch,
+            kind: DrawRunKind::Solid,
             start,
             count: 6,
+            clip,
         });
     }
 
-    /// Tessellates a rounded `StrokeRect` (`radius >= 2.0`) directly into `UberBatch`
-    /// as a hollow border ring (4 straight edge quads + 4×6 precomputed corner arc quads),
-    /// eliminating `SdfRect` shader switches and hollow-interior `sqrt()` overdraw on Mali-450.
+    /// Tessellates a rounded `StrokeRect` (`radius >= 2.0`) directly into branchless `Solid`
+    /// as a hollow antialiased border ring (4 straight edge strips + 4×8 precomputed corner arc
+    /// segments with 1px outer & inner alpha-feathered AA fringes), eliminating `SdfRect` shader
+    /// switches and hollow-interior `sqrt()` overdraw on Mali-450.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn push_rounded_stroke_rect(
@@ -2028,73 +2173,51 @@ impl WebOsSurface {
         sw: f32,
         color: [u8; 4],
     ) {
-        const STROKE_ARC_SEGS: usize = 6;
-        // Precomputed (cos(theta), sin(theta)) for theta = 0, 15, 30, 45, 60, 75, 90 deg
+        const STROKE_ARC_SEGS: usize = 8;
+        // Precomputed (cos(theta), sin(theta)) for theta = 0, 11.25, 22.5, 33.75, 45, 56.25, 67.5, 78.75, 90 deg
         const STROKE_ARC_CS: [(f32, f32); STROKE_ARC_SEGS + 1] = [
             (1.0, 0.0),
-            (0.9659258, 0.25881904),
-            (0.8660254, 0.5),
+            (0.9807853, 0.19509032),
+            (0.9238795, 0.38268343),
+            (0.8314696, 0.55557024),
             (0.70710677, 0.70710677),
-            (0.5, 0.8660254),
-            (0.25881904, 0.9659258),
+            (0.55557024, 0.8314696),
+            (0.38268343, 0.9238795),
+            (0.19509032, 0.9807853),
             (0.0, 1.0),
         ];
 
         let sw = sw.min(rw * 0.5).min(rh * 0.5);
         let r_out = radius.min(rw * 0.5).min(rh * 0.5);
         let r_in = (r_out - sw).max(0.0);
+        let aa = 1.0f32;
+        let r_out_aa = r_out + aa;
+        let r_in_aa = (r_in - aa).max(0.0);
+        let clear = [color[0], color[1], color[2], 0];
 
-        // 4 straight edge quads between the corner arcs
+        // 4 straight edge strips between the corner arcs (core + 1px outer & inner AA fringes)
         if rw > r_out * 2.0 {
             let ex0 = ndc_x(rx + r_out);
             let ex1 = ndc_x(rx + rw - r_out);
-            self.push_quad(
-                DrawRunKind::UberBatch,
-                UBER_MODE_SOLID,
-                ex0,
-                ndc_y(ry),
-                ex1,
-                ndc_y(ry + sw),
-                0.5, 0.5, 0.5, 0.5,
-                color, color,
-            );
-            self.push_quad(
-                DrawRunKind::UberBatch,
-                UBER_MODE_SOLID,
-                ex0,
-                ndc_y(ry + rh - sw),
-                ex1,
-                ndc_y(ry + rh),
-                0.5, 0.5, 0.5, 0.5,
-                color, color,
-            );
+            self.push_quad(DrawRunKind::Solid, UBER_MODE_SOLID, ex0, ndc_y(ry - aa), ex1, ndc_y(ry), 0.5, 0.5, 0.5, 0.5, clear, color);
+            self.push_quad(DrawRunKind::Solid, UBER_MODE_SOLID, ex0, ndc_y(ry), ex1, ndc_y(ry + sw), 0.5, 0.5, 0.5, 0.5, color, color);
+            self.push_quad(DrawRunKind::Solid, UBER_MODE_SOLID, ex0, ndc_y(ry + sw), ex1, ndc_y(ry + sw + aa), 0.5, 0.5, 0.5, 0.5, color, clear);
+            self.push_quad(DrawRunKind::Solid, UBER_MODE_SOLID, ex0, ndc_y(ry + rh - sw - aa), ex1, ndc_y(ry + rh - sw), 0.5, 0.5, 0.5, 0.5, clear, color);
+            self.push_quad(DrawRunKind::Solid, UBER_MODE_SOLID, ex0, ndc_y(ry + rh - sw), ex1, ndc_y(ry + rh), 0.5, 0.5, 0.5, 0.5, color, color);
+            self.push_quad(DrawRunKind::Solid, UBER_MODE_SOLID, ex0, ndc_y(ry + rh), ex1, ndc_y(ry + rh + aa), 0.5, 0.5, 0.5, 0.5, color, clear);
         }
         if rh > r_out * 2.0 {
             let ey0 = ndc_y(ry + r_out);
             let ey1 = ndc_y(ry + rh - r_out);
-            self.push_quad(
-                DrawRunKind::UberBatch,
-                UBER_MODE_SOLID,
-                ndc_x(rx),
-                ey0,
-                ndc_x(rx + sw),
-                ey1,
-                0.5, 0.5, 0.5, 0.5,
-                color, color,
-            );
-            self.push_quad(
-                DrawRunKind::UberBatch,
-                UBER_MODE_SOLID,
-                ndc_x(rx + rw - sw),
-                ey0,
-                ndc_x(rx + rw),
-                ey1,
-                0.5, 0.5, 0.5, 0.5,
-                color, color,
-            );
+            self.push_solid_quad_pts(ndc_x(rx - aa), ey0, ndc_x(rx - aa), ey1, ndc_x(rx), ey0, ndc_x(rx), ey1, clear, color);
+            self.push_quad(DrawRunKind::Solid, UBER_MODE_SOLID, ndc_x(rx), ey0, ndc_x(rx + sw), ey1, 0.5, 0.5, 0.5, 0.5, color, color);
+            self.push_solid_quad_pts(ndc_x(rx + sw), ey0, ndc_x(rx + sw), ey1, ndc_x(rx + sw + aa), ey0, ndc_x(rx + sw + aa), ey1, color, clear);
+            self.push_solid_quad_pts(ndc_x(rx + rw - sw - aa), ey0, ndc_x(rx + rw - sw - aa), ey1, ndc_x(rx + rw - sw), ey0, ndc_x(rx + rw - sw), ey1, clear, color);
+            self.push_quad(DrawRunKind::Solid, UBER_MODE_SOLID, ndc_x(rx + rw - sw), ey0, ndc_x(rx + rw), ey1, 0.5, 0.5, 0.5, 0.5, color, color);
+            self.push_solid_quad_pts(ndc_x(rx + rw), ey0, ndc_x(rx + rw), ey1, ndc_x(rx + rw + aa), ey0, ndc_x(rx + rw + aa), ey1, color, clear);
         }
 
-        // 4 rounded corner arc rings (6 segments per 90° quadrant, 0 runtime trig)
+        // 4 rounded corner arc rings (8 segments per 90° quadrant + 1px outer & inner AA fringes)
         let corners = [
             (rx + r_out, ry + r_out, -1.0f32, -1.0f32),           // Top-Left
             (rx + rw - r_out, ry + r_out, 1.0f32, -1.0f32),       // Top-Right
@@ -2103,20 +2226,36 @@ impl WebOsSurface {
         ];
         for (cx, cy, sx, sy) in corners {
             let (c0, s0) = STROKE_ARC_CS[0];
+            let mut oax0 = ndc_x(cx + sx * c0 * r_out_aa);
+            let mut oay0 = ndc_y(cy + sy * s0 * r_out_aa);
             let mut ox0 = ndc_x(cx + sx * c0 * r_out);
             let mut oy0 = ndc_y(cy + sy * s0 * r_out);
             let mut ix0 = ndc_x(cx + sx * c0 * r_in);
             let mut iy0 = ndc_y(cy + sy * s0 * r_in);
+            let mut iax0 = ndc_x(cx + sx * c0 * r_in_aa);
+            let mut iay0 = ndc_y(cy + sy * s0 * r_in_aa);
             for &(c1, s1) in &STROKE_ARC_CS[1..] {
+                let oax1 = ndc_x(cx + sx * c1 * r_out_aa);
+                let oay1 = ndc_y(cy + sy * s1 * r_out_aa);
                 let ox1 = ndc_x(cx + sx * c1 * r_out);
                 let oy1 = ndc_y(cy + sy * s1 * r_out);
                 let ix1 = ndc_x(cx + sx * c1 * r_in);
                 let iy1 = ndc_y(cy + sy * s1 * r_in);
-                self.push_uber_solid_quad_pts(ox0, oy0, ox1, oy1, ix0, iy0, ix1, iy1, color);
+                let iax1 = ndc_x(cx + sx * c1 * r_in_aa);
+                let iay1 = ndc_y(cy + sy * s1 * r_in_aa);
+                self.push_solid_quad_pts(oax0, oay0, oax1, oay1, ox0, oy0, ox1, oy1, clear, color);
+                self.push_solid_quad_pts(ox0, oy0, ox1, oy1, ix0, iy0, ix1, iy1, color, color);
+                if r_in > 0.0 {
+                    self.push_solid_quad_pts(ix0, iy0, ix1, iy1, iax0, iay0, iax1, iay1, color, clear);
+                }
+                oax0 = oax1;
+                oay0 = oay1;
                 ox0 = ox1;
                 oy0 = oy1;
                 ix0 = ix1;
                 iy0 = iy1;
+                iax0 = iax1;
+                iay0 = iay1;
             }
         }
     }
@@ -2136,7 +2275,7 @@ impl WebOsSurface {
         let r = radius.min(w * 0.5).min(h * 0.5);
         if r < 1.0 {
             self.push_quad(
-                DrawRunKind::UberBatch,
+                DrawRunKind::Solid,
                 UBER_MODE_SOLID,
                 ndc_x(x),
                 ndc_y(y),
@@ -2200,6 +2339,7 @@ impl WebOsSurface {
     {
         self.batch_verts.clear();
         self.runs.clear();
+        self.clip_stack.clear();
 
         for cmd in commands {
             match cmd {
@@ -2241,7 +2381,7 @@ impl WebOsSurface {
                     } else {
                         let side_h = (rh - sw * 2.0).max(0.0);
                         self.push_quad(
-                            DrawRunKind::UberBatch,
+                            DrawRunKind::Solid,
                             UBER_MODE_SOLID,
                             ndc_x(rx),
                             ndc_y(ry),
@@ -2255,7 +2395,7 @@ impl WebOsSurface {
                             *color,
                         );
                         self.push_quad(
-                            DrawRunKind::UberBatch,
+                            DrawRunKind::Solid,
                             UBER_MODE_SOLID,
                             ndc_x(rx),
                             ndc_y(ry + rh - sw),
@@ -2270,7 +2410,7 @@ impl WebOsSurface {
                         );
                         if side_h > 0.0 {
                             self.push_quad(
-                                DrawRunKind::UberBatch,
+                                DrawRunKind::Solid,
                                 UBER_MODE_SOLID,
                                 ndc_x(rx),
                                 ndc_y(ry + sw),
@@ -2284,7 +2424,7 @@ impl WebOsSurface {
                                 *color,
                             );
                             self.push_quad(
-                                DrawRunKind::UberBatch,
+                                DrawRunKind::Solid,
                                 UBER_MODE_SOLID,
                                 ndc_x(rx + rw - sw),
                                 ndc_y(ry + sw),
@@ -2312,7 +2452,7 @@ impl WebOsSurface {
                         continue;
                     }
                     self.push_quad(
-                        DrawRunKind::UberBatch,
+                        DrawRunKind::Solid,
                         UBER_MODE_SOLID,
                         ndc_x(*x),
                         ndc_y(*y),
@@ -2516,7 +2656,7 @@ impl WebOsSurface {
                     let white = [255, 255, 255, 255];
                     let black = [0, 0, 0, 255];
                     self.push_quad(
-                        DrawRunKind::UberBatch,
+                        DrawRunKind::Solid,
                         UBER_MODE_SOLID,
                         ndc_x(*x),
                         ndc_y(*y),
@@ -2555,7 +2695,7 @@ impl WebOsSurface {
                                 let mx0 = *x + (run_start + quiet) as f32 * cell;
                                 let mx1 = *x + (col + quiet) as f32 * cell;
                                 self.push_quad(
-                                    DrawRunKind::UberBatch,
+                                    DrawRunKind::Solid,
                                     UBER_MODE_SOLID,
                                     ndc_x(mx0),
                                     y0_ndc,
@@ -2573,6 +2713,39 @@ impl WebOsSurface {
                             }
                         }
                     }
+                }
+                DrawCmd::ClipPush { x, y, w, h } => {
+                    let fb_w = self.width as i32;
+                    let fb_h = self.height as i32;
+                    let sx = self.width as f32 / LOGICAL_WIDTH;
+                    let sy = self.height as f32 / LOGICAL_HEIGHT;
+                    let mut x0 = (*x * sx).floor() as i32;
+                    let mut y0 = (*y * sy).floor() as i32;
+                    let mut x1 = ((*x + *w) * sx).ceil() as i32;
+                    let mut y1 = ((*y + *h) * sy).ceil() as i32;
+                    if let Some(parent) = self.clip_stack.last() {
+                        x0 = x0.max(parent.top_x0);
+                        y0 = y0.max(parent.top_y0);
+                        x1 = x1.min(parent.top_x1);
+                        y1 = y1.min(parent.top_y1);
+                    }
+                    x0 = x0.clamp(0, fb_w);
+                    y0 = y0.clamp(0, fb_h);
+                    x1 = x1.clamp(x0, fb_w);
+                    y1 = y1.clamp(y0, fb_h);
+                    self.clip_stack.push(ScissorRect {
+                        x: x0 as c_int,
+                        y: (fb_h - y1) as c_int,
+                        w: (x1 - x0) as c_int,
+                        h: (y1 - y0) as c_int,
+                        top_x0: x0,
+                        top_y0: y0,
+                        top_x1: x1,
+                        top_y1: y1,
+                    });
+                }
+                DrawCmd::ClipPop => {
+                    self.clip_stack.pop();
                 }
             }
         }
@@ -2628,10 +2801,28 @@ impl WebOsSurface {
             (gl.gl_vattr_ptr)(2, 4, 0x1401, 1, stride, 16 as *const c_void);
             (gl.gl_vattr_ptr)(3, 4, 0x1401, 0, stride, 20 as *const c_void);
 
+            let mut active_clip: Option<ScissorRect> = None;
             let n_runs = self.runs.len();
             for i in 0..n_runs {
                 let run = self.runs[i];
+                if run.clip != active_clip {
+                    match run.clip {
+                        Some(sc) => {
+                            if active_clip.is_none() {
+                                (gl.gl_enable)(0x0C11); // GL_SCISSOR_TEST
+                            }
+                            (gl.gl_scissor)(sc.x, sc.y, sc.w, sc.h);
+                        }
+                        None => {
+                            (gl.gl_disable)(0x0C11); // GL_SCISSOR_TEST
+                        }
+                    }
+                    active_clip = run.clip;
+                }
                 match run.kind {
+                    DrawRunKind::Solid => {
+                        gl.use_prog(gl.solid_prog);
+                    }
                     DrawRunKind::UberBatch => {
                         gl.use_prog(gl.uber_prog);
                         gl.bind_tex(gl.circle_tex);
@@ -2700,6 +2891,9 @@ impl WebOsSurface {
                     }
                 }
                 (gl.gl_draw_arrays)(0x0004, run.start, run.count);
+            }
+            if active_clip.is_some() {
+                (gl.gl_disable)(0x0C11); // GL_SCISSOR_TEST
             }
 
             (gl.gl_disable_vattr)(3);
@@ -2975,9 +3169,9 @@ mod tests {
         assert!(!surface.last_batch_has_sdf_rect());
         assert!(surface.last_batch_has_rounded_tex());
         assert!(surface.last_batch_vertex_count() > 160);
-        // UberBatch (Solid+Gradient+Circle+RoundedStroke+Icon merged), RoundedTex, UberBatch(QR)
+        // Solid(bg+grad), UberBatch(rounded rect), Solid(rounded stroke), UberBatch(icon), RoundedTex(image), Solid(QR)
         // Note: Text with no font atlas skips drawing instead of emitting full-atlas quads.
-        assert_eq!(surface.last_batch_run_count(), 3);
+        assert_eq!(surface.last_batch_run_count(), 6);
     }
 
     #[test]
@@ -3170,8 +3364,10 @@ mod tests {
                 u0: 0.0, v0: 0.0, u1: 0.1, v1: 0.1, aspect: 1.0, full_color: false,
             }),
         );
-        // All 4 primitive types merge into 1 single GLES2 UberBatch draw call!
-        assert_eq!(surface.last_batch_run_count(), 1);
+        // Full-screen sharp background uses branchless lowp Solid; rounded card + text + icon merge into 1 UberBatch!
+        assert_eq!(surface.last_batch_run_count(), 2);
+        assert!(shaders::SOLID_FS.contains("precision lowp float;"));
+        assert!(!shaders::SOLID_FS.contains("texture2D"));
         assert_eq!(std::mem::size_of::<BatchVert>(), 24);
         assert!(shaders::UBER_BATCH_FS.contains("GL_FRAGMENT_PRECISION_HIGH"));
         assert!(shaders::UBER_BATCH_FS.contains("precision highp float;"));
@@ -3193,8 +3389,9 @@ mod tests {
         surface.build_batch(&cmds);
         assert!(!surface.last_batch_has_sdf_rect());
         assert_eq!(surface.last_batch_run_count(), 1);
-        // 4 straight edge quads (24 verts) + 4 corners * 6 segments (144 verts) = 168 verts
-        assert_eq!(surface.last_batch_vertex_count(), 168);
+        // 4 straight edges * 3 strips (core + outer/inner AA = 72 verts)
+        // + 4 corners * 8 segments * 3 strips (core + outer/inner AA = 576 verts) = 648 verts, 1 Solid run
+        assert_eq!(surface.last_batch_vertex_count(), 648);
     }
 
     #[test]
@@ -3204,16 +3401,125 @@ mod tests {
         assert!(!SDL_WAKE_ALIVE.load(Ordering::Acquire));
         assert_eq!(SDL_WAKE_IN_FLIGHT.load(Ordering::Acquire), 0);
         let mut surface = WebOsSurface::headless();
-        // Verify 8 MiB / 32-entry unified-RAM texture LRU cap evicts once budget is exceeded
+        // Verify 12 MiB / 64-entry unified-RAM texture LRU cap retains 48×256KiB (12 MiB) and evicts beyond budget
         let tile = RgbaImage {
             width: 256,
             height: 256,
-            data: vec![255u8; 256 * 256 * 4], // 256 KiB each; 32 fit in 8 MiB
+            data: vec![255u8; 256 * 256 * 4], // 256 KiB each; 48 fit in 12 MiB
         };
-        for id in 1u64..=35 {
+        for id in 1u64..=52 {
             surface.upload_rgba_texture(id, &tile);
         }
         assert!(!surface.has_texture(1));
-        assert!(surface.has_texture(35));
+        assert!(surface.has_texture(52));
+
+        // Verify 64-entry cap with smaller textures (64×64 = 16 KiB each)
+        let small_tile = RgbaImage {
+            width: 64,
+            height: 64,
+            data: vec![255u8; 64 * 64 * 4],
+        };
+        let mut s2 = WebOsSurface::headless();
+        for id in 1u64..=68 {
+            s2.upload_rgba_texture(id, &small_tile);
+        }
+        assert!(!s2.has_texture(1));
+        assert!(s2.has_texture(68));
+    }
+
+    #[test]
+    fn test_circle_atlas_128_smoothstep_aa() {
+        let atlas = generate_circle_atlas_128();
+        assert_eq!(atlas.len(), 128 * 128);
+        assert_eq!(atlas[64 * 128 + 64], 255);
+        assert_eq!(atlas[0], 0);
+        let edge_has_aa = atlas.iter().any(|&a| a > 0 && a < 255);
+        assert!(edge_has_aa, "128x128 circle atlas must have smooth AA edge");
+    }
+
+    #[test]
+    fn test_clip_push_pop_splits_runs_and_computes_gl_bottom_left_scissor() {
+        let mut surface = WebOsSurface::headless_with_size(1280, 720);
+        let mut dl = DrawList::new();
+        dl.push(DrawCmd::Rect {
+            x: 0.0, y: 0.0, w: 1280.0, h: 720.0, radius: 0.0, color: [10, 10, 10, 255],
+        });
+        dl.push_clip(100.0, 80.0, 400.0, 300.0);
+        dl.push(DrawCmd::Rect {
+            x: 110.0, y: 90.0, w: 200.0, h: 100.0, radius: 0.0, color: [30, 30, 30, 255],
+        });
+        dl.pop_clip();
+        dl.push(DrawCmd::Rect {
+            x: 0.0, y: 650.0, w: 1280.0, h: 70.0, radius: 0.0, color: [20, 20, 20, 255],
+        });
+        surface.build_batch(&dl.commands);
+        assert_eq!(surface.last_batch_run_count(), 3);
+        assert_eq!(surface.runs[0].clip, None);
+        let sc = surface.runs[1].clip.expect("middle run must have scissor clip");
+        assert_eq!((sc.x, sc.y, sc.w, sc.h), (100, 720 - (80 + 300), 400, 300));
+        assert_eq!(surface.runs[2].clip, None);
+    }
+
+    #[test]
+    fn test_webos_remote_keys_keyup_keyrepeat_and_app_terminating() {
+        // SDL_APP_TERMINATING (0x101) -> Quit
+        let mut term = [0u8; 64];
+        term[0..4].copy_from_slice(&0x101u32.to_ne_bytes());
+        assert_eq!(decode_sdl_event_bytes(&term, true), Some(PlatformEvent::Quit));
+
+        // Standard SDL_KEYDOWN repeat=1 -> KeyRepeat(Enter)
+        let mut rep_std = [0u8; 64];
+        rep_std[0..4].copy_from_slice(&0x300u32.to_ne_bytes());
+        rep_std[12] = 1;
+        rep_std[13] = 1;
+        rep_std[20..24].copy_from_slice(&13i32.to_ne_bytes());
+        assert_eq!(
+            decode_sdl_event_bytes(&rep_std, false),
+            Some(PlatformEvent::KeyRepeat(RemoteKey::Enter))
+        );
+
+        // Standard SDL_KEYUP (0x301) -> KeyUp(Enter)
+        let mut up_std = [0u8; 64];
+        up_std[0..4].copy_from_slice(&0x301u32.to_ne_bytes());
+        up_std[20..24].copy_from_slice(&13i32.to_ne_bytes());
+        assert_eq!(
+            decode_sdl_event_bytes(&up_std, false),
+            Some(PlatformEvent::KeyUp(RemoteKey::Enter))
+        );
+
+        // webOS shifted ABI SDL_KEYDOWN repeat=1 (raw[17]=1) -> KeyRepeat(Enter)
+        let mut rep_webos = [0u8; 64];
+        rep_webos[0..4].copy_from_slice(&0x300u32.to_ne_bytes());
+        rep_webos[16] = 1;
+        rep_webos[17] = 1;
+        rep_webos[24..28].copy_from_slice(&13i32.to_ne_bytes());
+        assert_eq!(
+            decode_sdl_event_bytes(&rep_webos, true),
+            Some(PlatformEvent::KeyRepeat(RemoteKey::Enter))
+        );
+
+        // webOS shifted ABI SDL_KEYUP (0x301) -> KeyUp(Enter)
+        let mut up_webos = [0u8; 64];
+        up_webos[0..4].copy_from_slice(&0x301u32.to_ne_bytes());
+        up_webos[24..28].copy_from_slice(&13i32.to_ne_bytes());
+        assert_eq!(
+            decode_sdl_event_bytes(&up_webos, true),
+            Some(PlatformEvent::KeyUp(RemoteKey::Enter))
+        );
+
+        // LG webOS 3.5 remote keycodes
+        assert_eq!(map_sdl_scancode_or_key(483), Some(PlatformEvent::Quit));
+        assert_eq!(map_sdl_scancode_or_key(0x4000_01E3), Some(PlatformEvent::Quit));
+        assert_eq!(map_sdl_scancode_or_key(207), Some(PlatformEvent::Key(RemoteKey::Play)));
+        assert_eq!(map_sdl_scancode_or_key(0x4000_01CF), Some(PlatformEvent::Key(RemoteKey::Play)));
+        assert_eq!(map_sdl_scancode_or_key(0x4000_019F), Some(PlatformEvent::Key(RemoteKey::Play)));
+        assert_eq!(map_sdl_scancode_or_key(0x4000_011B), Some(PlatformEvent::Key(RemoteKey::Play)));
+        assert_eq!(map_sdl_scancode_or_key(0x4000_01CE), Some(PlatformEvent::Key(RemoteKey::Pause)));
+        assert_eq!(map_sdl_scancode_or_key(165), Some(PlatformEvent::Key(RemoteKey::PrevTrack)));
+        assert_eq!(map_sdl_scancode_or_key(168), Some(PlatformEvent::Key(RemoteKey::Rewind)));
+        assert_eq!(map_sdl_scancode_or_key(163), Some(PlatformEvent::Key(RemoteKey::NextTrack)));
+        assert_eq!(map_sdl_scancode_or_key(208), Some(PlatformEvent::Key(RemoteKey::FastForward)));
+        assert_eq!(keymap::map_sdl_scancode_only(463), Some(RemoteKey::Play));
+        assert_eq!(keymap::map_sdl_scancode_only(462), Some(RemoteKey::Pause));
     }
 }
