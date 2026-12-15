@@ -19,3 +19,17 @@ lto = true
 codegen-units = 1
 panic = "unwind"
 strip = true
+
+# Hot-path crates: enable loop auto-vectorization & aggressive inlining
+# while keeping cold/external crates (librespot, rustls, tokio, protobuf) compact at opt-level = "z".
+[profile.release.package.spotirust-ui]
+opt-level = 3
+
+[profile.release.package.spotirust-webos]
+opt-level = 3
+
+[profile.release.package.spotirust-core]
+opt-level = 3
+
+[profile.release.package.spotirust-audio]
+opt-level = 3

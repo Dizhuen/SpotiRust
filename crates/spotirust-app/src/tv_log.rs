@@ -446,7 +446,7 @@ mod unix_signals {
     }
 
     pub fn install_signal_handlers() {
-        let handler = fatal_signal_handler as usize;
+        let handler = fatal_signal_handler as *const () as usize;
         unsafe {
             for sig in [SIGSEGV, SIGABRT, SIGILL, SIGBUS, SIGFPE] {
                 signal(sig, handler);

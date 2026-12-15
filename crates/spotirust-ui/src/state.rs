@@ -456,13 +456,23 @@ impl UiState {
     }
 
     pub fn clear_expired_status(&mut self, now_ms: u64) {
+        let _ = self.clear_expired_status_changed(now_ms);
+    }
+
+    /// Clears expired toast/rate-limit banners and returns `true` if visible UI state changed.
+    pub fn clear_expired_status_changed(&mut self, now_ms: u64) -> bool {
+        let mut changed = false;
         if self.status_expires_ms > 0 && now_ms >= self.status_expires_ms {
-            self.status_message = None;
+            if self.status_message.take().is_some() {
+                changed = true;
+            }
             self.status_expires_ms = 0;
         }
         if self.rate_limit_until_ms > 0 && now_ms >= self.rate_limit_until_ms {
             self.rate_limit_until_ms = 0;
+            changed = true;
         }
+        changed
     }
 
     pub fn set_rate_limit(&mut self, until_ms: u64) {
@@ -499,6 +509,11 @@ impl UiState {
 
     /// Advances synced lyrics tracking when `lyrics_auto_sync` is active and resets on track change.
     pub fn sync_lyrics_viewport(&mut self) {
+        let _ = self.sync_lyrics_viewport_changed();
+    }
+
+    /// Advances synced lyrics tracking and returns `true` iff visible lyrics state changed.
+    pub fn sync_lyrics_viewport_changed(&mut self) -> bool {
         let cur_track_id = self
             .playback
             .track
@@ -507,40 +522,89 @@ impl UiState {
             .filter(|id| !id.is_empty())
             .unwrap_or(self.lyrics.track_id.as_str());
         if !cur_track_id.is_empty() && cur_track_id != self.lyrics_last_track_id {
-            self.lyrics_last_track_id = cur_track_id.to_string();
+            self.lyrics_last_track_id.clear();
+            self.lyrics_last_track_id.push_str(cur_track_id);
             self.lyrics_auto_sync = true;
         }
         if !self.lyrics_auto_sync || self.lyrics.lines.is_empty() {
-            return;
+            return false;
         }
+        let mut changed = false;
         if let Some(active_idx) = self.active_lyric_index() {
-            self.lyrics_active_index = Some(active_idx);
+            if self.lyrics_active_index != Some(active_idx) {
+                self.lyrics_active_index = Some(active_idx);
+                changed = true;
+            }
             if self.screen == ScreenId::Lyrics {
-                if matches!(self.focus, FocusZone::LyricsLine(_)) {
+                if matches!(self.focus, FocusZone::LyricsLine(_))
+                    && self.focus != FocusZone::LyricsLine(active_idx)
+                {
                     self.focus = FocusZone::LyricsLine(active_idx);
+                    changed = true;
                 }
-                self.target_scroll_y = (active_idx as f32 * 64.0 - 180.0).max(0.0);
+                let desired_scroll = (active_idx as f32 * 64.0 - 180.0).max(0.0);
+                if (self.target_scroll_y - desired_scroll).abs() >= 0.01 {
+                    self.target_scroll_y = desired_scroll;
+                    changed = true;
+                }
             }
         }
+        changed
     }
 
     /// Smoothly advances vertical scroll, lyrics auto-sync, and collapsible rail width interpolation.
     pub fn tick(&mut self, dt_secs: f32) {
-        self.sync_lyrics_viewport();
+        let _ = self.tick_changed(dt_secs);
+    }
+
+    /// Advances animations/auto-sync only when needed and returns `true` iff any visible UI state changed.
+    pub fn tick_changed(&mut self, dt_secs: f32) -> bool {
+        let mut changed = self.sync_lyrics_viewport_changed();
         let alpha = (dt_secs * 14.0).clamp(0.05, 1.0);
-        self.scroll_y += (self.target_scroll_y - self.scroll_y) * alpha;
-        if (self.target_scroll_y - self.scroll_y).abs() < 0.5 {
-            self.scroll_y = self.target_scroll_y;
+
+        let scroll_diff = self.target_scroll_y - self.scroll_y;
+        if scroll_diff != 0.0 {
+            if scroll_diff.abs() < 0.5 {
+                self.scroll_y = self.target_scroll_y;
+            } else {
+                self.scroll_y += scroll_diff * alpha;
+                if (self.target_scroll_y - self.scroll_y).abs() < 0.5 {
+                    self.scroll_y = self.target_scroll_y;
+                }
+            }
+            changed = true;
         }
+
         let target_rail = if self.is_rail_expanded() {
             crate::theme::RAIL_EXPANDED_W
         } else {
             crate::theme::RAIL_COLLAPSED_W
         };
-        self.rail_width += (target_rail - self.rail_width) * alpha;
-        if (target_rail - self.rail_width).abs() < 0.5 {
-            self.rail_width = target_rail;
+        let rail_diff = target_rail - self.rail_width;
+        if rail_diff != 0.0 {
+            if rail_diff.abs() < 0.5 {
+                self.rail_width = target_rail;
+            } else {
+                self.rail_width += rail_diff * alpha;
+                if (target_rail - self.rail_width).abs() < 0.5 {
+                    self.rail_width = target_rail;
+                }
+            }
+            changed = true;
         }
+
+        changed
+    }
+
+    /// Returns `true` while smooth scroll or collapsible rail animations are still settling.
+    pub fn is_animating(&self) -> bool {
+        let target_rail = if self.is_rail_expanded() {
+            crate::theme::RAIL_EXPANDED_W
+        } else {
+            crate::theme::RAIL_COLLAPSED_W
+        };
+        (self.target_scroll_y - self.scroll_y).abs() >= 0.5
+            || (target_rail - self.rail_width).abs() >= 0.5
     }
 
     /// Builds up to 8 Quick-Access shortcut tiles for the Spotify TV 2×4 top grid.
@@ -751,6 +815,361 @@ impl UiState {
         items
     }
 
+    /// Zero-allocation shortcut count matching `resolved_home_shortcuts().len()`.
+    pub fn home_shortcut_count(&self) -> usize {
+        let mut uris: [&str; 8] = [""; 8];
+        let mut len = 0usize;
+        let mut has_liked = false;
+        for c in self.home.shortcuts.iter().take(8) {
+            if c.kind == ContentKind::LikedSongs {
+                has_liked = true;
+            }
+            uris[len] = c.uri.as_str();
+            len += 1;
+        }
+        if len < 8 && !self.liked_tracks.is_empty() && !has_liked {
+            uris[len] = "spotify:collection:tracks";
+            len += 1;
+        }
+        for pl in &self.playlists {
+            if len >= 8 {
+                break;
+            }
+            let u = pl.uri.as_str();
+            if !uris[..len].contains(&u) {
+                uris[len] = u;
+                len += 1;
+            }
+        }
+        for al in &self.albums {
+            if len >= 8 {
+                break;
+            }
+            let u = al.uri.as_str();
+            if !uris[..len].contains(&u) {
+                uris[len] = u;
+                len += 1;
+            }
+        }
+        len
+    }
+
+    /// Zero-allocation shelf item counts matching `resolved_home_shelves()`.
+    /// Returns `(lens, shelf_count)` where `lens[0..shelf_count]` are the lengths of each visible shelf.
+    pub fn home_shelf_lens(&self) -> ([usize; 3], usize) {
+        let mut lens = [0usize; 3];
+        let mut count = 0usize;
+
+        // Shelf 0: Recently Played
+        let mut s0_len = self
+            .home
+            .shelves
+            .first()
+            .map(|s| s.items.len().min(5))
+            .unwrap_or(0);
+        if s0_len == 0 {
+            s0_len = self.home.shortcuts.len().min(5);
+        }
+        if s0_len > 0 {
+            lens[count] = s0_len;
+            count += 1;
+        }
+
+        // Shelf 1: Your Playlists
+        let mut s1_len = self.playlists.len().min(5);
+        if s1_len == 0 && self.home.shelves.len() > 1 {
+            s1_len = self.home.shelves[1].items.len().min(5);
+        }
+        if s1_len > 0 {
+            lens[count] = s1_len;
+            count += 1;
+        }
+
+        // Shelf 2: Saved Albums / Made for You
+        let mut s2_len = self.albums.len().min(5);
+        if s2_len == 0 && self.home.shelves.len() > 2 {
+            s2_len = self.home.shelves[2].items.len().min(5);
+        }
+        if s2_len > 0 {
+            lens[count] = s2_len;
+            count += 1;
+        }
+
+        (lens, count)
+    }
+
+    /// Zero-allocation count matching `resolved_search_items().len()`.
+    pub fn resolved_search_item_count(&self) -> usize {
+        match self.search_filter {
+            SearchFilter::All => {
+                self.search_results.tracks.len()
+                    + self.search_results.playlists.len()
+                    + self.search_results.albums.len()
+                    + self.search_results.artists.len()
+            }
+            SearchFilter::Tracks => self.search_results.tracks.len(),
+            SearchFilter::Playlists => self.search_results.playlists.len(),
+            SearchFilter::Albums => self.search_results.albums.len(),
+            SearchFilter::Artists => self.search_results.artists.len(),
+        }
+    }
+
+    /// Resolves only the single `ShortcutCard` at `target_idx` (matching `resolved_home_shortcuts().get(target_idx)`)
+    /// without allocating a `Vec` or cloning any other card.
+    pub fn home_shortcut_at(&self, target_idx: usize) -> Option<ShortcutCard> {
+        if target_idx >= 8 {
+            return None;
+        }
+        const PALETTE: [[u8; 3]; 8] = [
+            [90, 56, 186],
+            [186, 82, 62],
+            [42, 148, 98],
+            [62, 118, 188],
+            [176, 128, 48],
+            [146, 72, 168],
+            [52, 148, 164],
+            [168, 76, 108],
+        ];
+        let base_len = self.home.shortcuts.len().min(8);
+        let has_liked_in_base = self
+            .home
+            .shortcuts
+            .iter()
+            .take(base_len)
+            .any(|c| c.kind == ContentKind::LikedSongs);
+        let insert_liked = base_len < 8 && !self.liked_tracks.is_empty() && !has_liked_in_base;
+
+        if insert_liked {
+            if target_idx == 0 {
+                return Some(ShortcutCard {
+                    id: "liked".into(),
+                    uri: "spotify:collection:tracks".into(),
+                    title: "Liked Songs".into(),
+                    subtitle: format!("{} songs", self.liked_tracks.len()),
+                    kind: ContentKind::LikedSongs,
+                    image_url: String::new(),
+                    accent_rgb: PALETTE[0],
+                });
+            }
+            if target_idx - 1 < base_len {
+                return self.home.shortcuts.get(target_idx - 1).cloned();
+            }
+        } else if target_idx < base_len {
+            return self.home.shortcuts.get(target_idx).cloned();
+        }
+
+        // Track already-present URIs on the stack so deduplication matches `resolved_home_shortcuts`.
+        let mut uris: [&str; 8] = [""; 8];
+        let mut len = 0usize;
+        if insert_liked {
+            uris[len] = "spotify:collection:tracks";
+            len += 1;
+        }
+        for c in self.home.shortcuts.iter().take(base_len) {
+            uris[len] = c.uri.as_str();
+            len += 1;
+        }
+        for (i, pl) in self.playlists.iter().enumerate() {
+            if len >= 8 {
+                break;
+            }
+            let u = pl.uri.as_str();
+            if !uris[..len].contains(&u) {
+                if len == target_idx {
+                    return Some(ShortcutCard {
+                        id: pl.id.clone(),
+                        uri: pl.uri.clone(),
+                        title: pl.name.clone(),
+                        subtitle: format!("{} songs", pl.total_tracks),
+                        kind: ContentKind::Playlist,
+                        image_url: pl.best_image_url().unwrap_or("").to_string(),
+                        accent_rgb: PALETTE[(i + 1) % PALETTE.len()],
+                    });
+                }
+                uris[len] = u;
+                len += 1;
+            }
+        }
+        for (i, al) in self.albums.iter().enumerate() {
+            if len >= 8 {
+                break;
+            }
+            let u = al.uri.as_str();
+            if !uris[..len].contains(&u) {
+                if len == target_idx {
+                    return Some(ShortcutCard {
+                        id: al.id.clone(),
+                        uri: al.uri.clone(),
+                        title: al.name.clone(),
+                        subtitle: al.year().unwrap_or("Album").to_string(),
+                        kind: ContentKind::Album,
+                        image_url: al.best_image_url().unwrap_or("").to_string(),
+                        accent_rgb: PALETTE[(i + 4) % PALETTE.len()],
+                    });
+                }
+                uris[len] = u;
+                len += 1;
+            }
+        }
+        None
+    }
+
+    /// Resolves only the single `ShortcutCard` at `(s_idx, c_idx)` (matching `resolved_home_shelves()`)
+    /// without allocating any shelf `Vec`s or cloning unrelated cards.
+    pub fn home_shelf_item_at(&self, s_idx: usize, c_idx: usize) -> Option<ShortcutCard> {
+        if c_idx >= 5 {
+            return None;
+        }
+        const PALETTE: [[u8; 3]; 5] = [
+            [188, 88, 68],
+            [68, 136, 202],
+            [52, 168, 112],
+            [156, 86, 184],
+            [192, 142, 62],
+        ];
+        let mut cur_shelf = 0usize;
+
+        // Shelf 0: Recently Played
+        let s0_from_shelf = self
+            .home
+            .shelves
+            .first()
+            .map(|s| s.items.len().min(5))
+            .unwrap_or(0);
+        let s0_len = if s0_from_shelf > 0 {
+            s0_from_shelf
+        } else {
+            self.home.shortcuts.len().min(5)
+        };
+        if s0_len > 0 {
+            if cur_shelf == s_idx {
+                return if s0_from_shelf > 0 {
+                    self.home.shelves.first()?.items.get(c_idx).cloned()
+                } else {
+                    self.home.shortcuts.get(c_idx).cloned()
+                };
+            }
+            cur_shelf += 1;
+        }
+
+        // Shelf 1: Your Playlists
+        let s1_from_pl = self.playlists.len().min(5);
+        let s1_len = if s1_from_pl > 0 {
+            s1_from_pl
+        } else if self.home.shelves.len() > 1 {
+            self.home.shelves[1].items.len().min(5)
+        } else {
+            0
+        };
+        if s1_len > 0 {
+            if cur_shelf == s_idx {
+                return if s1_from_pl > 0 {
+                    let pl = self.playlists.get(c_idx)?;
+                    Some(ShortcutCard {
+                        id: pl.id.clone(),
+                        uri: pl.uri.clone(),
+                        title: pl.name.clone(),
+                        subtitle: format!("Playlist · {} songs", pl.total_tracks),
+                        kind: ContentKind::Playlist,
+                        image_url: pl.best_image_url().unwrap_or("").to_string(),
+                        accent_rgb: PALETTE[c_idx % PALETTE.len()],
+                    })
+                } else {
+                    self.home.shelves.get(1)?.items.get(c_idx).cloned()
+                };
+            }
+            cur_shelf += 1;
+        }
+
+        // Shelf 2: Saved Albums / Made for You
+        let s2_from_al = self.albums.len().min(5);
+        let s2_len = if s2_from_al > 0 {
+            s2_from_al
+        } else if self.home.shelves.len() > 2 {
+            self.home.shelves[2].items.len().min(5)
+        } else {
+            0
+        };
+        if s2_len > 0 && cur_shelf == s_idx {
+            return if s2_from_al > 0 {
+                let al = self.albums.get(c_idx)?;
+                Some(ShortcutCard {
+                    id: al.id.clone(),
+                    uri: al.uri.clone(),
+                    title: al.name.clone(),
+                    subtitle: format!("Album · {}", al.year().unwrap_or("")),
+                    kind: ContentKind::Album,
+                    image_url: al.best_image_url().unwrap_or("").to_string(),
+                    accent_rgb: PALETTE[(c_idx + 2) % PALETTE.len()],
+                })
+            } else {
+                self.home.shelves.get(2)?.items.get(c_idx).cloned()
+            };
+        }
+
+        None
+    }
+
+    /// Resolves only the single `ResolvedSearchItem` at `idx` (matching `resolved_search_items().get(idx)`)
+    /// without allocating a `Vec` or cloning unrelated search results.
+    pub fn search_item_at(&self, idx: usize) -> Option<ResolvedSearchItem> {
+        let map_track = |tr: &Track| ResolvedSearchItem {
+            uri: tr.uri.clone(),
+            title: tr.name.clone(),
+            subtitle: tr.artists_display(),
+            right_meta: tr.duration_display(),
+            image_url: tr.album.best_image_url().unwrap_or("").to_string(),
+            kind: ContentKind::Track,
+        };
+        let map_playlist = |pl: &PlaylistSummary| ResolvedSearchItem {
+            uri: pl.uri.clone(),
+            title: pl.name.clone(),
+            subtitle: format!("Playlist · {} tracks", pl.total_tracks),
+            right_meta: String::new(),
+            image_url: pl.best_image_url().unwrap_or("").to_string(),
+            kind: ContentKind::Playlist,
+        };
+        let map_album = |al: &AlbumSummary| ResolvedSearchItem {
+            uri: al.uri.clone(),
+            title: al.name.clone(),
+            subtitle: format!("Album · {}", al.year().unwrap_or("")),
+            right_meta: String::new(),
+            image_url: al.best_image_url().unwrap_or("").to_string(),
+            kind: ContentKind::Album,
+        };
+        let map_artist = |ar: &ArtistSummary| ResolvedSearchItem {
+            uri: ar.uri.clone(),
+            title: ar.name.clone(),
+            subtitle: String::from("Artist"),
+            right_meta: String::new(),
+            image_url: String::new(),
+            kind: ContentKind::Artist,
+        };
+
+        match self.search_filter {
+            SearchFilter::All => {
+                let mut rem = idx;
+                if rem < self.search_results.tracks.len() {
+                    return Some(map_track(&self.search_results.tracks[rem]));
+                }
+                rem -= self.search_results.tracks.len();
+                if rem < self.search_results.playlists.len() {
+                    return Some(map_playlist(&self.search_results.playlists[rem]));
+                }
+                rem -= self.search_results.playlists.len();
+                if rem < self.search_results.albums.len() {
+                    return Some(map_album(&self.search_results.albums[rem]));
+                }
+                rem -= self.search_results.albums.len();
+                self.search_results.artists.get(rem).map(map_artist)
+            }
+            SearchFilter::Tracks => self.search_results.tracks.get(idx).map(map_track),
+            SearchFilter::Playlists => self.search_results.playlists.get(idx).map(map_playlist),
+            SearchFilter::Albums => self.search_results.albums.get(idx).map(map_album),
+            SearchFilter::Artists => self.search_results.artists.get(idx).map(map_artist),
+        }
+    }
+
     pub fn library_item_count(&self) -> usize {
         match self.library_tab {
             LibraryTab::Playlists => 1 + self.playlists.len(),
@@ -852,6 +1271,35 @@ impl UiState {
     /// Processes a remote/pointer/wheel event and returns zero or more `UiAction`s.
     pub fn handle_event(&mut self, event: PlatformEvent) -> Vec<UiAction> {
         let mut actions = Vec::new();
+        let _ = self.handle_event_into(event, &mut actions);
+        actions
+    }
+
+    /// Processes a remote/pointer/wheel event, appending any emitted `UiAction`s into `actions`
+    /// (allowing the caller to reuse a single buffer with zero heap allocations).
+    /// Returns `true` iff visible UI state changed or at least one action was emitted.
+    pub fn handle_event_into(
+        &mut self,
+        event: PlatformEvent,
+        actions: &mut Vec<UiAction>,
+    ) -> bool {
+        let actions_before = actions.len();
+        let prev_screen = self.screen;
+        let prev_focus = self.focus;
+        let prev_scroll = self.scroll_y;
+        let prev_target_scroll = self.target_scroll_y;
+        let prev_lyrics_sync = self.lyrics_auto_sync;
+        let prev_lyrics_idx = self.lyrics_active_index;
+        let prev_lib_tab = self.library_tab;
+        let prev_search_filter = self.search_filter;
+        let prev_search_kb_ru = self.search_kb_ru;
+        let prev_search_len = self.search_query.len();
+        let prev_playing = self.playback.is_playing;
+        let prev_shuffle = self.playback.shuffle;
+        let prev_repeat = self.playback.repeat;
+        let prev_progress = self.playback.progress_ms;
+        let prev_jam_guests = self.show_jam_guests;
+
         match event {
             PlatformEvent::Quit => {
                 actions.push(UiAction::Quit);
@@ -862,17 +1310,35 @@ impl UiState {
                 }
                 let step = -delta as f32 * 48.0;
                 self.target_scroll_y = (self.target_scroll_y + step).clamp(0.0, 1200.0);
+                // Do NOT call `ensure_focus_visible()` after wheel scrolling or it would
+                // immediately reset `target_scroll_y` back to the focused item.
             }
             PlatformEvent::PointerClick { x, y } => {
-                self.handle_pointer_click(x as f32, y as f32, &mut actions);
+                self.handle_pointer_click(x as f32, y as f32, actions);
             }
             PlatformEvent::Key(key) => {
-                self.handle_key(key, &mut actions);
+                self.handle_key(key, actions);
+                self.ensure_focus_visible();
             }
             _ => {}
         }
-        self.ensure_focus_visible();
-        actions
+
+        actions.len() != actions_before
+            || self.screen != prev_screen
+            || self.focus != prev_focus
+            || self.scroll_y != prev_scroll
+            || self.target_scroll_y != prev_target_scroll
+            || self.lyrics_auto_sync != prev_lyrics_sync
+            || self.lyrics_active_index != prev_lyrics_idx
+            || self.library_tab != prev_lib_tab
+            || self.search_filter != prev_search_filter
+            || self.search_kb_ru != prev_search_kb_ru
+            || self.search_query.len() != prev_search_len
+            || self.playback.is_playing != prev_playing
+            || self.playback.shuffle != prev_shuffle
+            || self.playback.repeat != prev_repeat
+            || self.playback.progress_ms != prev_progress
+            || self.show_jam_guests != prev_jam_guests
     }
 
     fn handle_pointer_click(&mut self, x: f32, y: f32, actions: &mut Vec<UiAction>) {
@@ -1083,8 +1549,6 @@ impl UiState {
     }
 
     fn handle_home_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
-        let shortcuts = self.resolved_home_shortcuts();
-        let shelves = self.resolved_home_shelves();
         match (self.focus, key) {
             (FocusZone::HomeShortcut(idx), RemoteKey::Left) => {
                 if idx % 4 == 0 {
@@ -1094,7 +1558,8 @@ impl UiState {
                 }
             }
             (FocusZone::HomeShortcut(idx), RemoteKey::Right) => {
-                if idx % 4 < 3 && idx + 1 < shortcuts.len() {
+                let shortcut_len = self.home_shortcut_count();
+                if idx % 4 < 3 && idx + 1 < shortcut_len {
                     self.focus = FocusZone::HomeShortcut(idx + 1);
                 }
             }
@@ -1106,16 +1571,20 @@ impl UiState {
                 }
             }
             (FocusZone::HomeShortcut(idx), RemoteKey::Down) => {
-                if idx < 4 && idx + 4 < shortcuts.len() {
+                let shortcut_len = self.home_shortcut_count();
+                if idx < 4 && idx + 4 < shortcut_len {
                     self.focus = FocusZone::HomeShortcut(idx + 4);
-                } else if !shelves.is_empty() {
-                    let col = (idx % 4).min(shelves[0].1.len().saturating_sub(1));
-                    self.focus = FocusZone::HomeShelf(0, col);
+                } else {
+                    let (shelf_lens, shelf_count) = self.home_shelf_lens();
+                    if shelf_count > 0 {
+                        let col = (idx % 4).min(shelf_lens[0].saturating_sub(1));
+                        self.focus = FocusZone::HomeShelf(0, col);
+                    }
                 }
             }
             (FocusZone::HomeShortcut(idx), RemoteKey::Enter) => {
-                if let Some(card) = shortcuts.get(idx) {
-                    self.activate_card(card, actions);
+                if let Some(card) = self.home_shortcut_at(idx) {
+                    self.activate_card(&card, actions);
                 }
             }
             (FocusZone::HomeShelf(s_idx, c_idx), RemoteKey::Left) => {
@@ -1126,41 +1595,47 @@ impl UiState {
                 }
             }
             (FocusZone::HomeShelf(s_idx, c_idx), RemoteKey::Right) => {
-                let len = shelves.get(s_idx).map(|(_, it)| it.len()).unwrap_or(0);
+                let (shelf_lens, shelf_count) = self.home_shelf_lens();
+                let len = if s_idx < shelf_count {
+                    shelf_lens[s_idx]
+                } else {
+                    0
+                };
                 if c_idx + 1 < len {
                     self.focus = FocusZone::HomeShelf(s_idx, c_idx + 1);
                 }
             }
             (FocusZone::HomeShelf(s_idx, c_idx), RemoteKey::Up) => {
                 if s_idx == 0 {
-                    if !shortcuts.is_empty() {
-                        let target = if shortcuts.len() > 4 {
-                            (4 + c_idx.min(3)).min(shortcuts.len() - 1)
+                    let shortcut_len = self.home_shortcut_count();
+                    if shortcut_len > 0 {
+                        let target = if shortcut_len > 4 {
+                            (4 + c_idx.min(3)).min(shortcut_len - 1)
                         } else {
-                            c_idx.min(shortcuts.len() - 1)
+                            c_idx.min(shortcut_len - 1)
                         };
                         self.focus = FocusZone::HomeShortcut(target);
                     }
                 } else {
-                    let prev_len = shelves
-                        .get(s_idx - 1)
-                        .map(|(_, it)| it.len())
-                        .unwrap_or(1)
-                        .max(1);
+                    let (shelf_lens, shelf_count) = self.home_shelf_lens();
+                    let prev_len = if s_idx - 1 < shelf_count {
+                        shelf_lens[s_idx - 1].max(1)
+                    } else {
+                        1
+                    };
                     self.focus = FocusZone::HomeShelf(s_idx - 1, c_idx.min(prev_len - 1));
                 }
             }
             (FocusZone::HomeShelf(s_idx, c_idx), RemoteKey::Down) => {
-                if s_idx + 1 < shelves.len() {
-                    let next_len = shelves[s_idx + 1].1.len().max(1);
+                let (shelf_lens, shelf_count) = self.home_shelf_lens();
+                if s_idx + 1 < shelf_count {
+                    let next_len = shelf_lens[s_idx + 1].max(1);
                     self.focus = FocusZone::HomeShelf(s_idx + 1, c_idx.min(next_len - 1));
                 }
             }
             (FocusZone::HomeShelf(s_idx, c_idx), RemoteKey::Enter) => {
-                if let Some((_, items)) = shelves.get(s_idx) {
-                    if let Some(card) = items.get(c_idx) {
-                        self.activate_card(card, actions);
-                    }
+                if let Some(card) = self.home_shelf_item_at(s_idx, c_idx) {
+                    self.activate_card(&card, actions);
                 }
             }
             _ => {}
@@ -1626,7 +2101,7 @@ impl UiState {
     }
 
     fn handle_search_key(&mut self, key: RemoteKey, actions: &mut Vec<UiAction>) {
-        let items = self.resolved_search_items();
+        let item_count = self.resolved_search_item_count();
         match (self.focus, key) {
             (FocusZone::SearchKey(r, c), RemoteKey::Left) => {
                 if c > 0 {
@@ -1639,7 +2114,7 @@ impl UiState {
                 let cols = Self::search_row_cols(r);
                 if c + 1 < cols {
                     self.focus = FocusZone::SearchKey(r, c + 1);
-                } else if !items.is_empty() {
+                } else if item_count > 0 {
                     self.focus = FocusZone::SearchResult(0);
                 } else {
                     self.focus = FocusZone::SearchFilter(self.search_filter.index());
@@ -1711,7 +2186,7 @@ impl UiState {
                         }
                         _ => {
                             changed = true;
-                            if !items.is_empty() {
+                            if item_count > 0 {
                                 self.focus = FocusZone::SearchResult(0);
                             }
                         }
@@ -1749,7 +2224,7 @@ impl UiState {
             }
             (FocusZone::SearchFilter(_), RemoteKey::Down)
             | (FocusZone::SearchFilter(_), RemoteKey::Enter) => {
-                if !items.is_empty() {
+                if item_count > 0 {
                     self.focus = FocusZone::SearchResult(0);
                 }
             }
@@ -1764,12 +2239,12 @@ impl UiState {
                 }
             }
             (FocusZone::SearchResult(idx), RemoteKey::Down) => {
-                if idx + 1 < items.len() {
+                if idx + 1 < item_count {
                     self.focus = FocusZone::SearchResult(idx + 1);
                 }
             }
             (FocusZone::SearchResult(idx), RemoteKey::Enter) => {
-                if let Some(item) = items.get(idx) {
+                if let Some(item) = self.search_item_at(idx) {
                     match item.kind {
                         ContentKind::Playlist | ContentKind::Album => {
                             self.open_collection(
@@ -2245,6 +2720,7 @@ impl UiState {
             tracks: tracks.clone(),
             loading: false,
         };
+        st.lyrics_last_track_id = tracks[0].id.clone();
         st.lyrics = Lyrics {
             track_id: tracks[0].id.clone(),
             source: "LRCLIB".into(),
@@ -2649,5 +3125,108 @@ mod tests {
         st_tabs.handle_event(PlatformEvent::Key(RemoteKey::Down));
         let play_acts = st_tabs.handle_event(PlatformEvent::Key(RemoteKey::Enter));
         assert!(matches!(play_acts.first(), Some(UiAction::PlayUri(_))));
+    }
+
+    #[test]
+    fn test_zero_alloc_count_helpers_match_resolved_collections() {
+        let mut st = UiState::demo_for_screen(ScreenId::Home);
+        assert_eq!(st.home_shortcut_count(), st.resolved_home_shortcuts().len());
+        let (lens, count) = st.home_shelf_lens();
+        let shelves = st.resolved_home_shelves();
+        assert_eq!(count, shelves.len());
+        for i in 0..count {
+            assert_eq!(lens[i], shelves[i].1.len());
+        }
+
+        for filter in SearchFilter::ALL {
+            st.search_filter = filter;
+            assert_eq!(st.resolved_search_item_count(), st.resolved_search_items().len());
+        }
+    }
+
+    #[test]
+    fn test_tick_changed_reports_idle_once_animations_settle() {
+        let mut st = UiState::demo_for_screen(ScreenId::Home);
+        // Sync initial lyric index once
+        let _ = st.tick_changed(0.0166);
+        assert!(!st.is_animating());
+        assert!(!st.tick_changed(0.0166));
+
+        // Open rail -> rail_width animates, then settles to idle
+        st.handle_event(PlatformEvent::Key(RemoteKey::Left));
+        assert!(st.is_animating());
+        assert!(st.tick_changed(0.0166));
+        for _ in 0..60 {
+            let _ = st.tick_changed(0.0166);
+        }
+        assert!(!st.is_animating());
+        assert!(!st.tick_changed(0.0166));
+
+        // Expired status clears once and reports changed=true only on transition
+        st.set_status("Hello", 1_000, 500);
+        assert!(!st.clear_expired_status_changed(1_200));
+        assert!(st.clear_expired_status_changed(1_500));
+        assert!(!st.clear_expired_status_changed(1_600));
+    }
+
+    #[test]
+    fn test_indexed_lookup_helpers_match_full_resolved_lists() {
+        let mut st = UiState::demo_for_screen(ScreenId::Home);
+        let shortcuts = st.resolved_home_shortcuts();
+        for (i, expected) in shortcuts.iter().enumerate() {
+            let got = st.home_shortcut_at(i).expect("shortcut should exist");
+            assert_eq!(got.uri, expected.uri);
+            assert_eq!(got.title, expected.title);
+            assert_eq!(got.subtitle, expected.subtitle);
+            assert_eq!(got.kind, expected.kind);
+        }
+        assert!(st.home_shortcut_at(shortcuts.len()).is_none());
+
+        let shelves = st.resolved_home_shelves();
+        for (s_idx, (_, cards)) in shelves.iter().enumerate() {
+            for (c_idx, expected) in cards.iter().enumerate() {
+                let got = st.home_shelf_item_at(s_idx, c_idx).expect("shelf item should exist");
+                assert_eq!(got.uri, expected.uri);
+                assert_eq!(got.title, expected.title);
+                assert_eq!(got.subtitle, expected.subtitle);
+                assert_eq!(got.kind, expected.kind);
+            }
+            assert!(st.home_shelf_item_at(s_idx, cards.len()).is_none());
+        }
+        assert!(st.home_shelf_item_at(shelves.len(), 0).is_none());
+
+        for filter in SearchFilter::ALL {
+            st.search_filter = filter;
+            let items = st.resolved_search_items();
+            for (i, expected) in items.iter().enumerate() {
+                let got = st.search_item_at(i).expect("search item should exist");
+                assert_eq!(got.uri, expected.uri);
+                assert_eq!(got.title, expected.title);
+                assert_eq!(got.kind, expected.kind);
+            }
+            assert!(st.search_item_at(items.len()).is_none());
+        }
+    }
+
+    #[test]
+    fn test_wheel_scroll_persists_and_noop_events_report_unchanged() {
+        let mut st = UiState::demo_for_screen(ScreenId::Home);
+        let mut actions = Vec::with_capacity(8);
+
+        // Wheel down on Home must NOT be reset to 0.0 by ensure_focus_visible()
+        let changed = st.handle_event_into(PlatformEvent::Wheel(-3), &mut actions);
+        assert!(changed);
+        assert_eq!(st.target_scroll_y, 144.0);
+        assert!(actions.is_empty());
+
+        // No-op pointer click in empty area returns changed=false
+        let noop = st.handle_event_into(PlatformEvent::PointerClick { x: 640, y: 360 }, &mut actions);
+        assert!(!noop);
+        assert!(actions.is_empty());
+
+        // Boundary D-pad press (Up on TopNowPlaying) returns changed=false
+        st.focus = FocusZone::TopNowPlaying;
+        let boundary = st.handle_event_into(PlatformEvent::Key(RemoteKey::Up), &mut actions);
+        assert!(!boundary);
     }
 }

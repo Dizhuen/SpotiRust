@@ -1,25 +1,49 @@
-//! Hard-bounded LRU cache enforcing both `max_entries` and `max_bytes`
+//! O(1) hard-bounded LRU cache enforcing both `max_entries` and `max_bytes`
 //! so cover-art and metadata RAM never exceeds budget on LG webOS 3.5.
+//!
+//! Backed by an intrusive index-based doubly-linked list (`Vec` slab + free list)
+//! paired with a `HashMap<K, usize>` index:
+//! - `get`, `get_mut`, `insert`, `remove`, and eviction are all strictly O(1)
+//! - Zero heap allocations and zero key clones on `get` / `get_mut` / `remove`
+//! - Zero slab growth in steady state (evicted/removed slots are recycled via `free`)
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::Hash;
+
+const NONE: usize = usize::MAX;
+
+struct Node<K, V> {
+    key: K,
+    value: V,
+    size_bytes: usize,
+    prev: usize,
+    next: usize,
+}
 
 pub struct LruCache<K, V> {
     max_entries: usize,
     max_bytes: usize,
     current_bytes: usize,
-    entries: HashMap<K, (V, usize)>,
-    order: VecDeque<K>,
+    index: HashMap<K, usize>,
+    nodes: Vec<Option<Node<K, V>>>,
+    free: Vec<usize>,
+    /// Least recently used (oldest) node index, or `NONE` if empty.
+    head: usize,
+    /// Most recently used (newest) node index, or `NONE` if empty.
+    tail: usize,
 }
 
 impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
-            max_bytes: max_bytes.max(1),
+            max_bytes,
             current_bytes: 0,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: NONE,
+            tail: NONE,
         }
     }
 
@@ -36,64 +60,113 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.index.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.index.is_empty()
     }
 
     pub fn contains_key(&self, key: &K) -> bool {
-        self.entries.contains_key(key)
+        self.index.contains_key(key)
     }
 
     pub fn peek(&self, key: &K) -> Option<&V> {
-        self.entries.get(key).map(|(v, _)| v)
+        let &idx = self.index.get(key)?;
+        self.nodes[idx].as_ref().map(|n| &n.value)
+    }
+
+    #[inline]
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let n = self.nodes[idx].as_mut().expect("valid slab index");
+            let p = n.prev;
+            let nx = n.next;
+            n.prev = NONE;
+            n.next = NONE;
+            (p, nx)
+        };
+        if prev != NONE {
+            self.nodes[prev].as_mut().expect("valid prev").next = next;
+        } else {
+            self.head = next;
+        }
+        if next != NONE {
+            self.nodes[next].as_mut().expect("valid next").prev = prev;
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    #[inline]
+    fn push_back(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        {
+            let n = self.nodes[idx].as_mut().expect("valid slab index");
+            n.prev = old_tail;
+            n.next = NONE;
+        }
+        if old_tail != NONE {
+            self.nodes[old_tail].as_mut().expect("valid tail").next = idx;
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+    }
+
+    #[inline]
+    fn move_to_back(&mut self, idx: usize) {
+        if self.tail == idx {
+            return;
+        }
+        self.unlink(idx);
+        self.push_back(idx);
+    }
+
+    #[inline]
+    fn pop_lru(&mut self) -> Option<V> {
+        let idx = self.head;
+        if idx == NONE {
+            return None;
+        }
+        self.unlink(idx);
+        let node = self.nodes[idx].take().expect("valid head node");
+        self.index.remove(&node.key);
+        self.current_bytes = self.current_bytes.saturating_sub(node.size_bytes);
+        self.free.push(idx);
+        Some(node.value)
     }
 
     pub fn get(&mut self, key: &K) -> Option<&V> {
-        if self.entries.contains_key(key) {
-            self.order.retain(|k| k != key);
-            self.order.push_back(key.clone());
-            self.entries.get(key).map(|(v, _)| v)
-        } else {
-            None
-        }
+        let idx = *self.index.get(key)?;
+        self.move_to_back(idx);
+        self.nodes[idx].as_ref().map(|n| &n.value)
     }
 
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        if self.entries.contains_key(key) {
-            self.order.retain(|k| k != key);
-            self.order.push_back(key.clone());
-            self.entries.get_mut(key).map(|(v, _)| v)
-        } else {
-            None
-        }
+        let idx = *self.index.get(key)?;
+        self.move_to_back(idx);
+        self.nodes[idx].as_mut().map(|n| &mut n.value)
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        if let Some((val, sz)) = self.entries.remove(key) {
-            self.current_bytes = self.current_bytes.saturating_sub(sz);
-            self.order.retain(|k| k != key);
-            Some(val)
-        } else {
-            None
-        }
+        let idx = self.index.remove(key)?;
+        self.unlink(idx);
+        let node = self.nodes[idx].take().expect("valid slab node");
+        self.current_bytes = self.current_bytes.saturating_sub(node.size_bytes);
+        self.free.push(idx);
+        Some(node.value)
     }
 
     /// Updates `max_bytes` at runtime (e.g., on webOS low-memory pressure),
     /// immediately evicting LRU entries until `current_bytes <= max_bytes`.
     pub fn set_max_bytes(&mut self, max_bytes: usize) -> Vec<V> {
-        self.max_bytes = max_bytes.max(1);
+        self.max_bytes = max_bytes;
         let mut evicted = Vec::new();
-        while self.current_bytes > self.max_bytes {
-            if let Some(oldest) = self.order.pop_front() {
-                if let Some((val, sz)) = self.entries.remove(&oldest) {
-                    self.current_bytes = self.current_bytes.saturating_sub(sz);
-                    evicted.push(val);
-                }
-            } else {
-                break;
+        while self.current_bytes > self.max_bytes || (self.max_bytes == 0 && self.head != NONE) {
+            match self.pop_lru() {
+                Some(val) => evicted.push(val),
+                None => break,
             }
         }
         evicted
@@ -104,45 +177,64 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     /// so `current_bytes <= max_bytes` and `len() <= max_entries` always hold.
     pub fn insert(&mut self, key: K, value: V, size_bytes: usize) -> Vec<V> {
         let mut evicted = Vec::new();
-        if let Some((old_val, old_sz)) = self.entries.remove(&key) {
-            self.current_bytes = self.current_bytes.saturating_sub(old_sz);
-            self.order.retain(|k| k != &key);
+        if let Some(old_val) = self.remove(&key) {
             evicted.push(old_val);
         }
-        if size_bytes > self.max_bytes {
+        if self.max_bytes == 0 || size_bytes > self.max_bytes {
             evicted.push(value);
             return evicted;
         }
-        while self.entries.len() >= self.max_entries
+        while self.index.len() >= self.max_entries
             || self.current_bytes.saturating_add(size_bytes) > self.max_bytes
         {
-            if let Some(oldest) = self.order.pop_front() {
-                if let Some((val, sz)) = self.entries.remove(&oldest) {
-                    self.current_bytes = self.current_bytes.saturating_sub(sz);
-                    evicted.push(val);
-                }
-            } else {
-                break;
+            match self.pop_lru() {
+                Some(val) => evicted.push(val),
+                None => break,
             }
         }
         self.current_bytes = self.current_bytes.saturating_add(size_bytes);
-        self.order.push_back(key.clone());
-        self.entries.insert(key, (value, size_bytes));
+        let node = Node {
+            key: key.clone(),
+            value,
+            size_bytes,
+            prev: NONE,
+            next: NONE,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.push_back(idx);
+        self.index.insert(key, idx);
         evicted
     }
 
     pub fn clear(&mut self) {
         self.current_bytes = 0;
-        self.order.clear();
-        self.order.shrink_to_fit();
-        self.entries.clear();
-        self.entries.shrink_to_fit();
+        self.head = NONE;
+        self.tail = NONE;
+        self.index.clear();
+        self.index.shrink_to_fit();
+        self.nodes.clear();
+        self.nodes.shrink_to_fit();
+        self.free.clear();
+        self.free.shrink_to_fit();
     }
 
     pub fn drain_all(&mut self) -> Vec<V> {
         self.current_bytes = 0;
-        self.order.clear();
-        self.entries.drain().map(|(_, (v, _))| v).collect()
+        self.head = NONE;
+        self.tail = NONE;
+        self.index.clear();
+        self.free.clear();
+        self.nodes
+            .drain(..)
+            .filter_map(|opt| opt.map(|n| n.value))
+            .collect()
     }
 }
 
@@ -200,5 +292,50 @@ mod tests {
         assert_eq!(rejected, vec![99]);
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.current_bytes(), 200);
+    }
+
+    #[test]
+    fn test_lru_slab_reuse_remove_and_drain() {
+        let mut cache = LruCache::new(4, 400);
+        for i in 0..100u32 {
+            cache.insert(i, i * 10, 100);
+        }
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.current_bytes(), 400);
+        // Slab should never grow past max_entries (+1 transient slot)
+        assert!(cache.nodes.len() <= 5);
+
+        // Touch 96 via get_mut so 97 becomes LRU
+        *cache.get_mut(&96).unwrap() = 9600;
+        let evicted = cache.insert(100, 1000, 100);
+        assert_eq!(evicted, vec![970]);
+        assert_eq!(cache.remove(&96), Some(9600));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.current_bytes(), 300);
+
+        let drained = cache.drain_all();
+        assert_eq!(drained.len(), 3);
+        assert!(cache.is_empty());
+        assert_eq!(cache.current_bytes(), 0);
+    }
+
+    #[test]
+    fn test_lru_set_max_bytes_zero_flushes_all() {
+        let mut cache = LruCache::new(10, 1024);
+        cache.insert("tiny", 1u32, 1);
+        cache.insert("zero", 2u32, 0);
+        cache.insert("big", 3u32, 512);
+        assert_eq!(cache.len(), 3);
+
+        let evicted = cache.set_max_bytes(0);
+        assert_eq!(evicted, vec![1, 2, 3]);
+        assert!(cache.is_empty());
+        assert_eq!(cache.current_bytes(), 0);
+        assert_eq!(cache.max_bytes(), 0);
+
+        // Subsequent inserts while budget is 0 are rejected cleanly
+        let rejected = cache.insert("new", 4u32, 1);
+        assert_eq!(rejected, vec![4]);
+        assert!(cache.is_empty());
     }
 }

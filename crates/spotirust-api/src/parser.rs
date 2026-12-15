@@ -12,11 +12,19 @@ use spotirust_core::models::{
     PositionedItem, RepeatMode, SearchPage, SearchResults, ShowSummary, Track, UserProfile,
 };
 
-fn str_field(val: &JsonValue, key: &str) -> String {
+#[inline]
+fn opt_str<'a>(val: &'a JsonValue, key: &str) -> Option<&'a str> {
     val.get(key)
         .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string()
+        .filter(|s| !s.is_empty())
+}
+
+#[inline]
+fn str_field(val: &JsonValue, key: &str) -> String {
+    match val.get(key).and_then(JsonValue::as_str) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => String::new(),
+    }
 }
 
 fn u32_field(val: &JsonValue, key: &str) -> u32 {
@@ -41,12 +49,12 @@ pub fn parse_images(val: Option<&JsonValue>) -> Vec<ImageRef> {
     };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let url = str_field(item, "url");
-        if url.is_empty() {
-            continue;
-        }
+        let url = match opt_str(item, "url") {
+            Some(u) => u,
+            None => continue,
+        };
         out.push(ImageRef {
-            url,
+            url: url.to_string(),
             width: u32_field(item, "width"),
             height: u32_field(item, "height"),
         });
@@ -58,25 +66,30 @@ pub fn parse_artist_summary(val: &JsonValue) -> Option<ArtistSummary> {
     if matches!(val, JsonValue::Null) {
         return None;
     }
-    let name = str_field(val, "name");
-    let id = str_field(val, "id");
-    let uri = str_field(val, "uri");
-    if name.is_empty() && id.is_empty() {
+    let name = opt_str(val, "name");
+    let id = opt_str(val, "id");
+    if name.is_none() && id.is_none() {
         return None;
     }
-    Some(ArtistSummary { id, uri, name })
+    Some(ArtistSummary {
+        id: id.map(String::from).unwrap_or_default(),
+        uri: str_field(val, "uri"),
+        name: name.map(String::from).unwrap_or_default(),
+    })
 }
 
 pub fn parse_artist_profile(val: &JsonValue) -> Option<ArtistProfile> {
     if matches!(val, JsonValue::Null) {
         return None;
     }
-    let name = str_field(val, "name");
-    let id = str_field(val, "id");
-    let uri = str_field(val, "uri");
-    if name.is_empty() && id.is_empty() {
+    let name_str = opt_str(val, "name");
+    let id_str = opt_str(val, "id");
+    if name_str.is_none() && id_str.is_none() {
         return None;
     }
+    let name = name_str.map(String::from).unwrap_or_default();
+    let id = id_str.map(String::from).unwrap_or_default();
+    let uri = str_field(val, "uri");
     let genres = val
         .get("genres")
         .and_then(JsonValue::as_array)
@@ -126,15 +139,15 @@ pub fn parse_album_summary(val: &JsonValue) -> Option<AlbumSummary> {
     if matches!(val, JsonValue::Null) {
         return None;
     }
-    let id = str_field(val, "id");
-    let name = str_field(val, "name");
-    if id.is_empty() && name.is_empty() {
+    let id = opt_str(val, "id");
+    let name = opt_str(val, "name");
+    if id.is_none() && name.is_none() {
         return None;
     }
     Some(AlbumSummary {
-        id,
+        id: id.map(String::from).unwrap_or_default(),
         uri: str_field(val, "uri"),
-        name,
+        name: name.map(String::from).unwrap_or_default(),
         release_date: str_field(val, "release_date"),
         total_tracks: u32_field(val, "total_tracks"),
         images: parse_images(val.get("images")),
@@ -146,12 +159,15 @@ pub fn parse_track(val: &JsonValue) -> Option<Track> {
     if matches!(val, JsonValue::Null) {
         return None;
     }
-    let id = str_field(val, "id");
-    let name = str_field(val, "name");
-    let uri = str_field(val, "uri");
-    if id.is_empty() && name.is_empty() && uri.is_empty() {
+    let id_str = opt_str(val, "id");
+    let name_str = opt_str(val, "name");
+    let uri_str = opt_str(val, "uri");
+    if id_str.is_none() && name_str.is_none() && uri_str.is_none() {
         return None;
     }
+    let id = id_str.map(String::from).unwrap_or_default();
+    let name = name_str.map(String::from).unwrap_or_default();
+    let uri = uri_str.map(String::from).unwrap_or_default();
     let is_episode = val.get("type").and_then(JsonValue::as_str) == Some("episode")
         || uri.starts_with("spotify:episode:");
 
@@ -164,7 +180,7 @@ pub fn parse_track(val: &JsonValue) -> Option<Track> {
         let total_episodes = show.map(|s| u32_field(s, "total_episodes")).unwrap_or(0);
         let mut images = parse_images(val.get("images"));
         if images.is_empty() {
-            images = parse_images(val.path(&["show", "images"]));
+            images = parse_images(show.and_then(|s| s.get("images")));
         }
         let artist_label = if !show_publisher.is_empty() {
             show_publisher
@@ -274,28 +290,26 @@ pub fn parse_playlist_summary(val: &JsonValue) -> Option<PlaylistSummary> {
     if matches!(val, JsonValue::Null) {
         return None;
     }
-    let id = str_field(val, "id");
-    let name = str_field(val, "name");
+    let id_str = opt_str(val, "id");
+    let name_str = opt_str(val, "name");
     // Spotifast null-playlist filtering: Spotify search often returns null or empty playlist shells
-    if id.is_empty() && name.is_empty() {
+    if id_str.is_none() && name_str.is_none() {
         return None;
     }
-    let owner_name = val
-        .path(&["owner", "display_name"])
-        .and_then(JsonValue::as_str)
-        .filter(|s| !s.is_empty())
+    let id = id_str.map(String::from).unwrap_or_default();
+    let name = name_str.map(String::from).unwrap_or_default();
+    let owner_obj = val.get("owner");
+    let owner_name = owner_obj
+        .and_then(|o| opt_str(o, "display_name"))
         .map(String::from)
         .or_else(|| {
-            val.path(&["owner", "id"])
-                .and_then(JsonValue::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|id_str| {
-                    if id_str.eq_ignore_ascii_case("spotify") {
-                        "Spotify".to_string()
-                    } else {
-                        id_str.to_string()
-                    }
-                })
+            owner_obj.and_then(|o| opt_str(o, "id")).map(|oid| {
+                if oid.eq_ignore_ascii_case("spotify") {
+                    "Spotify".to_string()
+                } else {
+                    oid.to_string()
+                }
+            })
         })
         .unwrap_or_default();
     // Prefer 2026 `items.total` over classic `tracks.total` (Spotifast pattern)
@@ -322,15 +336,15 @@ pub fn parse_show_summary(val: &JsonValue) -> Option<ShowSummary> {
     if matches!(val, JsonValue::Null) {
         return None;
     }
-    let id = str_field(val, "id");
-    let name = str_field(val, "name");
-    if id.is_empty() && name.is_empty() {
+    let id = opt_str(val, "id");
+    let name = opt_str(val, "name");
+    if id.is_none() && name.is_none() {
         return None;
     }
     Some(ShowSummary {
-        id,
+        id: id.map(String::from).unwrap_or_default(),
         uri: str_field(val, "uri"),
-        name,
+        name: name.map(String::from).unwrap_or_default(),
         publisher: str_field(val, "publisher"),
         description: str_field(val, "description"),
         total_episodes: u32_field(val, "total_episodes"),
@@ -342,29 +356,27 @@ pub fn parse_episode_summary(val: &JsonValue) -> Option<EpisodeSummary> {
     if matches!(val, JsonValue::Null) {
         return None;
     }
-    let id = str_field(val, "id");
-    let name = str_field(val, "name");
-    let uri = str_field(val, "uri");
-    if id.is_empty() && name.is_empty() && uri.is_empty() {
+    let id_str = opt_str(val, "id");
+    let name_str = opt_str(val, "name");
+    let uri_str = opt_str(val, "uri");
+    if id_str.is_none() && name_str.is_none() && uri_str.is_none() {
         return None;
     }
-    let show_name = val
-        .path(&["show", "name"])
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string();
+    let id = id_str.map(String::from).unwrap_or_default();
+    let name = name_str.map(String::from).unwrap_or_default();
+    let uri = uri_str.map(String::from).unwrap_or_default();
+    let show = val.get("show");
+    let show_name = show.map(|s| str_field(s, "name")).unwrap_or_default();
     let mut images = parse_images(val.get("images"));
     if images.is_empty() {
-        images = parse_images(val.path(&["show", "images"]));
+        images = parse_images(show.and_then(|s| s.get("images")));
     }
-    let resume_position_ms = val
-        .path(&["resume_point", "resume_position_ms"])
-        .and_then(JsonValue::as_u64)
-        .map(|n| n.min(u32::MAX as u64) as u32)
+    let resume_point = val.get("resume_point");
+    let resume_position_ms = resume_point
+        .map(|rp| u32_field(rp, "resume_position_ms"))
         .unwrap_or(0);
-    let fully_played = val
-        .path(&["resume_point", "fully_played"])
-        .and_then(JsonValue::as_bool)
+    let fully_played = resume_point
+        .map(|rp| bool_field(rp, "fully_played"))
         .unwrap_or(false);
 
     Some(EpisodeSummary {
@@ -385,10 +397,7 @@ pub fn parse_playback_context(ctx: &JsonValue) -> Option<PlaybackContext> {
     if matches!(ctx, JsonValue::Null) {
         return None;
     }
-    let uri = str_field(ctx, "uri");
-    if uri.is_empty() {
-        return None;
-    }
+    let uri = opt_str(ctx, "uri")?.to_string();
     let kind = match ctx.get("type").and_then(JsonValue::as_str) {
         Some("album") => ContentKind::Album,
         Some("playlist") => ContentKind::Playlist,
@@ -441,10 +450,11 @@ pub fn parse_user_profile(val: &JsonValue) -> UserProfile {
         .filter(|s| !s.is_empty())
         .unwrap_or(&id)
         .to_string();
-    let avatar_url = parse_images(val.get("images"))
-        .into_iter()
-        .next()
-        .map(|i| i.url)
+    let avatar_url = val
+        .get("images")
+        .and_then(JsonValue::as_array)
+        .and_then(|arr| arr.iter().find_map(|item| opt_str(item, "url")))
+        .map(String::from)
         .unwrap_or_default();
     UserProfile {
         id,
@@ -459,11 +469,13 @@ pub fn parse_connect_device(val: &JsonValue) -> Option<ConnectDevice> {
     if matches!(val, JsonValue::Null) {
         return None;
     }
-    let id = str_field(val, "id");
-    let name = str_field(val, "name");
-    if id.is_empty() && name.is_empty() {
+    let id_str = opt_str(val, "id");
+    let name_str = opt_str(val, "name");
+    if id_str.is_none() && name_str.is_none() {
         return None;
     }
+    let id = id_str.map(String::from).unwrap_or_default();
+    let name = name_str.map(String::from).unwrap_or_default();
     let volume_percent = val
         .get("volume_percent")
         .and_then(JsonValue::as_u64)
@@ -524,14 +536,18 @@ where
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let mut items = Vec::new();
-    if let Some(arr) = obj.get("items").and_then(JsonValue::as_array) {
-        for item in arr {
-            if let Some(parsed) = f(item) {
-                items.push(parsed);
+    let items = match obj.get("items").and_then(JsonValue::as_array) {
+        Some(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Some(parsed) = f(item) {
+                    out.push(parsed);
+                }
             }
+            out
         }
-    }
+        None => Vec::new(),
+    };
 
     SearchPage {
         items,
@@ -582,15 +598,11 @@ pub fn parse_api_error(body: &str) -> (Option<String>, Option<String>) {
         Ok(v) => v,
         Err(_) => return (None, None),
     };
-    let msg = json
-        .path(&["error", "message"])
-        .and_then(JsonValue::as_str)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let reason = json
-        .path(&["error", "reason"])
-        .and_then(JsonValue::as_str)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+    let err_obj = match json.get("error") {
+        Some(v) => v,
+        None => return (None, None),
+    };
+    let msg = opt_str(err_obj, "message").map(String::from);
+    let reason = opt_str(err_obj, "reason").map(String::from);
     (msg, reason)
 }

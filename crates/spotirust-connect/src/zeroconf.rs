@@ -1307,11 +1307,30 @@ pub fn extract_spotify_connect_service(packet: &MdnsPacket) -> Option<Discovered
 
 /// Checks whether an incoming mDNS query targets `_spotify-connect._tcp.local.` (or our instance/host)
 /// and returns a full mDNS response packet if so.
+/// Zero-allocation fast-path check on raw mDNS header bytes:
+/// rejects truncated packets, responses (QR bit = 1), and packets with `qdcount == 0`
+/// before allocating any `MdnsPacket` / `String` structures.
+#[inline]
+fn is_mdns_query_header(packet: &[u8]) -> bool {
+    if packet.len() < 12 {
+        return false;
+    }
+    // QR bit (MSB of byte 2) == 0 for queries, 1 for responses
+    if (packet[2] & 0x80) != 0 {
+        return false;
+    }
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    qdcount > 0
+}
+
 pub fn respond_to_mdns_query(
     query: &[u8],
     config: &ZeroconfConfig,
     host_ip: Ipv4Addr,
 ) -> Option<Vec<u8>> {
+    if !is_mdns_query_header(query) {
+        return None;
+    }
     let parsed = parse_mdns_packet(query).ok()?;
     // Ignore responses (QR bit = 0x8000)
     if (parsed.flags & 0x8000) != 0 {
@@ -1347,6 +1366,9 @@ pub fn respond_to_mdns_query_for_peer(
     host_ip: Ipv4Addr,
     src: SocketAddr,
 ) -> Option<(Vec<u8>, SocketAddr)> {
+    if !is_mdns_query_header(query) {
+        return None;
+    }
     let parsed = parse_mdns_packet(query).ok()?;
     if (parsed.flags & 0x8000) != 0 {
         return None;
@@ -1472,6 +1494,53 @@ fn bind_reusable_udp_5353() -> Option<UdpSocket> {
 #[cfg(not(unix))]
 fn bind_reusable_udp_5353() -> Option<UdpSocket> {
     UdpSocket::bind((Ipv4Addr::UNSPECIFIED, MDNS_PORT)).ok()
+}
+
+/// Blocks up to `timeout_ms` waiting for `listener` to become readable using POSIX `poll()`,
+/// avoiding 10ms busy-sleep wakeups and giving immediate kernel-driven accept latency on webOS 3.5.
+#[cfg(unix)]
+pub(crate) fn poll_listener_readable(listener: &TcpListener, timeout_ms: i32) -> bool {
+    use std::os::raw::c_int;
+    use std::os::unix::io::AsRawFd;
+
+    const POLLIN: i16 = 0x0001;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+    }
+
+    loop {
+        let mut pfd = PollFd {
+            fd: listener.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, timeout_ms) };
+        if rc >= 0 {
+            return rc > 0;
+        }
+        // EINTR = 4 on Linux/webOS: retry immediately; on persistent errors (EBADF/ENOMEM),
+        // back off 20ms so we never busy-spin at 100% CPU.
+        if std::io::Error::last_os_error().raw_os_error() == Some(4) {
+            continue;
+        }
+        thread::sleep(Duration::from_millis(20));
+        return false;
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn poll_listener_readable(_listener: &TcpListener, timeout_ms: i32) -> bool {
+    let ms = (timeout_ms.max(1) as u64).min(15);
+    thread::sleep(Duration::from_millis(ms));
+    false
 }
 
 pub struct MdnsBroadcaster {
@@ -1625,7 +1694,7 @@ impl ZeroconfServer {
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
+                        let _ = poll_listener_readable(&listener, 50);
                     }
                     Err(_) => {
                         thread::sleep(Duration::from_millis(25));
@@ -1921,9 +1990,10 @@ pub(crate) fn read_http_request(stream: &mut TcpStream) -> std::result::Result<R
             }
             Err(_) => return Err(HttpReadError::Io),
         };
+        let scan_from = buf.len().saturating_sub(3);
         buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-            header_end = pos + 4;
+        if let Some(rel) = find_subslice(&buf[scan_from..], b"\r\n\r\n") {
+            header_end = scan_from + rel + 4;
             break;
         }
         if buf.len() > MAX_HTTP_HEADER_BYTES {

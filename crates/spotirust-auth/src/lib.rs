@@ -100,8 +100,9 @@ impl OAuthScopes {
     }
 
     pub fn contains_all(granted_scope: &str) -> bool {
-        let granted: Vec<&str> = granted_scope.split_whitespace().collect();
-        Self::ALL.iter().all(|req| granted.contains(req))
+        Self::ALL
+            .iter()
+            .all(|req| granted_scope.split_whitespace().any(|g| g == *req))
     }
 }
 
@@ -219,11 +220,11 @@ fn classify_client_id_probe(resp: &HttpResponse) -> ClientIdProbe {
     if resp.status < 400 || resp.status >= 500 {
         return ClientIdProbe::Inconclusive;
     }
-    let text = match resp.text() {
+    let text = match resp.as_str() {
         Ok(t) => t,
         Err(_) => return ClientIdProbe::Inconclusive,
     };
-    let json = match JsonValue::parse(&text) {
+    let json = match JsonValue::parse(text) {
         Ok(v) => v,
         Err(_) => return ClientIdProbe::Inconclusive,
     };
@@ -270,8 +271,9 @@ impl TokenSet {
     }
 
     pub fn has_scopes(&self, required: &[&str]) -> bool {
-        let granted: Vec<&str> = self.scope.split_whitespace().collect();
-        required.iter().all(|s| granted.contains(s))
+        required
+            .iter()
+            .all(|s| self.scope.split_whitespace().any(|g| g == *s))
     }
 
     pub fn apply_to_config(&self, cfg: &mut AppConfig) {
@@ -365,14 +367,14 @@ fn parse_token_response(
     resp: &HttpResponse,
     previous_refresh: Option<&str>,
 ) -> Result<TokenSet> {
-    let text = resp.text().unwrap_or_default();
+    let text = resp.as_str().unwrap_or("");
     if resp.status == 429 {
         return Err(Error::RateLimited {
             retry_after_secs: resp.retry_after_secs().unwrap_or(5),
         });
     }
     if resp.status >= 400 && resp.status < 500 {
-        let error_code = JsonValue::parse(&text)
+        let error_code = JsonValue::parse(text)
             .ok()
             .and_then(|v| v.get("error").and_then(JsonValue::as_str).map(String::from));
         return match error_code.as_deref() {
@@ -403,7 +405,7 @@ fn parse_token_response(
             body: String::new(),
         });
     }
-    let json = JsonValue::parse(&text)
+    let json = JsonValue::parse(text)
         .map_err(|_| Error::Decode("Spotify returned an unreadable token response".into()))?;
     let access_token = match json.get("access_token").and_then(JsonValue::as_str) {
         Some(s) if !s.is_empty() => s.to_string(),
@@ -768,6 +770,51 @@ impl Drop for TvPairingServer {
     }
 }
 
+#[cfg(unix)]
+fn poll_listener_readable(listener: &TcpListener, timeout_ms: i32) -> bool {
+    use std::os::raw::c_int;
+    use std::os::unix::io::AsRawFd;
+
+    const POLLIN: i16 = 0x0001;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+    }
+
+    loop {
+        let mut pfd = PollFd {
+            fd: listener.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, timeout_ms) };
+        if rc >= 0 {
+            return rc > 0;
+        }
+        // EINTR = 4 on Linux/webOS: retry immediately; on persistent errors (EBADF/ENOMEM),
+        // back off 20ms so we never busy-spin at 100% CPU.
+        if std::io::Error::last_os_error().raw_os_error() == Some(4) {
+            continue;
+        }
+        thread::sleep(Duration::from_millis(20));
+        return false;
+    }
+}
+
+#[cfg(not(unix))]
+fn poll_listener_readable(_listener: &TcpListener, timeout_ms: i32) -> bool {
+    let ms = (timeout_ms.max(1) as u64).min(15);
+    thread::sleep(Duration::from_millis(ms));
+    false
+}
+
 fn run_pairing_loop(
     listener: TcpListener,
     shared: Arc<Mutex<PairingSharedState>>,
@@ -801,7 +848,7 @@ fn run_pairing_loop(
                 });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(15));
+                let _ = poll_listener_readable(&listener, 50);
             }
             Err(_) => {
                 thread::sleep(Duration::from_millis(50));

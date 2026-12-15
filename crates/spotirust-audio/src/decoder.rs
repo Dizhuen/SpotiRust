@@ -353,6 +353,17 @@ impl DitherRng {
         const SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
         ((self.next_u64() >> 11) as f64) * SCALE
     }
+
+    /// Exact TPDF noise in `(-1.0, 1.0)` from a SINGLE `next_u64()` call
+    /// by subtracting the upper and lower 32-bit uniform variates.
+    #[inline]
+    fn next_tpdf_lsb(&mut self) -> f64 {
+        const INV_2_32: f64 = 1.0 / 4_294_967_296.0;
+        let r = self.next_u64();
+        let hi = (r >> 32) as u32 as f64;
+        let lo = (r as u32) as f64;
+        (hi - lo) * INV_2_32
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,9 +418,9 @@ impl PcmConverter {
         match self.mode {
             DitherMode::None => 0.0,
             DitherMode::Tpdf => {
-                // Difference of two independent U[0, 1) variates -> exact TPDF on (-1, 1),
+                // Single-step 32+32 split xorshift64* -> exact TPDF on (-1, 1),
                 // mean = 0, variance = 1/6, sigma = 0.40825 LSB.
-                self.rng.next_unit_f64() - self.rng.next_unit_f64()
+                self.rng.next_tpdf_lsb()
             }
             DitherMode::HighPassTpdf => {
                 let u = self.rng.next_unit_f64() - 0.5;
@@ -443,11 +454,73 @@ impl PcmConverter {
     }
 
     /// Appends `s16le` bytes for `samples` into `out` (zero extra allocations if reserved).
+    /// Hoists dither mode dispatch outside the loop and writes directly into pre-sized slice.
     pub fn f64_to_s16le_into(&mut self, samples: &[f64], out: &mut Vec<u8>) {
-        out.reserve(samples.len().saturating_mul(2));
-        for &s in samples {
-            let q = self.sample_f64_to_i16(s);
-            out.extend_from_slice(&q.to_le_bytes());
+        if samples.is_empty() {
+            return;
+        }
+        let start = out.len();
+        let added_bytes = samples.len().saturating_mul(2);
+        out.resize(start + added_bytes, 0);
+        let dst = &mut out[start..];
+
+        #[inline(always)]
+        fn round_clamped_s16(scaled: f64) -> i16 {
+            let clamped = scaled.clamp(-PcmConverter::SCALE_S16, PcmConverter::SCALE_S16 - 1.0);
+            let adjusted = if clamped >= 0.0 {
+                clamped + 0.5
+            } else {
+                clamped - 0.5
+            };
+            (adjusted as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+        }
+
+        match self.mode {
+            DitherMode::None => {
+                for (&s, slot) in samples.iter().zip(dst.chunks_exact_mut(2)) {
+                    let q = if s.is_finite() {
+                        round_clamped_s16(s * Self::SCALE_S16)
+                    } else {
+                        0
+                    };
+                    let b = q.to_le_bytes();
+                    slot[0] = b[0];
+                    slot[1] = b[1];
+                }
+            }
+            DitherMode::Tpdf => {
+                let rng = &mut self.rng;
+                for (&s, slot) in samples.iter().zip(dst.chunks_exact_mut(2)) {
+                    let q = if s.is_finite() {
+                        round_clamped_s16(s * Self::SCALE_S16 + rng.next_tpdf_lsb())
+                    } else {
+                        0
+                    };
+                    let b = q.to_le_bytes();
+                    slot[0] = b[0];
+                    slot[1] = b[1];
+                }
+            }
+            DitherMode::HighPassTpdf => {
+                let rng = &mut self.rng;
+                let prev = &mut self.prev_hp_noise;
+                let mut ch = self.active_channel;
+                for (&s, slot) in samples.iter().zip(dst.chunks_exact_mut(2)) {
+                    let q = if s.is_finite() {
+                        let u = rng.next_unit_f64() - 0.5;
+                        let hp = u - prev[ch];
+                        prev[ch] = u;
+                        round_clamped_s16(s * Self::SCALE_S16 + hp)
+                    } else {
+                        0
+                    };
+                    ch ^= 1;
+                    let b = q.to_le_bytes();
+                    slot[0] = b[0];
+                    slot[1] = b[1];
+                }
+                self.active_channel = ch;
+            }
         }
     }
 
@@ -459,11 +532,18 @@ impl PcmConverter {
 
     /// Appends packed 3-byte `s24le` bytes for `samples` into `out`.
     pub fn f64_to_s24le_into(&mut self, samples: &[f64], out: &mut Vec<u8>) {
-        out.reserve(samples.len().saturating_mul(3));
-        for &s in samples {
+        if samples.is_empty() {
+            return;
+        }
+        let start = out.len();
+        out.resize(start + samples.len().saturating_mul(3), 0);
+        let dst = &mut out[start..];
+        for (&s, slot) in samples.iter().zip(dst.chunks_exact_mut(3)) {
             let q = self.sample_f64_to_i24(s);
             let b = q.to_le_bytes();
-            out.extend_from_slice(&[b[0], b[1], b[2]]);
+            slot[0] = b[0];
+            slot[1] = b[1];
+            slot[2] = b[2];
         }
     }
 
@@ -535,35 +615,30 @@ fn build_sinc_kernel(up: usize, down: usize) -> Vec<f64> {
     taps
 }
 
-/// 8-lane pairwise stereo dot product over `SINC_TAPS` frames (rustc 1.63.0 compatible).
+/// 8-lane pairwise stereo dot product over `SINC_TAPS` frames (aligned with `spotifast/src/resample.rs`).
 #[inline]
 fn stereo_sinc_dot(reach: &[[f64; 2]], taps: &[f64]) -> [f64; 2] {
-    let mut l0 = 0.0f64;
-    let mut l1 = 0.0f64;
-    let mut l2 = 0.0f64;
-    let mut l3 = 0.0f64;
-    let mut r0 = 0.0f64;
-    let mut r1 = 0.0f64;
-    let mut r2 = 0.0f64;
-    let mut r3 = 0.0f64;
+    let mut left = [0.0f64; 8];
+    let mut right = [0.0f64; 8];
 
     let mut i = 0usize;
-    while i + 4 <= SINC_TAPS {
-        let t0 = taps[i];
-        let t1 = taps[i + 1];
-        let t2 = taps[i + 2];
-        let t3 = taps[i + 3];
-        l0 += reach[i][0] * t0;
-        r0 += reach[i][1] * t0;
-        l1 += reach[i + 1][0] * t1;
-        r1 += reach[i + 1][1] * t1;
-        l2 += reach[i + 2][0] * t2;
-        r2 += reach[i + 2][1] * t2;
-        l3 += reach[i + 3][0] * t3;
-        r3 += reach[i + 3][1] * t3;
-        i += 4;
+    while i + 8 <= SINC_TAPS {
+        let r = &reach[i..i + 8];
+        let t = &taps[i..i + 8];
+        let mut lane = 0usize;
+        while lane < 8 {
+            let tv = t[lane];
+            left[lane] += r[lane][0] * tv;
+            right[lane] += r[lane][1] * tv;
+            lane += 1;
+        }
+        i += 8;
     }
-    [(l0 + l2) + (l1 + l3), (r0 + r2) + (r1 + r3)]
+    let l = ((left[0] + left[4]) + (left[2] + left[6]))
+        + ((left[1] + left[5]) + (left[3] + left[7]));
+    let r = ((right[0] + right[4]) + (right[2] + right[6]))
+        + ((right[1] + right[5]) + (right[3] + right[7]));
+    [l, r]
 }
 
 /// Stereo sample-rate converter (e.g. 44.1 kHz <-> 48 kHz or arbitrary rates) using a

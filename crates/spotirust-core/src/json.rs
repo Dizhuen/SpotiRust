@@ -1,8 +1,24 @@
 //! Zero-dependency RFC 8259 recursive-descent JSON parser and serializer.
 
+use std::fmt::Write as _;
+
 use crate::error::{Error, Result};
 
 const MAX_NESTING_DEPTH: usize = 128;
+
+/// 256-byte lookup table marking bytes that terminate the unescaped string fast-path:
+/// control chars (< 0x20), double-quote (0x22), and backslash (0x5C).
+const STRING_STOP: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 0x20 {
+        t[i] = 1;
+        i += 1;
+    }
+    t[b'"' as usize] = 1;
+    t[b'\\' as usize] = 1;
+    t
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonValue {
@@ -79,7 +95,7 @@ impl JsonValue {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             JsonValue::Number(n) if n.is_finite() => {
-                if *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                if *n >= -9223372036854775808.0 && *n < 9223372036854775808.0 {
                     Some(*n as i64)
                 } else {
                     None
@@ -93,7 +109,7 @@ impl JsonValue {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             JsonValue::Number(n) if n.is_finite() && *n >= 0.0 => {
-                if *n <= (u64::MAX as f64) {
+                if *n < 18446744073709551616.0 {
                     Some(*n as u64)
                 } else {
                     None
@@ -119,7 +135,7 @@ impl JsonValue {
     }
 
     pub fn to_json_string(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(64);
         self.write_to(&mut out);
         out
     }
@@ -137,9 +153,9 @@ impl JsonValue {
                     && *n <= (i64::MAX as f64)
                     && (*n as i64) as f64 == *n
                 {
-                    out.push_str(&(*n as i64).to_string());
+                    let _ = write!(out, "{}", *n as i64);
                 } else {
-                    out.push_str(&n.to_string());
+                    let _ = write!(out, "{}", n);
                 }
             }
             JsonValue::String(s) => {
@@ -182,21 +198,39 @@ pub fn escape_json_str(s: &str) -> String {
     out
 }
 
-fn write_escaped_into(s: &str, out: &mut String) {
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+/// Appends JSON-escaped `s` into `out` using a fast byte-slice scan (bulk-copies unescaped runs).
+#[inline]
+pub fn write_escaped_into(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if i > start {
+                out.push_str(&s[start..i]);
             }
-            c => out.push(c),
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                0x08 => out.push_str("\\b"),
+                0x0C => out.push_str("\\f"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                c => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+            }
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
         }
+    }
+    if start < len {
+        out.push_str(&s[start..len]);
     }
 }
 
@@ -204,26 +238,37 @@ struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    arr_stack: Vec<JsonValue>,
+    obj_stack: Vec<(String, JsonValue)>,
 }
 
 impl<'a> Parser<'a> {
+    #[inline]
     fn new(src: &'a str) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            arr_stack: Vec::new(),
+            obj_stack: Vec::new(),
         }
     }
 
+    #[inline(always)]
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() {
-            match self.bytes[self.pos] {
-                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut i = self.pos;
+        while i < len && bytes[i] <= b' ' {
+            match bytes[i] {
+                b' ' | b'\t' | b'\r' | b'\n' => i += 1,
                 _ => break,
             }
         }
+        self.pos = i;
     }
 
+    #[inline(always)]
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
@@ -249,6 +294,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline]
     fn parse_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue> {
         if self.bytes[self.pos..].starts_with(lit) {
             self.pos += lit.len();
@@ -262,55 +308,102 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_number(&mut self) -> Result<JsonValue> {
+        let bytes = self.bytes;
+        let len = bytes.len();
         let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
+        let mut i = start;
+        let mut neg = false;
+
+        if i < len && bytes[i] == b'-' {
+            neg = true;
+            i += 1;
         }
-        match self.peek() {
-            Some(b'0') => {
-                self.pos += 1;
-            }
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
+
+        let mut int_val: u64 = 0;
+        let mut digits: usize;
+        if i < len {
+            match bytes[i] {
+                b'0' => {
+                    i += 1;
+                    digits = 1;
+                }
+                b @ b'1'..=b'9' => {
+                    int_val = (b - b'0') as u64;
+                    digits = 1;
+                    i += 1;
+                    while i < len {
+                        let d = bytes[i];
+                        if d.is_ascii_digit() {
+                            if digits < 15 {
+                                int_val = int_val * 10 + (d - b'0') as u64;
+                            }
+                            digits += 1;
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    return Err(Error::Decode(format!(
+                        "JSON invalid number at {}",
+                        start
+                    )));
                 }
             }
-            _ => {
-                return Err(Error::Decode(format!(
-                    "JSON invalid number at {}",
-                    start
-                )));
-            }
+        } else {
+            return Err(Error::Decode(format!(
+                "JSON invalid number at {}",
+                start
+            )));
         }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+
+        let mut is_float = false;
+        if i < len && bytes[i] == b'.' {
+            is_float = true;
+            i += 1;
+            if i >= len || !bytes[i].is_ascii_digit() {
                 return Err(Error::Decode(format!(
                     "JSON invalid fraction at {}",
-                    self.pos
+                    i
                 )));
             }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
             }
         }
-        if matches!(self.peek(), Some(b'e') | Some(b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+') | Some(b'-')) {
-                self.pos += 1;
+        if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+            is_float = true;
+            i += 1;
+            if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
+                i += 1;
             }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+            if i >= len || !bytes[i].is_ascii_digit() {
                 return Err(Error::Decode(format!(
                     "JSON invalid exponent at {}",
-                    self.pos
+                    i
                 )));
             }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
             }
         }
-        let num = self.src[start..self.pos]
+
+        self.pos = i;
+
+        // Fast path: exact integer within f64's 53-bit significand (<= 15 decimal digits)
+        if !is_float && digits <= 15 {
+            let num = if neg {
+                -(int_val as f64)
+            } else {
+                int_val as f64
+            };
+            return Ok(JsonValue::Number(num));
+        }
+
+        let num = self.src[start..i]
             .parse::<f64>()
             .map_err(|_| Error::Decode(format!("JSON invalid number at {}", start)))?;
         if !num.is_finite() {
@@ -322,25 +415,64 @@ impl<'a> Parser<'a> {
         Ok(JsonValue::Number(num))
     }
 
+    #[inline]
     fn parse_string(&mut self) -> Result<String> {
-        if self.peek() != Some(b'"') {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        if self.pos >= len || bytes[self.pos] != b'"' {
             return Err(Error::Decode(format!(
                 "JSON expected '\"' at {}",
                 self.pos
             )));
         }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
+        let start = self.pos + 1;
+        let mut i = start;
+
+        // Fast path: scan raw bytes for closing quote, backslash, or unescaped control char.
+        // Because `self.src` is already valid UTF-8, multi-byte UTF-8 bytes are all >= 0x80
+        // and never collide with `"` (0x22), `\` (0x5C), or control chars (< 0x20).
+        while i < len && STRING_STOP[bytes[i] as usize] == 0 {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'"' {
+            self.pos = i + 1;
+            return Ok(self.src[start..i].to_owned());
+        }
+
+        if i >= len {
+            return Err(Error::Decode("JSON unterminated string".into()));
+        }
+        if bytes[i] < 0x20 {
+            return Err(Error::Decode(format!(
+                "JSON unescaped control char at {}",
+                i
+            )));
+        }
+
+        // Slow path: string contains at least one backslash escape.
+        self.pos = i;
+        self.parse_string_escaped(start, i)
+    }
+
+    #[cold]
+    fn parse_string_escaped(&mut self, start: usize, first_escape: usize) -> Result<String> {
+        let mut out = String::with_capacity((first_escape - start) + 16);
+        if first_escape > start {
+            out.push_str(&self.src[start..first_escape]);
+        }
+
+        let bytes = self.bytes;
+        let len = bytes.len();
+
+        while self.pos < len {
+            let b = bytes[self.pos];
             if b == b'"' {
                 self.pos += 1;
                 return Ok(out);
             }
             if b == b'\\' {
                 self.pos += 1;
-                let esc = *self
-                    .bytes
+                let esc = *bytes
                     .get(self.pos)
                     .ok_or_else(|| Error::Decode("JSON EOF in escape".into()))?;
                 self.pos += 1;
@@ -357,13 +489,14 @@ impl<'a> Parser<'a> {
                         let code = self.parse_hex4()?;
                         if (0xD800..=0xDBFF).contains(&code) {
                             // High surrogate — expect low surrogate \uDC00..\uDFFF
-                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                            if bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
                                 let saved = self.pos;
                                 self.pos += 2;
                                 let low = self.parse_hex4()?;
                                 if (0xDC00..=0xDFFF).contains(&low) {
                                     let cp = 0x10000
-                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                        + (((code as u32 - 0xD800) << 10)
+                                            | (low as u32 - 0xDC00));
                                     if let Some(ch) = char::from_u32(cp) {
                                         out.push(ch);
                                     } else {
@@ -397,12 +530,18 @@ impl<'a> Parser<'a> {
                     self.pos
                 )));
             } else {
-                let ch = self.src[self.pos..]
-                    .chars()
-                    .next()
-                    .ok_or_else(|| Error::Decode("JSON invalid UTF-8".into()))?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                // Bulk-copy literal run up to the next quote, backslash, or control char
+                let run_start = self.pos;
+                let mut i = run_start + 1;
+                while i < len {
+                    let nb = bytes[i];
+                    if nb == b'"' || nb == b'\\' || nb < 0x20 {
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&self.src[run_start..i]);
+                self.pos = i;
             }
         }
         Err(Error::Decode("JSON unterminated string".into()))
@@ -434,19 +573,25 @@ impl<'a> Parser<'a> {
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue> {
         self.pos += 1;
-        let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(JsonValue::Array(items));
+            return Ok(JsonValue::Array(Vec::new()));
         }
+        let base = self.arr_stack.len();
         loop {
-            items.push(self.parse_value(depth)?);
+            let item = self.parse_value(depth)?;
+            self.arr_stack.push(item);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
+                    let items = if depth == 1 {
+                        std::mem::take(&mut self.arr_stack)
+                    } else {
+                        self.arr_stack.split_off(base)
+                    };
                     return Ok(JsonValue::Array(items));
                 }
                 _ => {
@@ -461,12 +606,12 @@ impl<'a> Parser<'a> {
 
     fn parse_object(&mut self, depth: usize) -> Result<JsonValue> {
         self.pos += 1;
-        let mut pairs = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(JsonValue::Object(pairs));
+            return Ok(JsonValue::Object(Vec::new()));
         }
+        let base = self.obj_stack.len();
         loop {
             self.skip_ws();
             let key = self.parse_string()?;
@@ -479,12 +624,17 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value(depth)?;
-            pairs.push((key, val));
+            self.obj_stack.push((key, val));
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
+                    let pairs = if depth == 1 {
+                        std::mem::take(&mut self.obj_stack)
+                    } else {
+                        self.obj_stack.split_off(base)
+                    };
                     return Ok(JsonValue::Object(pairs));
                 }
                 _ => {
@@ -569,5 +719,16 @@ mod tests {
         // Multi-byte UTF-8 inside \uXXXX must return Err without panicking on char boundary
         assert!(JsonValue::parse("\"\\uПривет\"").is_err());
         assert!(JsonValue::parse("\"\\u00Привет\"").is_err());
+    }
+
+    #[test]
+    fn test_as_i64_and_as_u64_exact_bounds() {
+        // 2^63 must return None for as_i64(); -2^63 is exact i64::MIN
+        assert_eq!(JsonValue::Number(9223372036854775808.0).as_i64(), None);
+        assert_eq!(JsonValue::Number(-9223372036854775808.0).as_i64(), Some(i64::MIN));
+        // 2^64 must return None for as_u64()
+        assert_eq!(JsonValue::Number(18446744073709551616.0).as_u64(), None);
+        assert_eq!(JsonValue::Number(0.0).as_u64(), Some(0));
+        assert_eq!(JsonValue::Number(-1.0).as_u64(), None);
     }
 }

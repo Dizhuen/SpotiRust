@@ -52,8 +52,8 @@ pub enum WebOsPipelineKind {
 
 const SDL_INIT_AUDIO: u32 = 0x0000_0010;
 const SDL_AUDIO_S16LSB: u16 = 0x8010;
-/// ~2.0 seconds of 44100 Hz stereo 16-bit PCM (44100 * 2 * 2 * 2 = 352,800 bytes).
-const SDL_MAX_QUEUED_AUDIO_BYTES: u32 = 352_800;
+/// ~500 ms of 44100 Hz stereo 16-bit PCM (44100 * 2 * 2 * 0.5 = 88,200 bytes).
+const SDL_MAX_QUEUED_AUDIO_BYTES: u32 = 88_200;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -694,9 +694,22 @@ impl StarfishFfi {
         None
     }
 
-    fn feed_json(&self, obj: *mut c_void, payload: &str) -> Result<String> {
-        let c_payload =
-            CString::new(payload).map_err(|_| Error::Audio("Invalid Starfish feed JSON".into()))?;
+    fn feed_json_cstr(
+        &self,
+        obj: *mut c_void,
+        c_payload: *const c_char,
+    ) -> Result<StarfishFeedOutcome> {
+        #[inline]
+        fn classify_reply_bytes(bytes: &[u8]) -> StarfishFeedOutcome {
+            if bytes_contain(bytes, b"BufferFull") || bytes_contain(bytes, b"Pending") {
+                StarfishFeedOutcome::BufferFull
+            } else if bytes_contain(bytes, b"Ok") {
+                StarfishFeedOutcome::Ok
+            } else {
+                StarfishFeedOutcome::Rejected(String::from_utf8_lossy(bytes).into_owned())
+            }
+        }
+
         unsafe {
             if let Some(f) = self.feed_modern {
                 let mut out = ModernStdString {
@@ -704,31 +717,31 @@ impl StarfishFfi {
                     len: 0,
                     inline_or_cap: [0; 4],
                 };
-                f(&mut out, obj, c_payload.as_ptr());
-                let text = if !out.ptr.is_null() {
-                    CStr::from_ptr(out.ptr).to_string_lossy().into_owned()
+                f(&mut out, obj, c_payload);
+                let outcome = if !out.ptr.is_null() {
+                    classify_reply_bytes(CStr::from_ptr(out.ptr).to_bytes())
                 } else {
-                    String::new()
+                    StarfishFeedOutcome::Rejected(String::new())
                 };
                 if let Some(d) = self.dtor_str_modern {
                     d(&mut out);
                 }
-                return Ok(text);
+                return Ok(outcome);
             }
             if let Some(f) = self.feed_legacy {
                 let mut out = LegacyStdString {
                     ptr: std::ptr::null(),
                 };
-                f(&mut out, obj, c_payload.as_ptr());
-                let text = if !out.ptr.is_null() {
-                    CStr::from_ptr(out.ptr).to_string_lossy().into_owned()
+                f(&mut out, obj, c_payload);
+                let outcome = if !out.ptr.is_null() {
+                    classify_reply_bytes(CStr::from_ptr(out.ptr).to_bytes())
                 } else {
-                    String::new()
+                    StarfishFeedOutcome::Rejected(String::new())
                 };
                 if let Some(d) = self.dtor_str_legacy {
                     d(&mut out);
                 }
-                return Ok(text);
+                return Ok(outcome);
             }
         }
         Err(Error::Audio("Starfish Feed symbol unavailable".into()))
@@ -745,6 +758,17 @@ impl Drop for StarfishFfi {
             self._lib = std::ptr::null_mut();
         }
     }
+}
+
+#[inline]
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+enum StarfishFeedOutcome {
+    Ok,
+    BufferFull,
+    Rejected(String),
 }
 
 struct StarfishStatus {
@@ -961,22 +985,34 @@ impl StarfishSession {
             return Err(Error::Audio("Starfish pipeline is in error state".into()));
         }
         let pts_ns = (pts_ms as i64).saturating_mul(1_000_000);
-        let body = format!(
-            r#"{{"bufferAddr":"0x{:x}","bufferSize":{},"pts":{},"esData":2}}"#,
-            data.as_ptr() as usize,
-            data.len(),
-            pts_ns
-        );
+        // Zero-allocation stack JSON formatting for the hot Starfish feed path.
+        let mut stack_buf = [0u8; 160];
+        let written = {
+            use std::io::Write;
+            let mut cursor = std::io::Cursor::new(&mut stack_buf[..159]);
+            write!(
+                cursor,
+                r#"{{"bufferAddr":"0x{:x}","bufferSize":{},"pts":{},"esData":2}}"#,
+                data.as_ptr() as usize,
+                data.len(),
+                pts_ns
+            )
+            .map_err(|_| Error::Audio("Starfish feed JSON exceeded stack buffer".into()))?;
+            cursor.position() as usize
+        };
+        stack_buf[written] = 0;
         let obj = self.obj();
-        let reply = self.sf.feed_json(obj, &body)?;
-        if reply.contains("BufferFull") || reply.contains("Pending") {
-            return Ok(0);
+        match self
+            .sf
+            .feed_json_cstr(obj, stack_buf.as_ptr() as *const c_char)?
+        {
+            StarfishFeedOutcome::BufferFull => Ok(0),
+            StarfishFeedOutcome::Ok => Ok(data.len()),
+            StarfishFeedOutcome::Rejected(reply) => {
+                self.status.error.store(-1, Ordering::Release);
+                Err(Error::Audio(format!("Starfish Feed rejected: {}", reply)))
+            }
         }
-        if reply.contains("Ok") {
-            return Ok(data.len());
-        }
-        self.status.error.store(-1, Ordering::Release);
-        Err(Error::Audio(format!("Starfish Feed rejected: {}", reply)))
     }
 
     fn play(&mut self) -> bool {
@@ -1112,6 +1148,7 @@ enum ActivePipeline {
 struct WebOsVolumeRamp {
     current: f32,
     target: f32,
+    step: f32,
     remaining_frames: u32,
     ramp_frames: u32,
     initialized: bool,
@@ -1123,6 +1160,7 @@ impl WebOsVolumeRamp {
         Self {
             current: 1.0,
             target: 1.0,
+            step: 0.0,
             remaining_frames: 0,
             ramp_frames,
             initialized: false,
@@ -1131,13 +1169,28 @@ impl WebOsVolumeRamp {
 
     fn set_sample_rate(&mut self, sample_rate: u32, ramp_ms: u32) {
         self.ramp_frames = ((sample_rate as u64 * ramp_ms as u64) / 1_000).max(1) as u32;
+        if self.remaining_frames > self.ramp_frames {
+            self.remaining_frames = self.ramp_frames;
+            self.step = (self.target - self.current) / (self.remaining_frames as f32);
+        }
     }
 
     fn reset_for_new_stream(&mut self, initial_volume: f32) {
         self.current = initial_volume;
         self.target = initial_volume;
+        self.step = 0.0;
         self.remaining_frames = 0;
         self.initialized = false;
+    }
+
+    #[inline]
+    fn is_unity_steady(&self) -> bool {
+        self.remaining_frames == 0 && (self.current - 1.0).abs() < 1e-6
+    }
+
+    #[inline]
+    fn mark_initialized(&mut self) {
+        self.initialized = true;
     }
 
     fn set_target(&mut self, volume: f32) {
@@ -1149,16 +1202,35 @@ impl WebOsVolumeRamp {
         if !self.initialized {
             self.current = clamped;
             self.target = clamped;
+            self.step = 0.0;
             self.remaining_frames = 0;
         } else if (clamped - self.target).abs() > 1e-6 {
             self.target = clamped;
             self.remaining_frames = self.ramp_frames;
+            self.step = (self.target - self.current) / (self.remaining_frames as f32);
         }
     }
 
     fn apply_s16le(&mut self, pcm: &mut [u8]) {
         self.initialized = true;
-        if self.remaining_frames == 0 && (self.current - 1.0).abs() < 1e-6 {
+        if self.remaining_frames == 0 {
+            if (self.current - 1.0).abs() < 1e-6 {
+                return;
+            }
+            if self.current <= 1e-6 {
+                pcm.fill(0);
+                return;
+            }
+            // Steady-state Q15 fixed-point integer scaling (zero float conversions on ARMv7).
+            let g_q15 = (self.current * 32_768.0).round() as i32;
+            for pair in pcm.chunks_exact_mut(2) {
+                let s = i16::from_le_bytes([pair[0], pair[1]]) as i32;
+                let scaled =
+                    ((s * g_q15 + 16_384) >> 15).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                let b = scaled.to_le_bytes();
+                pair[0] = b[0];
+                pair[1] = b[1];
+            }
             return;
         }
         let mut chunks = pcm.chunks_exact_mut(STEREO_S16LE_FRAME_BYTES);
@@ -1196,10 +1268,11 @@ impl WebOsVolumeRamp {
     fn next_gain(&mut self) -> f32 {
         let gain = self.current;
         if self.remaining_frames > 0 {
-            self.current += (self.target - self.current) / (self.remaining_frames as f32);
+            self.current += self.step;
             self.remaining_frames -= 1;
             if self.remaining_frames == 0 {
                 self.current = self.target;
+                self.step = 0.0;
             }
         }
         gain
@@ -1207,6 +1280,7 @@ impl WebOsVolumeRamp {
 }
 
 /// Scales signed 16-bit little-endian PCM samples in-place by `volume` (`0.0..=1.0`).
+/// Uses unity bypass, zero-fill mute, and Q15 fixed-point integer scaling.
 pub fn scale_pcm_s16le(pcm: &mut [u8], volume: f32) {
     let gain = if volume.is_finite() {
         volume.clamp(0.0, 1.0)
@@ -1216,11 +1290,15 @@ pub fn scale_pcm_s16le(pcm: &mut [u8], volume: f32) {
     if (gain - 1.0).abs() < 1e-6 {
         return;
     }
+    if gain <= 1e-6 {
+        pcm.fill(0);
+        return;
+    }
+    let g_q15 = (gain * 32_768.0).round() as i32;
     for pair in pcm.chunks_exact_mut(2) {
-        let sample = i16::from_le_bytes([pair[0], pair[1]]);
-        let scaled = ((sample as f32) * gain)
-            .round()
-            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let sample = i16::from_le_bytes([pair[0], pair[1]]) as i32;
+        let scaled =
+            ((sample * g_q15 + 16_384) >> 15).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         let bytes = scaled.to_le_bytes();
         pair[0] = bytes[0];
         pair[1] = bytes[1];
@@ -1248,6 +1326,8 @@ pub struct WebOsAudioBackend {
     stalled: bool,
     opening_device: bool,
     pcm_sink_buffer: Vec<u8>,
+    /// Reusable pre-allocated scratch buffer for standalone volume scaling (0 heap allocs/chunk).
+    volume_scratch: Vec<u8>,
 }
 
 impl WebOsAudioBackend {
@@ -1297,6 +1377,7 @@ impl WebOsAudioBackend {
             stalled: false,
             opening_device: false,
             pcm_sink_buffer: Vec::new(),
+            volume_scratch: Vec::with_capacity(16_384),
         }
     }
 
@@ -1451,13 +1532,21 @@ impl WebOsAudioBackend {
             return Err(Error::Audio("NDL audio resource released by webOS".into()));
         }
 
-        let mut owned_buf: Vec<u8>;
-        let data: &[u8] = if apply_volume {
-            owned_buf = pcm.to_vec();
-            self.volume_ramp.apply_s16le(&mut owned_buf);
-            &owned_buf
-        } else {
-            pcm
+        let mut scratch_guard: Option<Vec<u8>> = None;
+        if apply_volume {
+            if self.volume_ramp.is_unity_steady() {
+                self.volume_ramp.mark_initialized();
+            } else {
+                let mut buf = std::mem::take(&mut self.volume_scratch);
+                buf.clear();
+                buf.extend_from_slice(pcm);
+                self.volume_ramp.apply_s16le(&mut buf);
+                scratch_guard = Some(buf);
+            }
+        }
+        let data: &[u8] = match &scratch_guard {
+            Some(buf) => buf.as_slice(),
+            None => pcm,
         };
 
         let pts_ms = self.hw_position_ms as u64;
@@ -1545,6 +1634,10 @@ impl WebOsAudioBackend {
             }
         };
 
+        if let Some(mut buf) = scratch_guard {
+            buf.clear();
+            self.volume_scratch = buf;
+        }
         if accepted > 0 {
             self.advance_position_by_bytes(accepted);
         }

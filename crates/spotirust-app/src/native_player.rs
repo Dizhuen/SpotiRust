@@ -29,7 +29,6 @@ pub enum NativeCmd {
     SetVolume(u8),
     SetShuffle(bool),
     SetRepeat(RepeatMode),
-    UpdateAccessToken(String),
     AuthenticatePlaybackToken(String),
     AuthenticateBlob { username: String, blob: Vec<u8> },
     Shutdown,
@@ -168,7 +167,9 @@ mod imp {
     use librespot_core::{Session, SpotifyUri};
     use librespot_metadata::audio::UniqueFields;
     use librespot_playback::audio_backend::{Sink, SinkError, SinkResult};
-    use librespot_playback::config::{Bitrate, PlayerConfig, VolumeCtrl};
+    use librespot_playback::config::{
+        Bitrate, NormalisationMethod, NormalisationType, PlayerConfig, VolumeCtrl,
+    };
     use librespot_playback::convert::Converter;
     use librespot_playback::decoder::AudioPacket;
     use librespot_playback::mixer::{self, MixerConfig};
@@ -186,11 +187,12 @@ mod imp {
 
     const WEBOS_APP_ID: &str = "com.spotirust.app";
     const SAMPLE_RATE_HZ: u32 = 44_100;
-    const PCM_BACKPRESSURE_SLEEP_MS: u64 = 5;
-    const PCM_BACKPRESSURE_MAX_RETRIES: u32 = 400; // ~2.0s before surfacing a stall error
+    const PCM_BACKPRESSURE_SLEEP_MS: u64 = 10;
+    const PCM_BACKPRESSURE_MAX_RETRIES: u32 = 200; // ~2.0s before surfacing a stall error
     const INITIAL_BACKOFF_SECS: u64 = 1;
     const MAX_BACKOFF_SECS: u64 = 30;
-    const POSITION_UPDATE_MS: u64 = 500;
+    const POSITION_UPDATE_MS: u64 = 1_000;
+    const SINK_SCRATCH_CAPACITY_BYTES: usize = 16_384;
     const DEFAULT_INITIAL_VOLUME_PCT: u8 = 80;
 
     /// Custom `librespot` audio sink routing decoded PCM through `SoftKneeLimiter` +
@@ -217,8 +219,13 @@ mod imp {
                 backend: None,
                 converter: PcmConverter::new(DitherMode::Tpdf),
                 limiter: SoftKneeLimiter::new(SAMPLE_RATE_HZ as f64),
-                pcm_scratch: Vec::with_capacity(8192),
+                pcm_scratch: Vec::with_capacity(SINK_SCRATCH_CAPACITY_BYTES),
             }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn pcm_scratch_capacity(&self) -> usize {
+            self.pcm_scratch.capacity()
         }
 
         fn ensure_backend(&mut self) -> &mut WebOsAudioBackend {
@@ -344,13 +351,14 @@ mod imp {
     }
 
     impl NativePlayerHandle {
-        /// Starts the background 2-thread Tokio runtime and connects to Spotify Connect
+        /// Starts the background single-thread Tokio runtime and connects to Spotify Connect
         /// using the user's OAuth access token.
+        #[allow(dead_code)]
         pub fn start(access_token: String, device_name: String, device_id: String) -> Self {
             Self::start_with_config_dir(access_token, device_name, device_id, None)
         }
 
-        /// Starts the background 2-thread Tokio runtime with an optional `config_dir`
+        /// Starts the background single-thread Tokio runtime with an optional `config_dir`
         /// for loading/saving `librespot_auth.json` cached blob credentials.
         pub fn start_with_config_dir(
             access_token: String,
@@ -367,19 +375,26 @@ mod imp {
             );
             let _ = thread::Builder::new()
                 .name("spotirust-librespot".to_string())
+                // Demand-paged on Linux 3.10 ARMv7 (0 extra RSS) while avoiding
+                // SIGSEGV during glibc getaddrinfo / dlopen(libnss_dns) / rustls.
+                .stack_size(2 * 1024 * 1024)
                 .spawn(move || {
                     let ev_tx_err = ev_tx.clone();
                     let guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        #[allow(deprecated)]
                         let _ = rustls::crypto::ring::default_provider().install_default();
                         tv_log::log_line("NATIVE", "rustls ring CryptoProvider installed");
 
-                        let rt = match tokio::runtime::Builder::new_multi_thread()
-                            .worker_threads(2)
+                        let rt = match tokio::runtime::Builder::new_current_thread()
                             .enable_all()
+                            .max_blocking_threads(4)
                             .build()
                         {
                             Ok(rt) => {
-                                tv_log::log_line("NATIVE", "Tokio runtime started (2 workers)");
+                                tv_log::log_line(
+                                    "NATIVE",
+                                    "Tokio current-thread runtime started (max_blocking=4)",
+                                );
                                 rt
                             }
                             Err(err) => {
@@ -504,8 +519,7 @@ mod imp {
                     }
                     // Wait cleanly for Playback token, blob credentials, or shutdown without spinning.
                     match cmd_rx.recv().await {
-                        Some(NativeCmd::AuthenticatePlaybackToken(tok))
-                        | Some(NativeCmd::UpdateAccessToken(tok)) => {
+                        Some(NativeCmd::AuthenticatePlaybackToken(tok)) => {
                             if !tok.trim().is_empty() {
                                 auth = Some(AuthMethod::AccessToken(tok));
                                 backoff_secs = INITIAL_BACKOFF_SECS;
@@ -585,8 +599,7 @@ mod imp {
                             cmd = cmd_rx.recv() => {
                                 match cmd {
                                     Some(NativeCmd::Shutdown) | None => return,
-                                    Some(NativeCmd::AuthenticatePlaybackToken(new_token))
-                                    | Some(NativeCmd::UpdateAccessToken(new_token)) => {
+                                    Some(NativeCmd::AuthenticatePlaybackToken(new_token)) => {
                                         if !new_token.trim().is_empty() {
                                             auth = Some(AuthMethod::AccessToken(new_token));
                                             backoff_secs = INITIAL_BACKOFF_SECS;
@@ -617,6 +630,22 @@ mod imp {
                     }
                 }
             }
+        }
+    }
+
+    pub(crate) fn build_player_config() -> PlayerConfig {
+        PlayerConfig {
+            bitrate: Bitrate::Bitrate320,
+            gapless: true,
+            normalisation: true,
+            normalisation_type: NormalisationType::Auto,
+            // Avoid double dynamic limiting: WebOsLibrespotSink runs our fast SoftKneeLimiter.
+            normalisation_method: NormalisationMethod::Basic,
+            // WebOsLibrespotSink runs our zero-alloc TPDF PcmConverter directly,
+            // so disabling librespot's unused ditherer avoids redundant setup.
+            ditherer: None,
+            position_update_interval: Some(Duration::from_millis(POSITION_UPDATE_MS)),
+            ..PlayerConfig::default()
         }
     }
 
@@ -674,16 +703,8 @@ mod imp {
             }
         };
 
-        let player_config = PlayerConfig {
-            bitrate: Bitrate::Bitrate320,
-            gapless: true,
-            normalisation: true,
-            position_update_interval: Some(Duration::from_millis(POSITION_UPDATE_MS)),
-            ..PlayerConfig::default()
-        };
-
         let player = Player::new(
-            player_config,
+            build_player_config(),
             session.clone(),
             mixer.get_soft_volume(),
             || Box::new(WebOsLibrespotSink::new(WEBOS_APP_ID)),
@@ -756,15 +777,7 @@ mod imp {
                                 cache.clone(),
                             );
                             let retry_player = Player::new(
-                                PlayerConfig {
-                                    bitrate: Bitrate::Bitrate320,
-                                    gapless: true,
-                                    normalisation: true,
-                                    position_update_interval: Some(Duration::from_millis(
-                                        POSITION_UPDATE_MS,
-                                    )),
-                                    ..PlayerConfig::default()
-                                },
+                                build_player_config(),
                                 retry_session.clone(),
                                 mixer.get_soft_volume(),
                                 || Box::new(WebOsLibrespotSink::new(WEBOS_APP_ID)),
@@ -883,8 +896,7 @@ mod imp {
                             let _ = ev_tx.send(NativeEvent::Disconnected("Shutdown".to_string()));
                             return SessionExit::Shutdown;
                         }
-                        Some(NativeCmd::AuthenticatePlaybackToken(new_token))
-                        | Some(NativeCmd::UpdateAccessToken(new_token)) => {
+                        Some(NativeCmd::AuthenticatePlaybackToken(new_token)) => {
                             tv_log::log_line(
                                 "NATIVE",
                                 "Updating playback token; reconnecting Spirc",
@@ -1047,8 +1059,7 @@ mod imp {
                     }
                 }
             }
-            NativeCmd::UpdateAccessToken(_)
-            | NativeCmd::AuthenticatePlaybackToken(_)
+            NativeCmd::AuthenticatePlaybackToken(_)
             | NativeCmd::AuthenticateBlob { .. }
             | NativeCmd::Shutdown => Ok(()),
         };
@@ -1284,6 +1295,29 @@ mod tests {
             .expect("samples write should succeed");
         sink.write(AudioPacket::Raw(vec![0u8; 64]), &mut converter)
             .expect("raw write should succeed");
+
+        // Verify repeated 2048-frame packets do not reallocate pcm_scratch (16 KiB pre-alloc)
+        let initial_cap = sink.pcm_scratch_capacity();
+        assert!(initial_cap >= 16_384);
+        let packet_samples = vec![0.35_f64; 4096];
+        for _ in 0..20 {
+            sink.write(AudioPacket::Samples(packet_samples.clone()), &mut converter)
+                .expect("2048-frame samples write should succeed");
+        }
+        assert_eq!(sink.pcm_scratch_capacity(), initial_cap);
         sink.stop().expect("sink stop should succeed");
+
+        let cfg = imp::build_player_config();
+        assert!(cfg.gapless);
+        assert!(cfg.normalisation);
+        assert_eq!(
+            cfg.normalisation_method,
+            librespot_playback::config::NormalisationMethod::Basic
+        );
+        assert!(cfg.ditherer.is_none());
+        assert_eq!(
+            cfg.position_update_interval,
+            Some(std::time::Duration::from_millis(1_000))
+        );
     }
 }

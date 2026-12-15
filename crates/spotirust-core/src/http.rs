@@ -1,5 +1,6 @@
 //! Zero-dependency HTTP client with dynamic `libcurl.so.4` FFI, keep-alive handle pool
-//! (capped at 8 handles), concurrency limiter (`max_in_flight = 6`), low-speed stall detection,
+//! (capped at 12 handles) with shared `CURLSH` DNS/TLS session cache, concurrency limiter
+//! (`max_in_flight = 12`), low-speed stall detection, `Content-Length` pre-allocation,
 //! hard response byte/header caps, safe redirect policy, and mockable transport trait.
 
 use crate::error::{Error, Result};
@@ -198,6 +199,14 @@ impl WriteState {
         }
     }
 
+    fn reserve_hint(&mut self, content_length: usize) {
+        if self.buf.is_empty() && content_length > 0 && content_length <= self.max_bytes {
+            // Cap upfront pre-allocation at 256 KiB so untrusted Content-Length headers
+            // cannot trigger a large allocation before body bytes actually arrive.
+            self.buf.reserve(content_length.min(256 * 1024));
+        }
+    }
+
     fn push_chunk(&mut self, chunk: &[u8]) -> bool {
         match self.buf.len().checked_add(chunk.len()) {
             Some(new_len) if new_len <= self.max_bytes => {
@@ -229,34 +238,58 @@ impl HttpResponse {
     }
 
     pub fn retry_after_secs(&self) -> Option<u64> {
-        let raw = self.header_ci("Retry-After")?.trim();
-        if raw.is_empty() {
-            return None;
-        }
-        if let Ok(secs) = raw.parse::<u64>() {
-            return Some(secs);
-        }
-        if let Ok(f) = raw.parse::<f64>() {
-            if f.is_finite() && f >= 0.0 {
-                return Some(f.ceil() as u64);
+        if let Some(raw) = self.header_ci("Retry-After").map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(secs) = raw.parse::<u64>() {
+                return Some(secs);
             }
-            return None;
+            if let Ok(f) = raw.parse::<f64>() {
+                if f.is_finite() && f >= 0.0 {
+                    return Some(f.ceil() as u64);
+                }
+                return None;
+            }
+            let target_epoch = parse_http_date_epoch(raw)?;
+            let now_epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            return Some(target_epoch.saturating_sub(now_epoch));
         }
-        let target_epoch = parse_http_date_epoch(raw)?;
-        let now_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        Some(target_epoch.saturating_sub(now_epoch))
+        // Fallback adapted from librespot: Fastly CDN (`*.scdn.co`) rate-limit reset epoch
+        if let Some(raw) = self
+            .header_ci("Fastly-RateLimit-Reset")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(target) = raw.parse::<u64>() {
+                let now_epoch = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                // Handle both epoch seconds and epoch milliseconds
+                let target_secs = if target > 10_000_000_000 {
+                    target / 1000
+                } else {
+                    target
+                };
+                return Some(target_secs.saturating_sub(now_epoch));
+            }
+        }
+        None
+    }
+
+    /// Zero-copy UTF-8 view of the response body.
+    pub fn as_str(&self) -> Result<&str> {
+        std::str::from_utf8(&self.body).map_err(|e| Error::Decode(e.to_string()))
     }
 
     pub fn text(&self) -> Result<String> {
-        String::from_utf8(self.body.clone()).map_err(|e| Error::Decode(e.to_string()))
+        self.as_str().map(String::from)
     }
 
     pub fn json(&self) -> Result<JsonValue> {
-        let s = self.text()?;
-        JsonValue::parse(&s)
+        let s = self.as_str()?;
+        JsonValue::parse(s)
     }
 }
 
@@ -313,10 +346,10 @@ pub trait HttpTransport: Send + Sync {
     fn execute(&self, req: &HttpRequest) -> Result<HttpResponse>;
 }
 
-/// RFC 3986 percent-encoding for URL query keys/values and path segments.
-pub fn url_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+/// Appends RFC 3986 percent-encoded `input` directly into `out` without intermediate allocations.
+pub fn url_encode_into(input: &str, out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.reserve(input.len());
     for b in input.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -329,19 +362,26 @@ pub fn url_encode(input: &str) -> String {
             }
         }
     }
+}
+
+/// RFC 3986 percent-encoding for URL query keys/values and path segments.
+pub fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    url_encode_into(input, &mut out);
     out
 }
 
 /// Encodes `(key, value)` pairs into an `a=1&b=2` query string.
 pub fn build_query(params: &[(&str, &str)]) -> String {
-    let mut out = String::new();
+    let cap: usize = params.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+    let mut out = String::with_capacity(cap);
     for (i, (k, v)) in params.iter().enumerate() {
         if i > 0 {
             out.push('&');
         }
-        out.push_str(&url_encode(k));
+        url_encode_into(k, &mut out);
         out.push('=');
-        out.push_str(&url_encode(v));
+        url_encode_into(v, &mut out);
     }
     out
 }
@@ -370,14 +410,15 @@ impl QueryBuilder {
     }
 
     pub fn finish(&self) -> String {
-        let mut out = String::new();
+        let cap: usize = self.pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+        let mut out = String::with_capacity(cap);
         for (i, (k, v)) in self.pairs.iter().enumerate() {
             if i > 0 {
                 out.push('&');
             }
-            out.push_str(&url_encode(k));
+            url_encode_into(k, &mut out);
             out.push('=');
-            out.push_str(&url_encode(v));
+            url_encode_into(v, &mut out);
         }
         out
     }
@@ -499,6 +540,81 @@ impl HttpTransport for MockHttpClient {
 struct PooledHandle(*mut c_void);
 unsafe impl Send for PooledHandle {}
 
+/// Pure-`std` ABI-independent mutex slot for `libcurl` `CURLSH` lock/unlock callbacks.
+struct RawShareLock {
+    locked: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl RawShareLock {
+    fn new() -> Self {
+        Self {
+            locked: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) {
+        let mut guard = self.locked.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard {
+            guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        *guard = true;
+    }
+
+    fn unlock(&self) {
+        let mut guard = self.locked.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = false;
+        self.cvar.notify_one();
+    }
+}
+
+struct ShareLockTable {
+    locks: [RawShareLock; 8],
+}
+
+impl ShareLockTable {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            locks: [
+                RawShareLock::new(),
+                RawShareLock::new(),
+                RawShareLock::new(),
+                RawShareLock::new(),
+                RawShareLock::new(),
+                RawShareLock::new(),
+                RawShareLock::new(),
+                RawShareLock::new(),
+            ],
+        })
+    }
+}
+
+unsafe extern "C" fn curl_share_lock_cb(
+    _handle: *mut c_void,
+    data: c_int,
+    _access: c_int,
+    userptr: *mut c_void,
+) {
+    if !userptr.is_null() {
+        let table = &*(userptr as *const ShareLockTable);
+        let idx = (data as usize) % table.locks.len();
+        table.locks[idx].lock();
+    }
+}
+
+unsafe extern "C" fn curl_share_unlock_cb(
+    _handle: *mut c_void,
+    data: c_int,
+    userptr: *mut c_void,
+) {
+    if !userptr.is_null() {
+        let table = &*(userptr as *const ShareLockTable);
+        let idx = (data as usize) % table.locks.len();
+        table.locks[idx].unlock();
+    }
+}
+
 /// Production HTTP client backed by dynamically loaded `libcurl.so.4`.
 pub struct HttpClient {
     _lib: *mut c_void,
@@ -510,6 +626,9 @@ pub struct HttpClient {
     easy_getinfo: unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int,
     slist_append: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
     slist_free_all: unsafe extern "C" fn(*mut c_void),
+    share_handle: *mut c_void,
+    share_cleanup: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    _share_locks: Option<Box<ShareLockTable>>,
     pool: Mutex<Vec<PooledHandle>>,
     limiter: ConcurrencyLimiter,
     ca_bundle: Option<CString>,
@@ -522,6 +641,14 @@ unsafe impl Sync for HttpClient {}
 extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+/// Unified transfer buffer passed via a single `*mut TransferState` to both
+/// `CURLOPT_WRITEDATA` and `CURLOPT_HEADERDATA` so libcurl's sequential callbacks
+/// never construct aliased `&mut` references.
+struct TransferState {
+    write: WriteState,
+    headers: Vec<(String, String)>,
 }
 
 unsafe extern "C" fn curl_write_cb(
@@ -537,9 +664,9 @@ unsafe extern "C" fn curl_write_cb(
     if ptr.is_null() || userdata.is_null() {
         return 0;
     }
-    let state = &mut *(userdata as *mut WriteState);
+    let state = &mut *(userdata as *mut TransferState);
     let chunk = std::slice::from_raw_parts(ptr, total);
-    if state.push_chunk(chunk) {
+    if state.write.push_chunk(chunk) {
         total
     } else {
         0
@@ -582,9 +709,19 @@ unsafe extern "C" fn curl_header_cb(
     if ptr.is_null() || userdata.is_null() {
         return 0;
     }
-    let headers = &mut *(userdata as *mut Vec<(String, String)>);
+    let state = &mut *(userdata as *mut TransferState);
     let raw = std::slice::from_raw_parts(ptr, total);
-    push_header_line(headers, raw);
+    let prev_len = state.headers.len();
+    push_header_line(&mut state.headers, raw);
+    if state.headers.len() > prev_len {
+        if let Some((k, v)) = state.headers.last() {
+            if k.eq_ignore_ascii_case("Content-Length") {
+                if let Ok(cl) = v.parse::<usize>() {
+                    state.write.reserve_hint(cl);
+                }
+            }
+        }
+    }
     total
 }
 
@@ -657,6 +794,37 @@ impl HttpClient {
                     unsafe extern "C" fn(*mut c_void),
                 >(reset_ptr))
             };
+            let share_init_ptr = dlsym(handle, b"curl_share_init\0".as_ptr() as *const c_char);
+            let share_setopt_ptr = dlsym(handle, b"curl_share_setopt\0".as_ptr() as *const c_char);
+            let share_cleanup_ptr = dlsym(handle, b"curl_share_cleanup\0".as_ptr() as *const c_char);
+            let (share_handle, share_cleanup, share_locks) = if !share_init_ptr.is_null()
+                && !share_setopt_ptr.is_null()
+                && !share_cleanup_ptr.is_null()
+            {
+                let share_init: unsafe extern "C" fn() -> *mut c_void =
+                    std::mem::transmute(share_init_ptr);
+                let share_setopt: unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int =
+                    std::mem::transmute(share_setopt_ptr);
+                let share_cleanup_fn: unsafe extern "C" fn(*mut c_void) -> c_int =
+                    std::mem::transmute(share_cleanup_ptr);
+                let sh = share_init();
+                if !sh.is_null() {
+                    let locks = ShareLockTable::new();
+                    let locks_ptr = (&*locks as *const ShareLockTable) as *mut c_void;
+                    // CURLSHOPT_LOCKFUNC = 3, CURLSHOPT_UNLOCKFUNC = 4, CURLSHOPT_USERDATA = 5
+                    // CURLSHOPT_SHARE = 1; CURL_LOCK_DATA_DNS = 3, CURL_LOCK_DATA_SSL_SESSION = 4
+                    let _ = share_setopt(sh, 3, curl_share_lock_cb as *const c_void);
+                    let _ = share_setopt(sh, 4, curl_share_unlock_cb as *const c_void);
+                    let _ = share_setopt(sh, 5, locks_ptr as *const c_void);
+                    let _ = share_setopt(sh, 1, 3 as c_int); // CURL_LOCK_DATA_DNS
+                    let _ = share_setopt(sh, 1, 4 as c_int); // CURL_LOCK_DATA_SSL_SESSION
+                    (sh, Some(share_cleanup_fn), Some(locks))
+                } else {
+                    (std::ptr::null_mut(), None, None)
+                }
+            } else {
+                (std::ptr::null_mut(), None, None)
+            };
             Ok(Self {
                 _lib: handle,
                 easy_init: load_sym!("curl_easy_init", unsafe extern "C" fn() -> *mut c_void),
@@ -682,6 +850,9 @@ impl HttpClient {
                     "curl_slist_free_all",
                     unsafe extern "C" fn(*mut c_void)
                 ),
+                share_handle,
+                share_cleanup,
+                _share_locks: share_locks,
                 pool: Mutex::new(Vec::with_capacity(MAX_POOL_HANDLES)),
                 limiter: ConcurrencyLimiter::new(MAX_IN_FLIGHT),
                 ca_bundle: find_ca_bundle(),
@@ -696,14 +867,18 @@ impl HttpClient {
         ))
     }
 
+    /// Returns the number of warm `CURL*` handles currently idle in the pool.
+    pub fn pooled_handles(&self) -> usize {
+        self.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     fn acquire_handle(&self) -> Result<*mut c_void> {
-        if let Ok(mut guard) = self.pool.lock() {
+        {
+            let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(h) = guard.pop() {
-                if let Some(reset) = self.easy_reset {
-                    unsafe {
-                        reset(h.0);
-                    }
-                }
                 return Ok(h.0);
             }
         }
@@ -716,12 +891,15 @@ impl HttpClient {
     }
 
     fn release_handle(&self, h: *mut c_void) {
-        if self.easy_reset.is_some() {
-            if let Ok(mut guard) = self.pool.lock() {
-                if guard.len() < MAX_POOL_HANDLES {
-                    guard.push(PooledHandle(h));
-                    return;
-                }
+        if let Some(reset) = self.easy_reset {
+            // Reset outside the pool mutex so concurrent threads never block on libcurl cleanup.
+            unsafe {
+                reset(h);
+            }
+            let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() < MAX_POOL_HANDLES {
+                guard.push(PooledHandle(h));
+                return;
             }
         }
         unsafe {
@@ -803,8 +981,12 @@ impl HttpClient {
             const PUT_CSTR: &[u8] = b"PUT\0";
             const DELETE_CSTR: &[u8] = b"DELETE\0";
             const CL_ZERO_CSTR: &[u8] = b"Content-Length: 0\0";
+            const EXPECT_EMPTY_CSTR: &[u8] = b"Expect:\0";
             let empty_body: [u8; 0] = [];
 
+            if !self.share_handle.is_null() {
+                (self.easy_setopt)(curl, 10100, self.share_handle as *const c_void); // CURLOPT_SHARE
+            }
             (self.easy_setopt)(curl, 10002, c_url.as_ptr() as *const c_void); // CURLOPT_URL
             if !has_custom_ua {
                 (self.easy_setopt)(curl, 10018, DEFAULT_UA.as_ptr() as *const c_void); // CURLOPT_USERAGENT
@@ -817,9 +999,13 @@ impl HttpClient {
             (self.easy_setopt)(curl, 10102, EMPTY_CSTR.as_ptr() as *const c_void); // CURLOPT_ACCEPT_ENCODING
             (self.easy_setopt)(curl, 99, 1 as c_long); // CURLOPT_NOSIGNAL
             (self.easy_setopt)(curl, 75, 0 as c_long); // CURLOPT_FORBID_REUSE = 0 (keep-alive)
+            (self.easy_setopt)(curl, 71, 4 as c_long); // CURLOPT_MAXCONNECTS = 4 (bounded RSS)
             (self.easy_setopt)(curl, 84, 4 as c_long); // CURLOPT_HTTP_VERSION = CURL_HTTP_VERSION_2TLS
             (self.easy_setopt)(curl, 92, 300 as c_long); // CURLOPT_DNS_CACHE_TIMEOUT = 300s
-            (self.easy_setopt)(curl, 213, 1 as c_long); // CURLOPT_TCP_KEEPALIVE
+            (self.easy_setopt)(curl, 121, 1 as c_long); // CURLOPT_TCP_NODELAY = 1
+            (self.easy_setopt)(curl, 213, 1 as c_long); // CURLOPT_TCP_KEEPALIVE = 1
+            (self.easy_setopt)(curl, 214, 30 as c_long); // CURLOPT_TCP_KEEPIDLE = 30s
+            (self.easy_setopt)(curl, 215, 15 as c_long); // CURLOPT_TCP_KEEPINTVL = 15s
             (self.easy_setopt)(curl, 19, DEFAULT_LOW_SPEED_LIMIT_BPS as c_long); // CURLOPT_LOW_SPEED_LIMIT
             (self.easy_setopt)(curl, 20, DEFAULT_LOW_SPEED_TIME_SECS as c_long); // CURLOPT_LOW_SPEED_TIME
             if let Some(ref ca) = self.ca_bundle {
@@ -871,6 +1057,11 @@ impl HttpClient {
                         Some(body) if !body.is_empty() => {
                             (self.easy_setopt)(curl, 10015, body.as_ptr() as *const c_void);
                             (self.easy_setopt)(curl, 60, body.len() as c_long);
+                            // Suppress `Expect: 100-continue` 1000ms stall on libcurl 7.x (webOS 3.5)
+                            if let Err(e) = self.append_header_raw(&mut slist, EXPECT_EMPTY_CSTR.as_ptr() as *const c_char) {
+                                self.release_handle(curl);
+                                return Err(e);
+                            }
                         }
                         _ => {
                             (self.easy_setopt)(
@@ -894,6 +1085,10 @@ impl HttpClient {
                         Some(body) if !body.is_empty() => {
                             (self.easy_setopt)(curl, 10015, body.as_ptr() as *const c_void);
                             (self.easy_setopt)(curl, 60, body.len() as c_long);
+                            if let Err(e) = self.append_header_raw(&mut slist, EXPECT_EMPTY_CSTR.as_ptr() as *const c_char) {
+                                self.release_handle(curl);
+                                return Err(e);
+                            }
                         }
                         _ => {
                             (self.easy_setopt)(
@@ -913,9 +1108,26 @@ impl HttpClient {
                 }
                 HttpMethod::Delete => {
                     (self.easy_setopt)(curl, 10036, DELETE_CSTR.as_ptr() as *const c_void); // CURLOPT_CUSTOMREQUEST
-                    if let Some(body) = &req.body {
-                        (self.easy_setopt)(curl, 10015, body.as_ptr() as *const c_void);
-                        (self.easy_setopt)(curl, 60, body.len() as c_long);
+                    match &req.body {
+                        Some(body) if !body.is_empty() => {
+                            (self.easy_setopt)(curl, 10015, body.as_ptr() as *const c_void);
+                            (self.easy_setopt)(curl, 60, body.len() as c_long);
+                            if let Err(e) = self.append_header_raw(
+                                &mut slist,
+                                EXPECT_EMPTY_CSTR.as_ptr() as *const c_char,
+                            ) {
+                                self.release_handle(curl);
+                                return Err(e);
+                            }
+                        }
+                        _ => {
+                            if !has_content_len {
+                                if let Err(e) = self.append_header_raw(&mut slist, CL_ZERO_CSTR.as_ptr() as *const c_char) {
+                                    self.release_handle(curl);
+                                    return Err(e);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -924,20 +1136,15 @@ impl HttpClient {
                 (self.easy_setopt)(curl, 10023, slist as *const c_void); // CURLOPT_HTTPHEADER
             }
 
-            let mut write_state = WriteState::new(req.max_response_bytes);
-            let mut response_headers: Vec<(String, String)> = Vec::new();
+            let mut transfer = TransferState {
+                write: WriteState::new(req.max_response_bytes),
+                headers: Vec::with_capacity(16),
+            };
+            let transfer_ptr = (&mut transfer as *mut TransferState) as *const c_void;
             (self.easy_setopt)(curl, 20011, curl_write_cb as *const c_void); // CURLOPT_WRITEFUNCTION
-            (self.easy_setopt)(
-                curl,
-                10001,
-                (&mut write_state as *mut WriteState) as *const c_void,
-            ); // CURLOPT_WRITEDATA
+            (self.easy_setopt)(curl, 10001, transfer_ptr); // CURLOPT_WRITEDATA
             (self.easy_setopt)(curl, 20079, curl_header_cb as *const c_void); // CURLOPT_HEADERFUNCTION
-            (self.easy_setopt)(
-                curl,
-                10029,
-                (&mut response_headers as *mut Vec<(String, String)>) as *const c_void,
-            ); // CURLOPT_HEADERDATA
+            (self.easy_setopt)(curl, 10029, transfer_ptr); // CURLOPT_HEADERDATA
 
             let code = (self.easy_perform)(curl);
             let mut status: c_long = 0;
@@ -945,7 +1152,7 @@ impl HttpClient {
             if !slist.is_null() {
                 (self.slist_free_all)(slist);
             }
-            if write_state.exceeded {
+            if transfer.write.exceeded {
                 (self.easy_cleanup)(curl);
                 return Err(Error::Network(
                     "response exceeded max_response_bytes".into(),
@@ -955,8 +1162,8 @@ impl HttpClient {
                 self.release_handle(curl);
                 Ok(HttpResponse {
                     status: status as u16,
-                    headers: response_headers,
-                    body: write_state.buf,
+                    headers: transfer.headers,
+                    body: transfer.write.buf,
                 })
             } else {
                 (self.easy_cleanup)(curl);
@@ -974,12 +1181,21 @@ impl HttpTransport for HttpClient {
 
 impl Drop for HttpClient {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.pool.lock() {
+        {
+            let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             for h in guard.drain(..) {
                 unsafe {
                     (self.easy_cleanup)(h.0);
                 }
             }
+        }
+        if !self.share_handle.is_null() {
+            if let Some(cleanup) = self.share_cleanup {
+                unsafe {
+                    let _ = cleanup(self.share_handle);
+                }
+            }
+            self.share_handle = std::ptr::null_mut();
         }
     }
 }
@@ -1133,5 +1349,76 @@ mod tests {
         assert_eq!(limiter.current_in_flight(), 1);
         drop(g2);
         assert_eq!(limiter.current_in_flight(), 0);
+    }
+
+    #[test]
+    fn test_loopback_keepalive_pool_reuse_and_accept_encoding() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::Duration;
+
+        let client = match HttpClient::new() {
+            Ok(c) => c,
+            Err(_) => return, // Skip gracefully if libcurl.so.4 is unavailable
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let enc_headers = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let enc_srv = Arc::clone(&enc_headers);
+
+        let srv = thread::spawn(move || {
+            let mut served = 0usize;
+            while served < 50 {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_nodelay(true);
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    if String::from_utf8_lossy(&buf[..n])
+                        .to_ascii_lowercase()
+                        .contains("accept-encoding:")
+                    {
+                        enc_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let body = br#"{"ok":true}"#;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        body.len()
+                    );
+                    if stream.write_all(hdr.as_bytes()).is_err() || stream.write_all(body).is_err() {
+                        break;
+                    }
+                    served += 1;
+                    if served >= 50 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let url = format!("http://{}/ping", addr);
+        for _ in 0..50 {
+            let resp = client.execute(&HttpRequest::get(&url)).unwrap();
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.as_str().unwrap(), r#"{"ok":true}"#);
+            assert_eq!(resp.json().unwrap().get("ok").and_then(JsonValue::as_bool), Some(true));
+        }
+        let _ = srv.join();
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "50 sequential requests must reuse 1 TCP connection");
+        assert_eq!(enc_headers.load(Ordering::SeqCst), 50, "Accept-Encoding must be sent on every request");
+        assert_eq!(client.pooled_handles(), 1);
     }
 }

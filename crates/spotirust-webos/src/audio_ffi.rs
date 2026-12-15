@@ -176,7 +176,7 @@ pub fn build_starfish_audio_load_json(cfg: &AudioStreamConfig) -> String {
 pub const SDL_INIT_AUDIO: u32 = 0x0000_0010;
 pub const SDL_AUDIO_S16LSB: u16 = 0x8010;
 /// ~2.0 seconds of 44100 Hz stereo 16-bit PCM (44100 * 2 * 2 * 2 = 352,800 bytes).
-pub const SDL_MAX_QUEUED_AUDIO_BYTES: u32 = 352_800;
+pub const SDL_MAX_QUEUED_AUDIO_BYTES: u32 = 88_200;
 
 /// Exact C ABI layout of SDL2 `SDL_AudioSpec`.
 #[repr(C)]
@@ -949,9 +949,22 @@ impl StarfishAudioFfi {
         None
     }
 
-    fn feed_json(&self, obj: *mut c_void, payload: &str) -> Result<String> {
-        let c_payload =
-            CString::new(payload).map_err(|_| Error::Audio("Invalid Starfish feed JSON".into()))?;
+    fn feed_json_cstr(
+        &self,
+        obj: *mut c_void,
+        c_payload: *const c_char,
+    ) -> Result<StarfishFeedOutcome> {
+        #[inline]
+        fn classify_reply_bytes(bytes: &[u8]) -> StarfishFeedOutcome {
+            if bytes_contain(bytes, b"BufferFull") || bytes_contain(bytes, b"Pending") {
+                StarfishFeedOutcome::BufferFull
+            } else if bytes_contain(bytes, b"Ok") {
+                StarfishFeedOutcome::Ok
+            } else {
+                StarfishFeedOutcome::Rejected(String::from_utf8_lossy(bytes).into_owned())
+            }
+        }
+
         unsafe {
             if let Some(f) = self.feed_modern {
                 let mut out = ModernStdString {
@@ -959,35 +972,46 @@ impl StarfishAudioFfi {
                     len: 0,
                     inline_or_cap: [0; 4],
                 };
-                f(&mut out, obj, c_payload.as_ptr());
-                let text = if !out.ptr.is_null() {
-                    CStr::from_ptr(out.ptr).to_string_lossy().into_owned()
+                f(&mut out, obj, c_payload);
+                let outcome = if !out.ptr.is_null() {
+                    classify_reply_bytes(CStr::from_ptr(out.ptr).to_bytes())
                 } else {
-                    String::new()
+                    StarfishFeedOutcome::Rejected(String::new())
                 };
                 if let Some(d) = self.dtor_str_modern {
                     d(&mut out);
                 }
-                return Ok(text);
+                return Ok(outcome);
             }
             if let Some(f) = self.feed_legacy {
                 let mut out = LegacyStdString {
                     ptr: std::ptr::null(),
                 };
-                f(&mut out, obj, c_payload.as_ptr());
-                let text = if !out.ptr.is_null() {
-                    CStr::from_ptr(out.ptr).to_string_lossy().into_owned()
+                f(&mut out, obj, c_payload);
+                let outcome = if !out.ptr.is_null() {
+                    classify_reply_bytes(CStr::from_ptr(out.ptr).to_bytes())
                 } else {
-                    String::new()
+                    StarfishFeedOutcome::Rejected(String::new())
                 };
                 if let Some(d) = self.dtor_str_legacy {
                     d(&mut out);
                 }
-                return Ok(text);
+                return Ok(outcome);
             }
         }
         Err(Error::Audio("Starfish Feed symbol missing".into()))
     }
+}
+
+#[inline]
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+enum StarfishFeedOutcome {
+    Ok,
+    BufferFull,
+    Rejected(String),
 }
 
 impl Drop for StarfishAudioFfi {
@@ -1108,21 +1132,32 @@ impl StarfishAudioSession {
             return Err(Error::Audio("Starfish pipeline is in error state".into()));
         }
         let pts_ns = (pts_ms as i64).saturating_mul(1_000_000);
-        let body = format!(
-            r#"{{"bufferAddr":"0x{:x}","bufferSize":{},"pts":{},"esData":2}}"#,
-            data.as_ptr() as usize,
-            data.len(),
-            pts_ns
-        );
+        let mut stack_buf = [0u8; 160];
+        let written = {
+            use std::io::Write;
+            let mut cursor = std::io::Cursor::new(&mut stack_buf[..159]);
+            write!(
+                cursor,
+                r#"{{"bufferAddr":"0x{:x}","bufferSize":{},"pts":{},"esData":2}}"#,
+                data.as_ptr() as usize,
+                data.len(),
+                pts_ns
+            )
+            .map_err(|_| Error::Audio("Starfish feed JSON exceeded stack buffer".into()))?;
+            cursor.position() as usize
+        };
+        stack_buf[written] = 0;
         let obj = self.obj_ptr();
-        let reply = self.sf.feed_json(obj, &body)?;
-        if reply.contains("BufferFull") || reply.contains("Pending") {
-            return Ok(false);
+        match self
+            .sf
+            .feed_json_cstr(obj, stack_buf.as_ptr() as *const c_char)?
+        {
+            StarfishFeedOutcome::BufferFull => Ok(false),
+            StarfishFeedOutcome::Ok => Ok(true),
+            StarfishFeedOutcome::Rejected(reply) => {
+                Err(Error::Audio(format!("Starfish Feed rejected: {}", reply)))
+            }
         }
-        if reply.contains("Ok") {
-            return Ok(true);
-        }
-        Err(Error::Audio(format!("Starfish Feed rejected: {}", reply)))
     }
 
     fn play(&mut self) -> bool {
@@ -1661,7 +1696,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<SdlAudioSpec>(), expected_size);
         assert_eq!(SDL_INIT_AUDIO, 0x0000_0010);
         assert_eq!(SDL_AUDIO_S16LSB, 0x8010);
-        assert_eq!(SDL_MAX_QUEUED_AUDIO_BYTES, 352_800);
+        assert_eq!(SDL_MAX_QUEUED_AUDIO_BYTES, 88_200);
 
         let spec = SdlAudioSpec::pcm16(44_100, 2, 2048);
         assert_eq!(spec.freq, 44_100);

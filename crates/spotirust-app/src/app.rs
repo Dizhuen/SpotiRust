@@ -47,15 +47,17 @@ use spotirust_webos::{
 use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Bounded 4-thread image decoder pool (JPEG/progressive JPEG/PNG/WebP -> 320px RGBA).
-pub const MAX_IMAGE_DECODERS: usize = 6;
-const MAX_PENDING_IMAGE_JOBS: usize = 192;
+/// Bounded 4-thread image decoder pool (JPEG/progressive JPEG/PNG/WebP -> 256px RGBA).
+pub const MAX_IMAGE_DECODERS: usize = 4;
+const MAX_PENDING_IMAGE_JOBS: usize = 256;
+const MAX_DECODED_IMAGE_QUEUE: usize = 16;
 const MAX_TEXTURE_UPLOADS_PER_FRAME: usize = 8;
+const MAX_EVENTS_PER_BATCH: usize = 64;
 const ART_CACHE_MAX_FILES: usize = 150;
 const RSS_BUDGET_KB: u64 = 40 * 1024;
 const FRAME_BUDGET_MS: f64 = 16.6;
@@ -198,9 +200,31 @@ impl<'a> Drop for InFlightGuard<'a> {
     }
 }
 
+struct ReadyQueue {
+    items: VecDeque<(u64, RgbaImage)>,
+    closed: bool,
+}
+
+fn push_ready_blocking(ready_pair: &(Mutex<ReadyQueue>, Condvar), item: (u64, RgbaImage)) {
+    let (lock, cv) = ready_pair;
+    let mut guard = match lock.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    while guard.items.len() >= MAX_DECODED_IMAGE_QUEUE && !guard.closed {
+        guard = match cv.wait(guard) {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+    }
+    if !guard.closed {
+        guard.items.push_back(item);
+    }
+}
+
 pub struct ImageDecoderPool {
     shared: Arc<(Mutex<ImageQueueState>, Condvar)>,
-    rx: mpsc::Receiver<(u64, RgbaImage)>,
+    ready: Arc<(Mutex<ReadyQueue>, Condvar)>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -254,12 +278,18 @@ impl ImageDecoderPool {
             }),
             Condvar::new(),
         ));
-        let (tx, rx) = mpsc::channel();
+        let ready = Arc::new((
+            Mutex::new(ReadyQueue {
+                items: VecDeque::with_capacity(MAX_DECODED_IMAGE_QUEUE),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
         let mut workers = Vec::with_capacity(MAX_IMAGE_DECODERS);
 
         for idx in 0..MAX_IMAGE_DECODERS {
             let pair = Arc::clone(&shared);
-            let tx_clone = tx.clone();
+            let ready_clone = Arc::clone(&ready);
             let http_clone = http.clone();
             let worker_cache = cache_dir.clone();
             let builder = thread::Builder::new().name(format!("img-dec-{}", idx));
@@ -305,7 +335,7 @@ impl ImageDecoderPool {
                             let cache_path = art_cache_file_path(dir, job.texture_id);
                             if let Ok(cached_bytes) = std::fs::read(&cache_path) {
                                 if let Some(img) = decode_image_rgba(&cached_bytes, 256, 256) {
-                                    let _ = tx_clone.send((job.texture_id, img));
+                                    push_ready_blocking(&ready_clone, (job.texture_id, img));
                                     continue;
                                 }
                                 let _ = std::fs::remove_file(&cache_path);
@@ -327,7 +357,7 @@ impl ImageDecoderPool {
                                                 }
                                             }
                                         }
-                                        let _ = tx_clone.send((job.texture_id, img));
+                                        push_ready_blocking(&ready_clone, (job.texture_id, img));
                                     } else {
                                         tv_log::log_line(
                                             "ARTWORK",
@@ -362,7 +392,7 @@ impl ImageDecoderPool {
 
         Self {
             shared,
-            rx,
+            ready,
             workers,
         }
     }
@@ -405,7 +435,36 @@ impl ImageDecoderPool {
     }
 
     pub fn try_recv_decoded(&self) -> Option<(u64, RgbaImage)> {
-        self.rx.try_recv().ok()
+        let (lock, cv) = &*self.ready;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let item = guard.items.pop_front();
+        if item.is_some() {
+            cv.notify_one();
+        }
+        item
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        let has_jobs_or_inflight = {
+            let (lock, _) = &*self.shared;
+            let guard = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            !guard.jobs.is_empty() || !guard.in_flight.is_empty()
+        };
+        if has_jobs_or_inflight {
+            return true;
+        }
+        let (lock, _) = &*self.ready;
+        let guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        !guard.items.is_empty()
     }
 
     pub fn shutdown(&mut self) {
@@ -417,6 +476,16 @@ impl ImageDecoderPool {
             };
             guard.closed = true;
             guard.jobs.clear();
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &*self.ready;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.closed = true;
+            guard.items.clear();
             cv.notify_all();
         }
         for w in self.workers.drain(..) {
@@ -491,6 +560,15 @@ enum WorkerCmd {
         code: String,
         code_verifier: String,
         redirect_uri: String,
+    },
+    SaveConfig {
+        path: PathBuf,
+        config: Box<AppConfig>,
+    },
+    SaveCachedBlob {
+        config_dir: PathBuf,
+        username: String,
+        blob: Vec<u8>,
     },
     Shutdown,
 }
@@ -605,6 +683,7 @@ enum WorkerEvent {
 struct AppWorker {
     tx: mpsc::Sender<WorkerCmd>,
     rx: mpsc::Receiver<WorkerEvent>,
+    in_flight: Arc<AtomicUsize>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -616,6 +695,8 @@ impl AppWorker {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let worker_in_flight = Arc::clone(&in_flight);
 
         let handle = thread::Builder::new()
             .name("spotirust-net".into())
@@ -630,8 +711,37 @@ impl AppWorker {
                 let mut active_device_id: Option<String> = None;
 
                 while let Ok(cmd) = cmd_rx.recv() {
+                    if matches!(cmd, WorkerCmd::Shutdown) {
+                        break;
+                    }
+                    struct InFlightDec<'a>(&'a AtomicUsize);
+                    impl<'a> Drop for InFlightDec<'a> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _dec = InFlightDec(&worker_in_flight);
                     match cmd {
                         WorkerCmd::Shutdown => break,
+                        WorkerCmd::SaveConfig { path, config } => {
+                            let _ = config.save(&path);
+                        }
+                        WorkerCmd::SaveCachedBlob {
+                            config_dir,
+                            username,
+                            blob,
+                        } => {
+                            if let Err(err) = crate::native_player::save_cached_blob(
+                                &config_dir,
+                                &username,
+                                &blob,
+                            ) {
+                                tv_log::log_line(
+                                    "CONNECT",
+                                    &format!("Failed to persist Zeroconf blob: {}", err),
+                                );
+                            }
+                        }
                         WorkerCmd::FetchHomeAndProfile => {
                             if let Some(ref api) = api {
                                 tv_log::log_line("API", "Fetching user profile & home feed");
@@ -1076,12 +1186,22 @@ impl AppWorker {
         Self {
             tx: cmd_tx,
             rx: ev_rx,
+            in_flight,
             handle,
         }
     }
 
     fn send(&self, cmd: WorkerCmd) {
-        let _ = self.tx.send(cmd);
+        if !matches!(cmd, WorkerCmd::Shutdown) {
+            self.in_flight.fetch_add(1, Ordering::AcqRel);
+        }
+        if self.tx.send(cmd).is_err() {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn has_in_flight(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) > 0
     }
 
     fn shutdown(&mut self) {
@@ -1383,34 +1503,36 @@ pub fn run_bench_budget() -> Result<BenchReport> {
         current_rss_kb
     };
 
-    println!(
-        "BENCH-BUDGET: peak_rss={} KB ({:.2} MB), current_rss={} KB, avg_frame={:.3} ms/frame ({} frames)",
-        effective_peak,
-        (effective_peak as f64) / 1024.0,
-        current_rss_kb,
-        avg_frame_ms,
-        frames
-    );
-
-    if effective_peak >= RSS_BUDGET_KB {
-        return Err(Error::InvalidInput(format!(
-            "Peak RSS {} KB exceeded 40 MB budget ({} KB)",
-            effective_peak, RSS_BUDGET_KB
-        )));
-    }
-    if avg_frame_ms >= FRAME_BUDGET_MS {
-        return Err(Error::InvalidInput(format!(
-            "Average frame CPU time {:.3} ms exceeded 16.6 ms budget",
-            avg_frame_ms
-        )));
-    }
-
-    Ok(BenchReport {
+    let report = BenchReport {
         peak_rss_kb: effective_peak,
         current_rss_kb,
         avg_frame_ms,
         frames_measured: frames,
-    })
+    };
+
+    println!(
+        "BENCH-BUDGET: peak_rss={} KB ({:.2} MB), current_rss={} KB, avg_frame={:.3} ms/frame ({} frames)",
+        report.peak_rss_kb,
+        (report.peak_rss_kb as f64) / 1024.0,
+        report.current_rss_kb,
+        report.avg_frame_ms,
+        report.frames_measured
+    );
+
+    if report.peak_rss_kb >= RSS_BUDGET_KB {
+        return Err(Error::InvalidInput(format!(
+            "Peak RSS {} KB exceeded 40 MB budget ({} KB)",
+            report.peak_rss_kb, RSS_BUDGET_KB
+        )));
+    }
+    if report.avg_frame_ms >= FRAME_BUDGET_MS {
+        return Err(Error::InvalidInput(format!(
+            "Average frame CPU time {:.3} ms exceeded 16.6 ms budget",
+            report.avg_frame_ms
+        )));
+    }
+
+    Ok(report)
 }
 
 // ============================================================================
@@ -1591,6 +1713,48 @@ fn should_route_to_native_player(
     }
 }
 
+/// Computes the optimal `SDL_WaitEventTimeout` sleep interval (ms) so the TV CPU
+/// sleeps cleanly when idle while still waking immediately on any remote key press
+/// and pacing active animations at 60 Hz.
+fn compute_wait_timeout_ms(
+    is_animating: bool,
+    more_textures_pending: bool,
+    has_inflight_bg_work: bool,
+    backgrounded: bool,
+    is_playing: bool,
+    screen: ScreenId,
+    status_expires_ms: u64,
+    rate_limit_until_ms: u64,
+    now_ms: u64,
+    frame_elapsed_ms: u64,
+) -> i32 {
+    if is_animating || more_textures_pending {
+        return 16u64.saturating_sub(frame_elapsed_ms).max(1) as i32;
+    }
+    if backgrounded {
+        return 250;
+    }
+    let mut wait_ms: u64 = if is_playing {
+        match screen {
+            ScreenId::Lyrics => 80,
+            ScreenId::NowPlaying => 100,
+            _ => 120,
+        }
+    } else {
+        150
+    };
+    if has_inflight_bg_work {
+        wait_ms = wait_ms.min(50);
+    }
+    if status_expires_ms > now_ms {
+        wait_ms = wait_ms.min(status_expires_ms - now_ms).max(16);
+    }
+    if rate_limit_until_ms > now_ms {
+        wait_ms = wait_ms.min(rate_limit_until_ms - now_ms).max(16);
+    }
+    wait_ms.saturating_sub(frame_elapsed_ms).max(1) as i32
+}
+
 pub fn run_tv_app() -> Result<()> {
     tv_log::set_phase(tv_log::PHASE_CONFIG_LOAD);
     let (config_dir, cache_dir) = resolve_app_dirs();
@@ -1742,6 +1906,11 @@ pub fn run_tv_app() -> Result<()> {
     let mut last_playback_poll_ms: u64 = now_ms();
     let mut last_polled_progress_ms: u32 = 0;
     let mut last_mdns_announce_ms: u64 = now_ms();
+    let mut dirty = true;
+    let mut backgrounded = false;
+    let mut was_animating = false;
+    let mut last_progress_bucket: u32 = u32::MAX;
+    let mut ui_actions: Vec<UiAction> = Vec::with_capacity(8);
 
     while running.load(Ordering::Acquire) {
         let frame_start = Instant::now();
@@ -1749,18 +1918,35 @@ pub fn run_tv_app() -> Result<()> {
         last_frame = frame_start;
         let t_ms = now_ms();
 
-        // 1. Drain any pending event returned by wait_event_timeout, then poll remaining events
-        while let Some(ev) = pending_event.take().or_else(|| surface.poll_event()) {
+        // 1. Drain ALL pending SDL/remote events in a tight non-blocking batch before rendering
+        let mut drained_events = 0usize;
+        while drained_events < MAX_EVENTS_PER_BATCH {
+            let ev = match pending_event.take().or_else(|| surface.poll_event()) {
+                Some(ev) => ev,
+                None => break,
+            };
+            drained_events += 1;
             match ev {
                 PlatformEvent::Quit => {
                     running.store(false, Ordering::Release);
                     break;
                 }
-                PlatformEvent::Background => scheduler.set_backgrounded(true),
-                PlatformEvent::Foreground => scheduler.set_backgrounded(false),
+                PlatformEvent::Background => {
+                    backgrounded = true;
+                    scheduler.set_backgrounded(true);
+                }
+                PlatformEvent::Foreground => {
+                    backgrounded = false;
+                    dirty = true;
+                    scheduler.set_backgrounded(false);
+                }
                 _ => {
+                    ui_actions.clear();
+                    if ui.handle_event_into(ev, &mut ui_actions) {
+                        dirty = true;
+                    }
                     let mut radio_fetch_dispatched = false;
-                    for action in ui.handle_event(ev) {
+                    for action in ui_actions.drain(..) {
                         match action {
                             UiAction::Navigate(screen) => {
                                 tv_log::log_line("ACTION", &format!("Navigate -> {:?}", screen));
@@ -2213,7 +2399,10 @@ pub fn run_tv_app() -> Result<()> {
                                     Lang::En => Lang::Ru,
                                     Lang::Ru => Lang::En,
                                 };
-                                let _ = config.save(&config_path);
+                                worker.send(WorkerCmd::SaveConfig {
+                                    path: config_path.clone(),
+                                    config: Box::new(config.clone()),
+                                });
                                 let msg = match config.language {
                                     Lang::Ru => "Язык интерфейса: Русский",
                                     Lang::En => "Interface language: English",
@@ -2227,7 +2416,10 @@ pub fn run_tv_app() -> Result<()> {
                                 config.refresh_token = None;
                                 config.token_expires_epoch = 0;
                                 config.oauth_scope = None;
-                                let _ = config.save(&config_path);
+                                worker.send(WorkerCmd::SaveConfig {
+                                    path: config_path.clone(),
+                                    config: Box::new(config.clone()),
+                                });
                                 if let Some(np) = native_player.take() {
                                     np.send(NativeCmd::Shutdown);
                                 }
@@ -2274,6 +2466,7 @@ pub fn run_tv_app() -> Result<()> {
                 if let SkipOutcome::Play(next) = queue.on_track_ended() {
                     ui.playback.track = Some(next.clone());
                     let _ = audio.load_track(&next.uri, next.duration_ms, t_ms);
+                    dirty = true;
                 }
             }
         }
@@ -2299,6 +2492,11 @@ pub fn run_tv_app() -> Result<()> {
                     t_ms,
                     dur,
                 );
+            }
+            let bucket = ui.playback.progress_ms / 250;
+            if bucket != last_progress_bucket {
+                last_progress_bucket = bucket;
+                dirty = true;
             }
         }
 
@@ -2359,6 +2557,7 @@ pub fn run_tv_app() -> Result<()> {
         }
         if let Some(ref zc) = zeroconf {
             for zev in zc.take_events() {
+                dirty = true;
                 match zev {
                     ConnectEvent::UserAdded(user) => {
                         tv_log::log_line(
@@ -2366,16 +2565,11 @@ pub fn run_tv_app() -> Result<()> {
                             &format!("Zeroconf UserAdded username={}", user.username),
                         );
                         if !user.credential.auth_data.is_empty() {
-                            if let Err(err) = crate::native_player::save_cached_blob(
-                                &config_dir,
-                                &user.username,
-                                &user.credential.auth_data,
-                            ) {
-                                tv_log::log_line(
-                                    "CONNECT",
-                                    &format!("Failed to persist Zeroconf blob: {}", err),
-                                );
-                            }
+                            worker.send(WorkerCmd::SaveCachedBlob {
+                                config_dir: config_dir.clone(),
+                                username: user.username.clone(),
+                                blob: user.credential.auth_data.clone(),
+                            });
                             if let Some(ref np) = native_player {
                                 np.send(NativeCmd::AuthenticateBlob {
                                     username: user.username.clone(),
@@ -2443,6 +2637,7 @@ pub fn run_tv_app() -> Result<()> {
         }
         if let Some(ref np) = native_player {
             while let Some(nev) = np.try_recv() {
+                dirty = true;
                 match nev {
                     NativeEvent::Connecting => {
                         native_connected = false;
@@ -2604,6 +2799,7 @@ pub fn run_tv_app() -> Result<()> {
             }
         }
         while let Ok(wev) = worker.rx.try_recv() {
+            dirty = true;
             match wev {
                 WorkerEvent::ProfileLoaded(p) => {
                     ui.set_offline(false);
@@ -2788,7 +2984,10 @@ pub fn run_tv_app() -> Result<()> {
                 }
                 WorkerEvent::AuthTokensUpdated(ts) => {
                     ts.apply_to_config(&mut config);
-                    let _ = config.save(&config_path);
+                    worker.send(WorkerCmd::SaveConfig {
+                        path: config_path.clone(),
+                        config: Box::new(config.clone()),
+                    });
                     // Keep pairing_server alive so http://<TV_IP>:8989/ and /logs stay accessible.
                     ui.screen = ScreenId::Home;
                     ui.focus = UiState::default_focus_for(ScreenId::Home);
@@ -2876,9 +3075,14 @@ pub fn run_tv_app() -> Result<()> {
             }
             surface.upload_rgba_texture(tid, &img);
         }
+        if frame_uploads > 0 {
+            dirty = true;
+        }
         tv_log::set_phase(tv_log::PHASE_RENDER_FRAME);
 
-        ui.clear_expired_status(t_ms);
+        if ui.clear_expired_status_changed(t_ms) {
+            dirty = true;
+        }
         if scheduler.should_poll(frame_start)
             && tokens.current_token().is_some()
             && t_ms >= ui.rate_limit_until_ms
@@ -2886,23 +3090,49 @@ pub fn run_tv_app() -> Result<()> {
             worker.send(WorkerCmd::PollPlayback);
         }
 
-        // 5. Render 60fps frame and retain any event returned by wait_event_timeout
-        ui.tick(dt);
-        spotirust_ui::render::build_ui_draw_list_into_with_lang(
-            &ui,
-            config.language,
-            &mut draw_list,
-        );
-        surface.build_batch_with_atlases(&draw_list.commands, glyph_lookup, icon_lookup);
-        surface.flush(BG_BASE);
-        surface.swap_buffers();
-        if !logged_first_frame {
-            logged_first_frame = true;
-            tv_log::log_line("RENDER", &format!("First frame presented (cmds={})", draw_list.commands.len()));
+        // 5. Advance animations only when active; render on demand when dirty & visible
+        let tick_dt = if was_animating { dt } else { 1.0 / 60.0 };
+        if ui.tick_changed(tick_dt) {
+            dirty = true;
+        }
+        let animating_now = ui.is_animating();
+        was_animating = animating_now;
+
+        if dirty && !backgrounded {
+            spotirust_ui::render::build_ui_draw_list_into_with_lang(
+                &ui,
+                config.language,
+                &mut draw_list,
+            );
+            surface.build_batch_with_atlases(&draw_list.commands, glyph_lookup, icon_lookup);
+            surface.flush(BG_BASE);
+            surface.swap_buffers();
+            dirty = false;
+            if !logged_first_frame {
+                logged_first_frame = true;
+                tv_log::log_line(
+                    "RENDER",
+                    &format!("First frame presented (cmds={})", draw_list.commands.len()),
+                );
+            }
         }
         tv_log::set_phase(tv_log::PHASE_EVENT_LOOP);
 
-        pending_event = surface.wait_event_timeout(16);
+        let frame_elapsed_ms = frame_start.elapsed().as_millis() as u64;
+        let has_inflight_bg_work = worker.has_in_flight() || img_pool.has_pending_work();
+        let wait_ms = compute_wait_timeout_ms(
+            animating_now,
+            frame_uploads == MAX_TEXTURE_UPLOADS_PER_FRAME,
+            has_inflight_bg_work,
+            backgrounded,
+            ui.playback.is_playing,
+            ui.screen,
+            ui.status_expires_ms,
+            ui.rate_limit_until_ms,
+            t_ms,
+            frame_elapsed_ms,
+        );
+        pending_event = surface.wait_event_timeout(wait_ms);
     }
 
     // Clean shutdown: persist config & queue snapshot, stop background pools & servers
@@ -3220,5 +3450,53 @@ mod tests {
 
         let uris = collect_liked_track_uris(&ui, false, 0);
         assert_eq!(uris, vec!["spotify:track:abc123".to_string()]);
+    }
+
+    #[test]
+    fn test_compute_wait_timeout_ms_paces_animations_and_sleeps_when_idle() {
+        // Active animation paces at 60 Hz (<= 16ms)
+        assert_eq!(
+            compute_wait_timeout_ms(true, false, false, false, false, ScreenId::Home, 0, 0, 1_000, 3),
+            13
+        );
+        // Pending texture stream paces at 60 Hz
+        assert_eq!(
+            compute_wait_timeout_ms(false, true, false, false, false, ScreenId::Home, 0, 0, 1_000, 0),
+            16
+        );
+        // Backgrounded app sleeps 250ms
+        assert_eq!(
+            compute_wait_timeout_ms(false, false, true, true, true, ScreenId::NowPlaying, 0, 0, 1_000, 0),
+            250
+        );
+        // Idle paused screen sleeps 150ms (still wakes instantly on SDL key event)
+        assert_eq!(
+            compute_wait_timeout_ms(false, false, false, false, false, ScreenId::Home, 0, 0, 1_000, 0),
+            150
+        );
+        // In-flight background work caps wait to <= 50ms for prompt UI wakeup
+        assert_eq!(
+            compute_wait_timeout_ms(false, false, true, false, false, ScreenId::Home, 0, 0, 1_000, 0),
+            50
+        );
+        // Toast expiring in 45ms clamps idle sleep so banner clears promptly
+        assert_eq!(
+            compute_wait_timeout_ms(false, false, false, false, false, ScreenId::Home, 1_045, 0, 1_000, 0),
+            45
+        );
+        // Rate limit expiring in 30ms clamps sleep so polling resumes promptly
+        assert_eq!(
+            compute_wait_timeout_ms(false, false, false, false, false, ScreenId::Home, 0, 1_030, 1_000, 0),
+            30
+        );
+        // Playing on Lyrics uses 80ms check interval; NowPlaying uses 100ms
+        assert_eq!(
+            compute_wait_timeout_ms(false, false, false, false, true, ScreenId::Lyrics, 0, 0, 1_000, 0),
+            80
+        );
+        assert_eq!(
+            compute_wait_timeout_ms(false, false, false, false, true, ScreenId::NowPlaying, 0, 0, 1_000, 0),
+            100
+        );
     }
 }

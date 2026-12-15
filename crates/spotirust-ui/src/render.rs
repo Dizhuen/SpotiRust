@@ -18,6 +18,7 @@ use spotirust_core::i18n::{strings, Lang, Strings};
 use spotirust_core::models::{ContentKind, RepeatMode, Track};
 use spotirust_core::qr::QrCode;
 use spotirust_webos::{DrawCmd, DrawList};
+use std::fmt::Write as _;
 
 const CONTENT_LEFT: f32 = RAIL_COLLAPSED_W + CONTENT_PAD_X; // 106.0
 const CONTENT_W: f32 = CONTENT_RIGHT - CONTENT_LEFT; // 1142.0
@@ -612,15 +613,15 @@ fn push_minimal_status_dot(dl: &mut DrawList, state: &UiState, right_x: f32, y: 
         radius: 4.0,
         color: dot_color,
     });
-    dl.push(DrawCmd::Text {
-        x: x + 26.0,
-        y: text_center_y(pill_y, pill_h, 13.0),
-        size: 13.0,
-        bold: false,
-        color: TEXT_SECONDARY,
-        text: label.to_string(),
-        max_width: text_w + 6.0,
-    });
+    dl.push_text(
+        x + 26.0,
+        text_center_y(pill_y, pill_h, 13.0),
+        13.0,
+        false,
+        TEXT_SECONDARY,
+        text_w + 6.0,
+        label,
+    );
 }
 
 fn push_pill_button(
@@ -670,33 +671,55 @@ fn push_pill_button(
             color: fg,
             icon_idx: ic as usize,
         });
-        dl.push(DrawCmd::Text {
-            x: start_x + ic_sz + 8.0,
-            y: text_y,
-            size: font_sz,
-            bold: true,
-            color: fg,
-            text: label.to_string(),
-            max_width: (w - 28.0 - ic_sz).max(20.0),
-        });
+        dl.push_text(
+            start_x + ic_sz + 8.0,
+            text_y,
+            font_sz,
+            true,
+            fg,
+            (w - 28.0 - ic_sz).max(20.0),
+            label,
+        );
     } else {
-        dl.push(DrawCmd::Text {
-            x: text_center_x(x + 8.0, w - 16.0, label, font_sz, true),
-            y: text_y,
-            size: font_sz,
-            bold: true,
-            color: fg,
-            text: label.to_string(),
-            max_width: (w - 16.0).max(20.0),
-        });
+        dl.push_text(
+            text_center_x(x + 8.0, w - 16.0, label, font_sz, true),
+            text_y,
+            font_sz,
+            true,
+            fg,
+            (w - 16.0).max(20.0),
+            label,
+        );
     }
 }
 
-fn format_ms(ms: u32) -> String {
+#[inline]
+fn write_ms_into(ms: u32, buf: &mut String) {
     let total_secs = ms / 1000;
     let mins = total_secs / 60;
     let secs = total_secs % 60;
-    format!("{}:{:02}", mins, secs)
+    let _ = write!(buf, "{}:{:02}", mins, secs);
+}
+
+#[inline]
+fn write_artists_into(tr: &Track, buf: &mut String) {
+    for (i, artist) in tr.artists.iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        buf.push_str(&artist.name);
+    }
+}
+
+fn encode_qr_modules(payload: &str) -> Option<(usize, Vec<bool>)> {
+    let qr = QrCode::encode(payload).ok()?;
+    let mut modules = Vec::with_capacity(qr.size * qr.size);
+    for y in 0..qr.size {
+        for x in 0..qr.size {
+            modules.push(qr.get(x, y));
+        }
+    }
+    Some((qr.size, modules))
 }
 
 fn accent_from_str(s: &str) -> [u8; 3] {
@@ -723,42 +746,10 @@ fn content_bottom_limit(_state: &UiState) -> f32 {
 // ============================================================================
 
 fn render_track_table_header(dl: &mut DrawList, x: f32, y: f32, w: f32) {
-    dl.push(DrawCmd::Text {
-        x: x + 20.0,
-        y,
-        size: 12.0,
-        bold: true,
-        color: TEXT_MUTED,
-        text: "#".to_string(),
-        max_width: 30.0,
-    });
-    dl.push(DrawCmd::Text {
-        x: x + 58.0,
-        y,
-        size: 12.0,
-        bold: true,
-        color: TEXT_MUTED,
-        text: "TITLE".to_string(),
-        max_width: 200.0,
-    });
-    dl.push(DrawCmd::Text {
-        x: x + 566.0,
-        y,
-        size: 12.0,
-        bold: true,
-        color: TEXT_MUTED,
-        text: "ALBUM".to_string(),
-        max_width: 240.0,
-    });
-    dl.push(DrawCmd::Text {
-        x: x + w - 58.0,
-        y,
-        size: 12.0,
-        bold: true,
-        color: TEXT_MUTED,
-        text: "TIME".to_string(),
-        max_width: 52.0,
-    });
+    dl.push_text(x + 20.0, y, 12.0, true, TEXT_MUTED, 30.0, "#");
+    dl.push_text(x + 58.0, y, 12.0, true, TEXT_MUTED, 200.0, "TITLE");
+    dl.push_text(x + 566.0, y, 12.0, true, TEXT_MUTED, 240.0, "ALBUM");
+    dl.push_text(x + w - 58.0, y, 12.0, true, TEXT_MUTED, 52.0, "TIME");
     dl.push(DrawCmd::Rect {
         x,
         y: y + 22.0,
@@ -800,16 +791,18 @@ fn render_spotifast_track_row(
     if is_current {
         push_equalizer_bars(dl, x + 16.0, y + h * 0.5 + 7.5, SPOTIFY_GREEN_BRIGHT);
     } else {
-        let num_str = number.to_string();
-        dl.push(DrawCmd::Text {
-            x: text_center_x(x + 12.0, 32.0, &num_str, 14.0, false),
-            y: text_center_y(y, h, 14.0),
-            size: 14.0,
-            bold: false,
-            color: if focused { TEXT_PRIMARY } else { TEXT_MUTED },
-            text: num_str,
-            max_width: 32.0,
-        });
+        let mut num_str = dl.take_string(8);
+        let _ = write!(num_str, "{}", number);
+        let tx = text_center_x(x + 12.0, 32.0, &num_str, 14.0, false);
+        dl.push_text_buf(
+            tx,
+            text_center_y(y, h, 14.0),
+            14.0,
+            false,
+            if focused { TEXT_PRIMARY } else { TEXT_MUTED },
+            32.0,
+            num_str,
+        );
     }
 
     // Col 2: Crisp 42x42 rounded (6px) album cover thumbnail
@@ -827,52 +820,47 @@ fn render_spotifast_track_row(
     );
 
     // Col 3: Title (16px) + Artist (13px)
-    dl.push(DrawCmd::Text {
-        x: x + 112.0,
-        y: y + 8.0,
-        size: 16.0,
-        bold: true,
-        color: if is_current {
+    dl.push_text(
+        x + 112.0,
+        y + 8.0,
+        16.0,
+        true,
+        if is_current {
             SPOTIFY_GREEN_BRIGHT
         } else {
             TEXT_PRIMARY
         },
-        text: tr.name.clone(),
-        max_width: 436.0,
-    });
-    dl.push(DrawCmd::Text {
-        x: x + 112.0,
-        y: y + 30.0,
-        size: 13.0,
-        bold: false,
-        color: TEXT_SECONDARY,
-        text: tr.artists_display(),
-        max_width: 436.0,
-    });
+        436.0,
+        &tr.name,
+    );
+    let mut art_buf = dl.take_string(32);
+    write_artists_into(tr, &mut art_buf);
+    dl.push_text_buf(x + 112.0, y + 30.0, 13.0, false, TEXT_SECONDARY, 436.0, art_buf);
 
     // Col 4: Album name
-    dl.push(DrawCmd::Text {
-        x: x + 566.0,
-        y: text_center_y(y, h, 14.0),
-        size: 14.0,
-        bold: false,
-        color: [0x9A, 0x9A, 0xA4, 255],
-        text: tr.album.name.clone(),
-        max_width: (w - 644.0).max(160.0),
-    });
+    dl.push_text(
+        x + 566.0,
+        text_center_y(y, h, 14.0),
+        14.0,
+        false,
+        [0x9A, 0x9A, 0xA4, 255],
+        (w - 644.0).max(160.0),
+        &tr.album.name,
+    );
 
     // Col 5: Right-aligned duration
-    let dur = tr.duration_display();
+    let mut dur = dl.take_string(8);
+    write_ms_into(tr.duration_ms, &mut dur);
     let dur_w = measure_text_width(&dur, 14.0, false);
-    dl.push(DrawCmd::Text {
-        x: x + w - 18.0 - dur_w,
-        y: text_center_y(y, h, 14.0),
-        size: 14.0,
-        bold: false,
-        color: TEXT_SECONDARY,
-        text: dur,
-        max_width: 60.0,
-    });
+    dl.push_text_buf(
+        x + w - 18.0 - dur_w,
+        text_center_y(y, h, 14.0),
+        14.0,
+        false,
+        TEXT_SECONDARY,
+        60.0,
+        dur,
+    );
 }
 
 // ============================================================================
@@ -918,14 +906,15 @@ fn render_left_rail(state: &UiState, s: &Strings, dl: &mut DrawList) {
 
     // Top circular user avatar with subtle emerald online status ring
     if !state.user.display_name.is_empty() {
-        let initial = state
+        let ch = state
             .user
             .display_name
             .chars()
             .next()
             .unwrap_or('S')
-            .to_ascii_uppercase()
-            .to_string();
+            .to_ascii_uppercase();
+        let mut initial = dl.take_string(4);
+        initial.push(ch);
         dl.push(DrawCmd::Rect {
             x: 19.0,
             y: 23.0,
@@ -943,25 +932,26 @@ fn render_left_rail(state: &UiState, s: &Strings, dl: &mut DrawList) {
             width: 1.5,
             color: with_alpha(SPOTIFY_GREEN_BRIGHT, 160),
         });
-        dl.push(DrawCmd::Text {
-            x: text_center_x(19.0, 38.0, &initial, 16.0, true),
-            y: text_center_y(23.0, 38.0, 16.0),
-            size: 16.0,
-            bold: true,
-            color: TEXT_PRIMARY,
-            text: initial,
-            max_width: 24.0,
-        });
+        let init_x = text_center_x(19.0, 38.0, &initial, 16.0, true);
+        dl.push_text_buf(
+            init_x,
+            text_center_y(23.0, 38.0, 16.0),
+            16.0,
+            true,
+            TEXT_PRIMARY,
+            24.0,
+            initial,
+        );
         if show_labels {
-            dl.push(DrawCmd::Text {
-                x: 68.0,
-                y: text_center_y(23.0, 38.0, 16.0),
-                size: 16.0,
-                bold: true,
-                color: TEXT_PRIMARY,
-                text: state.user.display_name.clone(),
-                max_width: rail_w - 82.0,
-            });
+            dl.push_text(
+                68.0,
+                text_center_y(23.0, 38.0, 16.0),
+                16.0,
+                true,
+                TEXT_PRIMARY,
+                rail_w - 82.0,
+                &state.user.display_name,
+            );
         }
     } else {
         push_play_fab(dl, 38.0, 42.0, 36.0, false);
@@ -1018,19 +1008,19 @@ fn render_left_rail(state: &UiState, s: &Strings, dl: &mut DrawList) {
         });
 
         if show_labels {
-            dl.push(DrawCmd::Text {
-                x: 64.0,
-                y: text_center_y(y, item_h, 15.5),
-                size: 15.5,
-                bold: is_active || is_focused,
-                color: if is_active || is_focused {
+            dl.push_text(
+                64.0,
+                text_center_y(y, item_h, 15.5),
+                15.5,
+                is_active || is_focused,
+                if is_active || is_focused {
                     TEXT_PRIMARY
                 } else {
                     TEXT_SECONDARY
                 },
-                text: label.to_string(),
-                max_width: rail_w - 78.0,
-            });
+                rail_w - 78.0,
+                label,
+            );
         }
     }
 }
@@ -1081,24 +1071,10 @@ fn render_top_now_playing_pill(state: &UiState, dl: &mut DrawList) {
     );
 
     // Center: bold Track Title (14px) + Artist (12px)
-    dl.push(DrawCmd::Text {
-        x: x + 56.0,
-        y: y + 10.0,
-        size: 14.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: track.name.clone(),
-        max_width: 212.0,
-    });
-    dl.push(DrawCmd::Text {
-        x: x + 56.0,
-        y: y + 29.0,
-        size: 12.0,
-        bold: false,
-        color: TEXT_SECONDARY,
-        text: track.artists_display(),
-        max_width: 212.0,
-    });
+    dl.push_text(x + 56.0, y + 10.0, 14.0, true, TEXT_PRIMARY, 212.0, &track.name);
+    let mut art_buf = dl.take_string(32);
+    write_artists_into(track, &mut art_buf);
+    dl.push_text_buf(x + 56.0, y + 29.0, 12.0, false, TEXT_SECONDARY, 212.0, art_buf);
 
     // Right: 3-bar emerald equalizer when playing, or subtle pause icon when paused
     if state.playback.is_playing {
@@ -1179,44 +1155,126 @@ fn render_status_banner(state: &UiState, dl: &mut DrawList) {
         width: 1.0,
         color: accent,
     });
-    dl.push(DrawCmd::Text {
-        x: x + 22.0,
-        y: y + 10.0,
-        size: 14.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: msg.to_string(),
-        max_width: w - 40.0,
-    });
+    dl.push_text(x + 22.0, y + 10.0, 14.0, true, TEXT_PRIMARY, w - 40.0, msg);
 }
 
 // ============================================================================
 // 1. HOME SCREEN — FLAGSHIP SPOTIFY TV
 // ============================================================================
 
+#[derive(Clone, Copy)]
+enum HomeCardSub<'a> {
+    Static(&'a str),
+    PlaylistSongs(u32),
+    AlbumYear(&'a str),
+}
+
+#[derive(Clone, Copy)]
+struct HomeCardView<'a> {
+    uri: &'a str,
+    title: &'a str,
+    sub: HomeCardSub<'a>,
+    kind: ContentKind,
+    image_url: &'a str,
+    accent_rgb: [u8; 3],
+}
+
 fn render_home(state: &UiState, dl: &mut DrawList) {
-    dl.push(DrawCmd::Text {
-        x: CONTENT_LEFT,
-        y: 26.0,
-        size: 34.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: "Good evening".to_string(),
-        max_width: 600.0,
-    });
+    dl.push_text(CONTENT_LEFT, 26.0, 34.0, true, TEXT_PRIMARY, 600.0, "Good evening");
 
     let scroll = state.scroll_y;
     let limit_y = content_bottom_limit(state);
 
-    // 2×4 Quick-Access Shortcut Grid (frosted elevated tiles, radius 8.0, soft shadows)
-    let shortcuts = state.resolved_home_shortcuts();
+    // Zero-alloc stack-resolved 2×4 Quick-Access Shortcut Grid (matches state.resolved_home_shortcuts)
+    let shortcut_palette: [[u8; 3]; 8] = [
+        [90, 56, 186],
+        [186, 82, 62],
+        [42, 148, 98],
+        [62, 118, 188],
+        [176, 128, 48],
+        [146, 72, 168],
+        [52, 148, 164],
+        [168, 76, 108],
+    ];
+    let mut shortcuts: [Option<HomeCardView<'_>>; 8] = [None; 8];
+    let mut sc_len = 0usize;
+    for card in state.home.shortcuts.iter().take(8) {
+        shortcuts[sc_len] = Some(HomeCardView {
+            uri: card.uri.as_str(),
+            title: card.title.as_str(),
+            sub: HomeCardSub::Static(card.subtitle.as_str()),
+            kind: card.kind,
+            image_url: card.image_url.as_str(),
+            accent_rgb: card.accent_rgb,
+        });
+        sc_len += 1;
+    }
+    if sc_len < 8 && !state.liked_tracks.is_empty() {
+        let has_liked = shortcuts[..sc_len]
+            .iter()
+            .flatten()
+            .any(|c| c.kind == ContentKind::LikedSongs);
+        if !has_liked {
+            let mut i = sc_len;
+            while i > 0 {
+                shortcuts[i] = shortcuts[i - 1];
+                i -= 1;
+            }
+            shortcuts[0] = Some(HomeCardView {
+                uri: "spotify:collection:tracks",
+                title: "Liked Songs",
+                sub: HomeCardSub::Static(""),
+                kind: ContentKind::LikedSongs,
+                image_url: "",
+                accent_rgb: shortcut_palette[0],
+            });
+            sc_len += 1;
+        }
+    }
+    for (i, pl) in state.playlists.iter().enumerate() {
+        if sc_len >= 8 {
+            break;
+        }
+        if !shortcuts[..sc_len].iter().flatten().any(|c| c.uri == pl.uri) {
+            shortcuts[sc_len] = Some(HomeCardView {
+                uri: pl.uri.as_str(),
+                title: pl.name.as_str(),
+                sub: HomeCardSub::Static(""),
+                kind: ContentKind::Playlist,
+                image_url: pl.best_image_url().unwrap_or(""),
+                accent_rgb: shortcut_palette[(i + 1) % shortcut_palette.len()],
+            });
+            sc_len += 1;
+        }
+    }
+    for (i, al) in state.albums.iter().enumerate() {
+        if sc_len >= 8 {
+            break;
+        }
+        if !shortcuts[..sc_len].iter().flatten().any(|c| c.uri == al.uri) {
+            shortcuts[sc_len] = Some(HomeCardView {
+                uri: al.uri.as_str(),
+                title: al.name.as_str(),
+                sub: HomeCardSub::Static(""),
+                kind: ContentKind::Album,
+                image_url: al.best_image_url().unwrap_or(""),
+                accent_rgb: shortcut_palette[(i + 4) % shortcut_palette.len()],
+            });
+            sc_len += 1;
+        }
+    }
+
     let tile_w = 275.0;
     let tile_h = 60.0;
     let gap_x = 14.0; // 4 * 275 + 3 * 14 = 1142px == CONTENT_W
     let gap_y = 14.0;
     let grid_top = 84.0 - scroll;
 
-    for (idx, card) in shortcuts.iter().take(8).enumerate() {
+    for idx in 0..sc_len {
+        let card = match shortcuts[idx] {
+            Some(c) => c,
+            None => continue,
+        };
         let col = idx % 4;
         let row = idx / 4;
         let tx = CONTENT_LEFT + col as f32 * (tile_w + gap_x);
@@ -1263,26 +1321,26 @@ fn render_home(state: &UiState, dl: &mut DrawList) {
                 tile_h,
                 8.0,
                 card.accent_rgb,
-                &card.title,
+                card.title,
                 if card.image_url.is_empty() {
                     None
                 } else {
-                    Some(card.image_url.as_str())
+                    Some(card.image_url)
                 },
                 false,
             );
         }
 
         let text_max_w = if focused { tile_w - 114.0 } else { tile_w - 78.0 };
-        dl.push(DrawCmd::Text {
-            x: tx + 72.0,
-            y: text_center_y(ty, tile_h, 15.0),
-            size: 15.0,
-            bold: true,
-            color: TEXT_PRIMARY,
-            text: card.title.clone(),
-            max_width: text_max_w,
-        });
+        dl.push_text(
+            tx + 72.0,
+            text_center_y(ty, tile_h, 15.0),
+            15.0,
+            true,
+            TEXT_PRIMARY,
+            text_max_w,
+            card.title,
+        );
 
         if focused {
             push_focus_halo(dl, tx, ty, tile_w, tile_h, 8.0);
@@ -1290,27 +1348,140 @@ fn render_home(state: &UiState, dl: &mut DrawList) {
         }
     }
 
-    // 5-Column Horizontal Shelves (204x204 rounded covers + cinema shadows + floating Play FAB on focus)
-    let shelves = state.resolved_home_shelves();
+    // Zero-alloc stack-resolved 5-Column Horizontal Shelves (matches state.resolved_home_shelves)
+    let shelf_palette: [[u8; 3]; 5] = [
+        [188, 88, 68],
+        [68, 136, 202],
+        [52, 168, 112],
+        [156, 86, 184],
+        [192, 142, 62],
+    ];
+    let mut shelves: [Option<(&str, [Option<HomeCardView<'_>>; 5], usize)>; 3] = [None; 3];
+    let mut sh_len = 0usize;
+
+    // Shelf 0: Recently Played
+    {
+        let mut s0_title = "Recently Played";
+        let mut s0_items: [Option<HomeCardView<'_>>; 5] = [None; 5];
+        let mut n = 0usize;
+        if let Some(first) = state.home.shelves.first() {
+            if !first.title.is_empty() {
+                s0_title = first.title.as_str();
+            }
+            for card in first.items.iter().take(5) {
+                s0_items[n] = Some(HomeCardView {
+                    uri: card.uri.as_str(),
+                    title: card.title.as_str(),
+                    sub: HomeCardSub::Static(card.subtitle.as_str()),
+                    kind: card.kind,
+                    image_url: card.image_url.as_str(),
+                    accent_rgb: card.accent_rgb,
+                });
+                n += 1;
+            }
+        }
+        if n == 0 {
+            for card in state.home.shortcuts.iter().take(5) {
+                s0_items[n] = Some(HomeCardView {
+                    uri: card.uri.as_str(),
+                    title: card.title.as_str(),
+                    sub: HomeCardSub::Static(card.subtitle.as_str()),
+                    kind: card.kind,
+                    image_url: card.image_url.as_str(),
+                    accent_rgb: card.accent_rgb,
+                });
+                n += 1;
+            }
+        }
+        if n > 0 {
+            shelves[sh_len] = Some((s0_title, s0_items, n));
+            sh_len += 1;
+        }
+    }
+
+    // Shelf 1: Your Playlists
+    {
+        let mut s1_items: [Option<HomeCardView<'_>>; 5] = [None; 5];
+        let mut n = 0usize;
+        for (i, pl) in state.playlists.iter().take(5).enumerate() {
+            s1_items[n] = Some(HomeCardView {
+                uri: pl.uri.as_str(),
+                title: pl.name.as_str(),
+                sub: HomeCardSub::PlaylistSongs(pl.total_tracks),
+                kind: ContentKind::Playlist,
+                image_url: pl.best_image_url().unwrap_or(""),
+                accent_rgb: shelf_palette[i % shelf_palette.len()],
+            });
+            n += 1;
+        }
+        if n == 0 && state.home.shelves.len() > 1 {
+            for card in state.home.shelves[1].items.iter().take(5) {
+                s1_items[n] = Some(HomeCardView {
+                    uri: card.uri.as_str(),
+                    title: card.title.as_str(),
+                    sub: HomeCardSub::Static(card.subtitle.as_str()),
+                    kind: card.kind,
+                    image_url: card.image_url.as_str(),
+                    accent_rgb: card.accent_rgb,
+                });
+                n += 1;
+            }
+        }
+        if n > 0 {
+            shelves[sh_len] = Some(("Your Playlists", s1_items, n));
+            sh_len += 1;
+        }
+    }
+
+    // Shelf 2: Saved Albums
+    {
+        let mut s2_items: [Option<HomeCardView<'_>>; 5] = [None; 5];
+        let mut n = 0usize;
+        for (i, al) in state.albums.iter().take(5).enumerate() {
+            s2_items[n] = Some(HomeCardView {
+                uri: al.uri.as_str(),
+                title: al.name.as_str(),
+                sub: HomeCardSub::AlbumYear(al.year().unwrap_or("")),
+                kind: ContentKind::Album,
+                image_url: al.best_image_url().unwrap_or(""),
+                accent_rgb: shelf_palette[(i + 2) % shelf_palette.len()],
+            });
+            n += 1;
+        }
+        if n == 0 && state.home.shelves.len() > 2 {
+            for card in state.home.shelves[2].items.iter().take(5) {
+                s2_items[n] = Some(HomeCardView {
+                    uri: card.uri.as_str(),
+                    title: card.title.as_str(),
+                    sub: HomeCardSub::Static(card.subtitle.as_str()),
+                    kind: card.kind,
+                    image_url: card.image_url.as_str(),
+                    accent_rgb: card.accent_rgb,
+                });
+                n += 1;
+            }
+        }
+        if n > 0 {
+            shelves[sh_len] = Some(("Saved Albums", s2_items, n));
+            sh_len += 1;
+        }
+    }
+
     let art_sz = 204.0;
     let shelf_gap = 30.5; // 5 * 204 + 4 * 30.5 = 1142px == CONTENT_W
 
-    for (s_idx, (shelf_title, cards)) in shelves.iter().enumerate() {
+    for s_idx in 0..sh_len {
+        let (shelf_title, cards, card_count) = match shelves[s_idx] {
+            Some(v) => v,
+            None => continue,
+        };
         let shelf_y = 242.0 + s_idx as f32 * 306.0 - scroll;
         if shelf_y + 290.0 < 64.0 || shelf_y > limit_y {
             continue;
         }
 
         if shelf_y >= 64.0 && shelf_y + 24.0 < limit_y {
-            dl.push(DrawCmd::Text {
-                x: CONTENT_LEFT,
-                y: shelf_y,
-                size: 22.0,
-                bold: true,
-                color: TEXT_PRIMARY,
-                text: shelf_title.clone(),
-                max_width: CONTENT_W,
-            });
+            dl.push_text(CONTENT_LEFT, shelf_y, 22.0, true, TEXT_PRIMARY, CONTENT_W, shelf_title);
         }
 
         let row_y = shelf_y + 36.0;
@@ -1318,7 +1489,11 @@ fn render_home(state: &UiState, dl: &mut DrawList) {
             continue;
         }
 
-        for (c_idx, card) in cards.iter().take(5).enumerate() {
+        for c_idx in 0..card_count {
+            let card = match cards[c_idx] {
+                Some(c) => c,
+                None => continue,
+            };
             let focused = state.focus == FocusZone::HomeShelf(s_idx, c_idx);
             let lift = if focused { 4.0 } else { 0.0 };
             let extra = if focused { 4.0 } else { 0.0 };
@@ -1334,11 +1509,11 @@ fn render_home(state: &UiState, dl: &mut DrawList) {
                 sz,
                 10.0,
                 card.accent_rgb,
-                &card.title,
+                card.title,
                 if card.image_url.is_empty() {
                     None
                 } else {
-                    Some(card.image_url.as_str())
+                    Some(card.image_url)
                 },
                 true,
             );
@@ -1350,26 +1525,46 @@ fn render_home(state: &UiState, dl: &mut DrawList) {
             }
 
             if row_y + art_sz + 26.0 < limit_y {
-                dl.push(DrawCmd::Text {
-                    x: CONTENT_LEFT + c_idx as f32 * (art_sz + shelf_gap),
-                    y: row_y + art_sz + 11.0,
-                    size: 16.0,
-                    bold: true,
-                    color: TEXT_PRIMARY,
-                    text: card.title.clone(),
-                    max_width: art_sz,
-                });
+                dl.push_text(
+                    CONTENT_LEFT + c_idx as f32 * (art_sz + shelf_gap),
+                    row_y + art_sz + 11.0,
+                    16.0,
+                    true,
+                    TEXT_PRIMARY,
+                    art_sz,
+                    card.title,
+                );
             }
             if row_y + art_sz + 46.0 < limit_y {
-                dl.push(DrawCmd::Text {
-                    x: CONTENT_LEFT + c_idx as f32 * (art_sz + shelf_gap),
-                    y: row_y + art_sz + 32.0,
-                    size: 13.0,
-                    bold: false,
-                    color: TEXT_SECONDARY,
-                    text: card.subtitle.clone(),
-                    max_width: art_sz,
-                });
+                let sx = CONTENT_LEFT + c_idx as f32 * (art_sz + shelf_gap);
+                let sy = row_y + art_sz + 32.0;
+                match card.sub {
+                    HomeCardSub::Static(s) => {
+                        dl.push_text(sx, sy, 13.0, false, TEXT_SECONDARY, art_sz, s);
+                    }
+                    HomeCardSub::PlaylistSongs(total) => {
+                        dl.push_text_fmt(
+                            sx,
+                            sy,
+                            13.0,
+                            false,
+                            TEXT_SECONDARY,
+                            art_sz,
+                            format_args!("Playlist · {} songs", total),
+                        );
+                    }
+                    HomeCardSub::AlbumYear(yr) => {
+                        dl.push_text_fmt(
+                            sx,
+                            sy,
+                            13.0,
+                            false,
+                            TEXT_SECONDARY,
+                            art_sz,
+                            format_args!("Album · {}", yr),
+                        );
+                    }
+                }
             }
         }
     }
@@ -1412,37 +1607,21 @@ fn render_collection_detail(state: &UiState, dl: &mut DrawList) {
         ContentKind::Artist => "ARTIST",
         _ => "PLAYLIST",
     };
-    dl.push(DrawCmd::Text {
-        x: tx,
-        y: top_y + 4.0,
-        size: 12.0,
-        bold: true,
-        color: SPOTIFY_GREEN_BRIGHT,
-        text: kind_label.to_string(),
-        max_width: 240.0,
-    });
-    dl.push(DrawCmd::Text {
-        x: tx,
-        y: top_y + 24.0,
-        size: 34.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: title.to_string(),
-        max_width: 640.0,
-    });
-    dl.push(DrawCmd::Text {
-        x: tx,
-        y: top_y + 66.0,
-        size: 14.0,
-        bold: false,
-        color: TEXT_SECONDARY,
-        text: if col.subtitle.is_empty() {
-            format!("{} tracks", col.tracks.len())
-        } else {
-            col.subtitle.clone()
-        },
-        max_width: 600.0,
-    });
+    dl.push_text(tx, top_y + 4.0, 12.0, true, SPOTIFY_GREEN_BRIGHT, 240.0, kind_label);
+    dl.push_text(tx, top_y + 24.0, 34.0, true, TEXT_PRIMARY, 640.0, title);
+    if col.subtitle.is_empty() {
+        dl.push_text_fmt(
+            tx,
+            top_y + 66.0,
+            14.0,
+            false,
+            TEXT_SECONDARY,
+            600.0,
+            format_args!("{} tracks", col.tracks.len()),
+        );
+    } else {
+        dl.push_text(tx, top_y + 66.0, 14.0, false, TEXT_SECONDARY, 600.0, &col.subtitle);
+    }
 
     // Glowing #1ED760 circular Play FAB (48px) + frosted Shuffle circular button (42px)
     let play_cy = top_y + 120.0;
@@ -1495,27 +1674,11 @@ fn render_collection_detail(state: &UiState, dl: &mut DrawList) {
     let limit_y = content_bottom_limit(state);
 
     if col.loading && col.tracks.is_empty() {
-        dl.push(DrawCmd::Text {
-            x: CONTENT_LEFT + 18.0,
-            y: list_top + 20.0,
-            size: 16.0,
-            bold: false,
-            color: TEXT_SECONDARY,
-            text: "Loading tracks...".to_string(),
-            max_width: 400.0,
-        });
+        dl.push_text(CONTENT_LEFT + 18.0, list_top + 20.0, 16.0, false, TEXT_SECONDARY, 400.0, "Loading tracks...");
         return;
     }
     if col.tracks.is_empty() {
-        dl.push(DrawCmd::Text {
-            x: CONTENT_LEFT + 18.0,
-            y: list_top + 20.0,
-            size: 16.0,
-            bold: false,
-            color: TEXT_MUTED,
-            text: "No tracks in this collection.".to_string(),
-            max_width: 400.0,
-        });
+        dl.push_text(CONTENT_LEFT + 18.0, list_top + 20.0, 16.0, false, TEXT_MUTED, 400.0, "No tracks in this collection.");
         return;
     }
 
@@ -1547,42 +1710,30 @@ fn render_collection_detail(state: &UiState, dl: &mut DrawList) {
 // ============================================================================
 
 fn render_now_playing(state: &UiState, s: &Strings, dl: &mut DrawList) {
-    let (title, artist, album_name, img_url, duration_ms) =
-        if let Some(tr) = state.playback.track.as_ref() {
-            (
-                tr.name.clone(),
-                tr.artists_display(),
-                tr.album.name.clone(),
-                tr.album.best_image_url().map(|u| u.to_string()),
-                tr.duration_ms,
-            )
-        } else {
-            (
-                "Nothing Playing".to_string(),
-                "Choose something to play on your TV".to_string(),
-                String::new(),
-                None,
-                0,
-            )
-        };
+    let tr_opt = state.playback.track.as_ref();
+    let title: &str = tr_opt.map(|t| t.name.as_str()).unwrap_or("Nothing Playing");
+    let album_name: &str = tr_opt.map(|t| t.album.name.as_str()).unwrap_or("");
+    let img_url: Option<&str> = tr_opt.and_then(|t| t.album.best_image_url());
+    let duration_ms: u32 = tr_opt.map(|t| t.duration_ms).unwrap_or(0);
 
     // Top bar: PLAYING FROM <CONTEXT> left + frosted glass device pill right
-    let playing_from = if let Some(ref ctx) = state.playback.context {
-        format!("PLAYING FROM {}", ctx.title.to_ascii_uppercase())
-    } else if !album_name.is_empty() {
-        format!("PLAYING FROM {}", album_name.to_ascii_uppercase())
-    } else {
-        "NOW PLAYING".to_string()
-    };
-    dl.push(DrawCmd::Text {
-        x: 96.0,
-        y: 30.0,
-        size: 13.0,
-        bold: true,
-        color: TEXT_SECONDARY,
-        text: playing_from,
-        max_width: 680.0,
-    });
+    {
+        let mut pf = dl.take_string(48);
+        if let Some(ref ctx) = state.playback.context {
+            pf.push_str("PLAYING FROM ");
+            for ch in ctx.title.chars() {
+                pf.push(ch.to_ascii_uppercase());
+            }
+        } else if !album_name.is_empty() {
+            pf.push_str("PLAYING FROM ");
+            for ch in album_name.chars() {
+                pf.push(ch.to_ascii_uppercase());
+            }
+        } else {
+            pf.push_str("NOW PLAYING");
+        }
+        dl.push_text_buf(96.0, 30.0, 13.0, true, TEXT_SECONDARY, 680.0, pf);
+    }
     if let Some(ref dev) = state.playback.device {
         let dw = (dev.name.chars().count() as f32 * 7.8 + 40.0).clamp(130.0, 290.0);
         let dx = 1184.0 - dw;
@@ -1595,15 +1746,7 @@ fn render_now_playing(state: &UiState, s: &Strings, dl: &mut DrawList) {
             radius: 4.0,
             color: SPOTIFY_GREEN_BRIGHT,
         });
-        dl.push(DrawCmd::Text {
-            x: dx + 27.0,
-            y: 30.0,
-            size: 13.0,
-            bold: false,
-            color: TEXT_PRIMARY,
-            text: dev.name.clone(),
-            max_width: dw - 38.0,
-        });
+        dl.push_text(dx + 27.0, 30.0, 13.0, false, TEXT_PRIMARY, dw - 38.0, &dev.name);
     }
 
     // Left: massive 348x348 rounded (14px) cover art with 3-layer cinema drop shadow
@@ -1617,9 +1760,9 @@ fn render_now_playing(state: &UiState, s: &Strings, dl: &mut DrawList) {
         art_sz,
         art_sz,
         14.0,
-        accent_from_str(&album_name),
-        &album_name,
-        img_url.as_deref(),
+        accent_from_str(album_name),
+        album_name,
+        img_url,
         true,
     );
 
@@ -1627,44 +1770,26 @@ fn render_now_playing(state: &UiState, s: &Strings, dl: &mut DrawList) {
     let info_x = 492.0;
     let info_w = 692.0;
     if !album_name.is_empty() {
-        dl.push(DrawCmd::Text {
-            x: info_x,
-            y: 140.0,
-            size: 13.0,
-            bold: true,
-            color: SPOTIFY_GREEN_BRIGHT,
-            text: album_name.to_ascii_uppercase(),
-            max_width: info_w,
-        });
+        dl.push_text_upper(info_x, 140.0, 13.0, true, SPOTIFY_GREEN_BRIGHT, info_w, album_name);
     }
-    dl.push(DrawCmd::Text {
-        x: info_x,
-        y: 166.0,
-        size: 40.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: title,
-        max_width: info_w,
-    });
-    dl.push(DrawCmd::Text {
-        x: info_x,
-        y: 222.0,
-        size: 23.0,
-        bold: false,
-        color: [0xD4, 0xD4, 0xDC, 255],
-        text: artist,
-        max_width: info_w,
-    });
+    dl.push_text(info_x, 166.0, 40.0, true, TEXT_PRIMARY, info_w, title);
+    if let Some(tr) = tr_opt {
+        let mut art_buf = dl.take_string(32);
+        write_artists_into(tr, &mut art_buf);
+        dl.push_text_buf(info_x, 222.0, 23.0, false, [0xD4, 0xD4, 0xDC, 255], info_w, art_buf);
+    } else {
+        dl.push_text(
+            info_x,
+            222.0,
+            23.0,
+            false,
+            [0xD4, 0xD4, 0xDC, 255],
+            info_w,
+            "Choose something to play on your TV",
+        );
+    }
     if !album_name.is_empty() {
-        dl.push(DrawCmd::Text {
-            x: info_x,
-            y: 260.0,
-            size: 16.0,
-            bold: false,
-            color: [0x8E, 0x8E, 0x98, 255],
-            text: album_name,
-            max_width: info_w,
-        });
+        dl.push_text(info_x, 260.0, 16.0, false, [0x8E, 0x8E, 0x98, 255], info_w, album_name);
     }
 
     // Subtle frosted audio quality pill
@@ -1675,36 +1800,24 @@ fn render_now_playing(state: &UiState, s: &Strings, dl: &mut DrawList) {
     };
     let qw = (measure_text_width(quality, 12.5, true) + 28.0).clamp(130.0, 320.0);
     push_glass_surface(dl, info_x, 306.0, qw, 28.0, 14.0, [255, 255, 255, 16], 24);
-    dl.push(DrawCmd::Text {
-        x: text_center_x(info_x, qw, quality, 12.5, true),
-        y: text_center_y(306.0, 28.0, 12.5),
-        size: 12.5,
-        bold: true,
-        color: TEXT_SECONDARY,
-        text: quality.to_string(),
-        max_width: qw - 16.0,
-    });
+    dl.push_text(
+        text_center_x(info_x, qw, quality, 12.5, true),
+        text_center_y(306.0, 28.0, 12.5),
+        12.5,
+        true,
+        TEXT_SECONDARY,
+        qw - 16.0,
+        quality,
+    );
 
     // Clean "UP NEXT" preview line
     if let Some(next_tr) = state.queue_up_next.first() {
-        dl.push(DrawCmd::Text {
-            x: info_x,
-            y: 364.0,
-            size: 12.0,
-            bold: true,
-            color: TEXT_MUTED,
-            text: "UP NEXT".to_string(),
-            max_width: 120.0,
-        });
-        dl.push(DrawCmd::Text {
-            x: info_x,
-            y: 384.0,
-            size: 15.0,
-            bold: false,
-            color: TEXT_SECONDARY,
-            text: format!("{} — {}", next_tr.name, next_tr.artists_display()),
-            max_width: info_w,
-        });
+        dl.push_text(info_x, 364.0, 12.0, true, TEXT_MUTED, 120.0, "UP NEXT");
+        let mut up_buf = dl.take_string(next_tr.name.len() + 32);
+        up_buf.push_str(&next_tr.name);
+        up_buf.push_str(" — ");
+        write_artists_into(next_tr, &mut up_buf);
+        dl.push_text_buf(info_x, 384.0, 15.0, false, TEXT_SECONDARY, info_w, up_buf);
     }
 
     // Full-width sleek 5px interactive timeline / scrub bar
@@ -1765,38 +1878,29 @@ fn render_now_playing(state: &UiState, s: &Strings, dl: &mut DrawList) {
             color: FOCUS_WHITE,
         });
     }
-    dl.push(DrawCmd::Text {
-        x: bar_x,
-        y: bar_y + 16.0,
-        size: 14.0,
-        bold: false,
-        color: TEXT_SECONDARY,
-        text: format_ms(state.playback.progress_ms),
-        max_width: 80.0,
-    });
+    {
+        let mut prog_str = dl.take_string(8);
+        write_ms_into(state.playback.progress_ms, &mut prog_str);
+        dl.push_text_buf(bar_x, bar_y + 16.0, 14.0, false, TEXT_SECONDARY, 80.0, prog_str);
+    }
     if scrub_focused {
         let hint = "LEFT -10s  ·  RIGHT +10s";
-        dl.push(DrawCmd::Text {
-            x: text_center_x(bar_x, bar_w, hint, 13.0, true),
-            y: bar_y + 16.0,
-            size: 13.0,
-            bold: true,
-            color: SPOTIFY_GREEN_BRIGHT,
-            text: hint.to_string(),
-            max_width: 260.0,
-        });
+        dl.push_text(
+            text_center_x(bar_x, bar_w, hint, 13.0, true),
+            bar_y + 16.0,
+            13.0,
+            true,
+            SPOTIFY_GREEN_BRIGHT,
+            260.0,
+            hint,
+        );
     }
-    let dur_str = format_ms(duration_ms);
-    let dur_w = measure_text_width(&dur_str, 14.0, false);
-    dl.push(DrawCmd::Text {
-        x: bar_x + bar_w - dur_w,
-        y: bar_y + 16.0,
-        size: 14.0,
-        bold: false,
-        color: TEXT_SECONDARY,
-        text: dur_str,
-        max_width: 64.0,
-    });
+    {
+        let mut dur_str = dl.take_string(8);
+        write_ms_into(duration_ms, &mut dur_str);
+        let dur_w = measure_text_width(&dur_str, 14.0, false);
+        dl.push_text_buf(bar_x + bar_w - dur_w, bar_y + 16.0, 14.0, false, TEXT_SECONDARY, 64.0, dur_str);
+    }
 
     // Polished Transport Dock (y = 582)
     let cy = 582.0;
@@ -1979,15 +2083,7 @@ fn render_now_playing(state: &UiState, s: &Strings, dl: &mut DrawList) {
             radius: 4.0,
             color: dot_col,
         });
-        dl.push(DrawCmd::Text {
-            x: hx + 14.0,
-            y: text_center_y(hy_row, hy_h, 12.5),
-            size: 12.5,
-            bold: false,
-            color: TEXT_MUTED,
-            text: label.to_string(),
-            max_width: lw + 12.0,
-        });
+        dl.push_text(hx + 14.0, text_center_y(hy_row, hy_h, 12.5), 12.5, false, TEXT_MUTED, lw + 12.0, label);
         hx += 14.0 + lw + hint_gap;
     }
 }
@@ -2023,15 +2119,7 @@ fn render_np_icon_btn(
     });
     if focused {
         let lw = measure_text_width(label, 12.5, true);
-        dl.push(DrawCmd::Text {
-            x: cx - lw * 0.5,
-            y: cy + dia * 0.5 + 8.0,
-            size: 12.5,
-            bold: true,
-            color: TEXT_PRIMARY,
-            text: label.to_string(),
-            max_width: 140.0,
-        });
+        dl.push_text(cx - lw * 0.5, cy + dia * 0.5 + 8.0, 12.5, true, TEXT_PRIMARY, 140.0, label);
     }
 }
 
@@ -2040,18 +2128,11 @@ fn render_np_icon_btn(
 // ============================================================================
 
 fn render_lyrics(state: &UiState, s: &Strings, dl: &mut DrawList) {
-    let (title, artist, album_name, img_url, duration_ms) =
-        if let Some(tr) = state.playback.track.as_ref() {
-            (
-                tr.name.clone(),
-                tr.artists_display(),
-                tr.album.name.clone(),
-                tr.album.best_image_url().map(|u| u.to_string()),
-                tr.duration_ms,
-            )
-        } else {
-            (s.lyrics_title.to_string(), String::new(), String::new(), None, 0)
-        };
+    let tr_opt = state.playback.track.as_ref();
+    let title: &str = tr_opt.map(|t| t.name.as_str()).unwrap_or(s.lyrics_title);
+    let album_name: &str = tr_opt.map(|t| t.album.name.as_str()).unwrap_or("");
+    let img_url: Option<&str> = tr_opt.and_then(|t| t.album.best_image_url());
+    let duration_ms: u32 = tr_opt.map(|t| t.duration_ms).unwrap_or(0);
 
     let left_x = 76.0;
     push_cover_art(
@@ -2061,29 +2142,19 @@ fn render_lyrics(state: &UiState, s: &Strings, dl: &mut DrawList) {
         252.0,
         252.0,
         12.0,
-        accent_from_str(&album_name),
-        &album_name,
-        img_url.as_deref(),
+        accent_from_str(album_name),
+        album_name,
+        img_url,
         true,
     );
-    dl.push(DrawCmd::Text {
-        x: left_x,
-        y: 378.0,
-        size: 22.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: title,
-        max_width: 280.0,
-    });
-    dl.push(DrawCmd::Text {
-        x: left_x,
-        y: 412.0,
-        size: 15.5,
-        bold: false,
-        color: TEXT_SECONDARY,
-        text: artist,
-        max_width: 280.0,
-    });
+    dl.push_text(left_x, 378.0, 22.0, true, TEXT_PRIMARY, 280.0, title);
+    if let Some(tr) = tr_opt {
+        let mut art_buf = dl.take_string(32);
+        write_artists_into(tr, &mut art_buf);
+        dl.push_text_buf(left_x, 412.0, 15.5, false, TEXT_SECONDARY, 280.0, art_buf);
+    } else {
+        dl.push_text(left_x, 412.0, 15.5, false, TEXT_SECONDARY, 280.0, "");
+    }
 
     let pb_y = 458.0;
     dl.push(DrawCmd::Rect {
@@ -2109,54 +2180,24 @@ fn render_lyrics(state: &UiState, s: &Strings, dl: &mut DrawList) {
             color: SPOTIFY_GREEN_BRIGHT,
         });
     }
-    dl.push(DrawCmd::Text {
-        x: left_x,
-        y: pb_y + 12.0,
-        size: 13.0,
-        bold: false,
-        color: TEXT_SECONDARY,
-        text: format!(
-            "{} / {}",
-            format_ms(state.playback.progress_ms),
-            format_ms(duration_ms)
-        ),
-        max_width: 252.0,
-    });
+    {
+        let mut tbuf = dl.take_string(16);
+        write_ms_into(state.playback.progress_ms, &mut tbuf);
+        tbuf.push_str(" / ");
+        write_ms_into(duration_ms, &mut tbuf);
+        dl.push_text_buf(left_x, pb_y + 12.0, 13.0, false, TEXT_SECONDARY, 252.0, tbuf);
+    }
 
     let lx = 416.0;
     let lw = if state.lyrics_auto_sync { 800.0 } else { 584.0 };
-    dl.push(DrawCmd::Text {
-        x: lx,
-        y: 32.0,
-        size: 13.0,
-        bold: true,
-        color: SPOTIFY_GREEN_BRIGHT,
-        text: s.lyrics_title.to_ascii_uppercase(),
-        max_width: 240.0,
-    });
+    dl.push_text_upper(lx, 32.0, 13.0, true, SPOTIFY_GREEN_BRIGHT, 240.0, s.lyrics_title);
 
     if state.lyrics.instrumental {
-        dl.push(DrawCmd::Text {
-            x: lx,
-            y: 280.0,
-            size: 28.0,
-            bold: true,
-            color: TEXT_SECONDARY,
-            text: s.lyrics_instrumental.to_string(),
-            max_width: lw,
-        });
+        dl.push_text(lx, 280.0, 28.0, true, TEXT_SECONDARY, lw, s.lyrics_instrumental);
         return;
     }
     if state.lyrics.lines.is_empty() {
-        dl.push(DrawCmd::Text {
-            x: lx,
-            y: 280.0,
-            size: 24.0,
-            bold: true,
-            color: TEXT_MUTED,
-            text: s.lyrics_unavailable.to_string(),
-            max_width: lw,
-        });
+        dl.push_text(lx, 280.0, 24.0, true, TEXT_MUTED, lw, s.lyrics_unavailable);
         return;
     }
 
@@ -2193,19 +2234,19 @@ fn render_lyrics(state: &UiState, s: &Strings, dl: &mut DrawList) {
             });
         }
         let fsz = if is_active || is_focused { 28.0 } else { 21.0 };
-        dl.push(DrawCmd::Text {
-            x: lx,
-            y: if is_focused { text_center_y(ly - 10.0, 50.0, fsz) } else { ly },
-            size: fsz,
-            bold: true,
-            color: if is_active || is_focused {
+        dl.push_text(
+            lx,
+            if is_focused { text_center_y(ly - 10.0, 50.0, fsz) } else { ly },
+            fsz,
+            true,
+            if is_active || is_focused {
                 TEXT_PRIMARY
             } else {
                 with_alpha(TEXT_PRIMARY, 110)
             },
-            text: line.text.clone(),
-            max_width: lw - 12.0,
-        });
+            lw - 12.0,
+            &line.text,
+        );
     }
 
     // Prominent right-side "Синхронизировать" / "Sync" pill button when auto-sync is paused
@@ -2230,53 +2271,19 @@ fn render_lyrics(state: &UiState, s: &Strings, dl: &mut DrawList) {
 // ============================================================================
 
 fn render_queue(state: &UiState, s: &Strings, dl: &mut DrawList) {
-    dl.push(DrawCmd::Text {
-        x: CONTENT_LEFT,
-        y: 26.0,
-        size: 34.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: s.nav_queue.to_string(),
-        max_width: 400.0,
-    });
-
-    dl.push(DrawCmd::Text {
-        x: CONTENT_LEFT,
-        y: 82.0,
-        size: 13.0,
-        bold: true,
-        color: SPOTIFY_GREEN_BRIGHT,
-        text: s.queue_now_playing.to_ascii_uppercase(),
-        max_width: 240.0,
-    });
+    dl.push_text(CONTENT_LEFT, 26.0, 34.0, true, TEXT_PRIMARY, 400.0, s.nav_queue);
+    dl.push_text_upper(CONTENT_LEFT, 82.0, 13.0, true, SPOTIFY_GREEN_BRIGHT, 240.0, s.queue_now_playing);
     if let Some(tr) = state.playback.track.as_ref() {
         render_spotifast_track_row(dl, CONTENT_LEFT, 106.0, CONTENT_W, 54.0, 1, tr, false, true);
     }
-
-    dl.push(DrawCmd::Text {
-        x: CONTENT_LEFT,
-        y: 180.0,
-        size: 13.0,
-        bold: true,
-        color: TEXT_SECONDARY,
-        text: s.queue_up_next.to_ascii_uppercase(),
-        max_width: 240.0,
-    });
+    dl.push_text_upper(CONTENT_LEFT, 180.0, 13.0, true, TEXT_SECONDARY, 240.0, s.queue_up_next);
     render_track_table_header(dl, CONTENT_LEFT, 206.0, CONTENT_W);
 
     let list_top = 236.0;
     let limit_y = content_bottom_limit(state);
 
     if state.queue_up_next.is_empty() {
-        dl.push(DrawCmd::Text {
-            x: CONTENT_LEFT + 18.0,
-            y: list_top + 20.0,
-            size: 16.0,
-            bold: false,
-            color: TEXT_MUTED,
-            text: s.queue_empty.to_string(),
-            max_width: 400.0,
-        });
+        dl.push_text(CONTENT_LEFT + 18.0, list_top + 20.0, 16.0, false, TEXT_MUTED, 400.0, s.queue_empty);
         return;
     }
 
@@ -2305,15 +2312,7 @@ fn render_queue(state: &UiState, s: &Strings, dl: &mut DrawList) {
 // ============================================================================
 
 fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
-    dl.push(DrawCmd::Text {
-        x: CONTENT_LEFT,
-        y: 26.0,
-        size: 34.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: s.library_title.to_string(),
-        max_width: 400.0,
-    });
+    dl.push_text(CONTENT_LEFT, 26.0, 34.0, true, TEXT_PRIMARY, 400.0, s.library_title);
 
     // Clean modern 5-category tabs: Playlists | Liked Songs | Albums | Artists | Podcasts
     let tabs: [(LibraryTab, &str); 5] = [
@@ -2340,21 +2339,21 @@ fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
             push_glass_surface(dl, tx, tab_y, tw, tab_h, 19.0, SPOTIFY_GREEN_DIM, 20);
         }
 
-        dl.push(DrawCmd::Text {
-            x: text_center_x(tx, tw, label, 15.5, bold),
-            y: text_center_y(tab_y, tab_h, 15.5),
-            size: 15.5,
+        dl.push_text(
+            text_center_x(tx, tw, label, 15.5, bold),
+            text_center_y(tab_y, tab_h, 15.5),
+            15.5,
             bold,
-            color: if focused {
+            if focused {
                 TEXT_PRIMARY
             } else if active {
                 SPOTIFY_GREEN_BRIGHT
             } else {
                 TEXT_SECONDARY
             },
-            text: label.to_string(),
-            max_width: tw - 16.0,
-        });
+            tw - 16.0,
+            label,
+        );
 
         // Sleek emerald underline ONLY when active and NOT focused (zero double-border clutter!)
         if active && !focused {
@@ -2377,15 +2376,7 @@ fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
         render_track_table_header(dl, CONTENT_LEFT, 142.0, CONTENT_W);
         let list_top = 172.0;
         if state.liked_tracks.is_empty() {
-            dl.push(DrawCmd::Text {
-                x: CONTENT_LEFT + 18.0,
-                y: list_top + 20.0,
-                size: 16.0,
-                bold: false,
-                color: TEXT_MUTED,
-                text: s.library_empty.to_string(),
-                max_width: 400.0,
-            });
+            dl.push_text(CONTENT_LEFT + 18.0, list_top + 20.0, 16.0, false, TEXT_MUTED, 400.0, s.library_empty);
             return;
         }
         let playing_uri = state.playback.track.as_ref().map(|t| t.uri.as_str());
@@ -2413,69 +2404,17 @@ fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
     }
 
     // Playlists / Albums / Artists / Podcasts: clean isolated 5-column rounded artwork grid
-    // On Playlists tab, card 0 is the dedicated Liked Songs hero card followed by user playlists.
-    let cards: Vec<(String, String, Option<String>, bool)> = match state.library_tab {
-        LibraryTab::Playlists => {
-            let mut out = Vec::with_capacity(1 + state.playlists.len());
-            out.push((
-                s.library_liked_songs.to_string(),
-                format!("{} {}", state.liked_tracks.len(), s.detail_tracks_count),
-                None,
-                true,
-            ));
-            for p in &state.playlists {
-                out.push((
-                    p.name.clone(),
-                    format!("{} {}", p.total_tracks, s.detail_tracks_count),
-                    p.best_image_url().map(|u| u.to_string()),
-                    false,
-                ));
-            }
-            out
-        }
-        LibraryTab::Albums => state
-            .albums
-            .iter()
-            .map(|a| {
-                (
-                    a.name.clone(),
-                    a.year().unwrap_or("Album").to_string(),
-                    a.best_image_url().map(|u| u.to_string()),
-                    false,
-                )
-            })
-            .collect(),
-        LibraryTab::Artists => state
-            .artists
-            .iter()
-            .map(|a| (a.name.clone(), s.library_artists.to_string(), None, false))
-            .collect(),
-        LibraryTab::Podcasts => state
-            .shows
-            .iter()
-            .map(|sh| {
-                (
-                    sh.name.clone(),
-                    sh.publisher.clone(),
-                    sh.best_image_url().map(|u| u.to_string()),
-                    false,
-                )
-            })
-            .collect(),
-        LibraryTab::LikedSongs => Vec::new(),
-    };
-
+    // Zero-alloc direct iteration (no intermediate Vec<String>).
     let body_top = 148.0;
-    if cards.is_empty() {
-        dl.push(DrawCmd::Text {
-            x: CONTENT_LEFT,
-            y: body_top + 20.0,
-            size: 16.0,
-            bold: false,
-            color: TEXT_MUTED,
-            text: s.library_empty.to_string(),
-            max_width: 400.0,
-        });
+    let total_cards = match state.library_tab {
+        LibraryTab::Playlists => 1 + state.playlists.len(),
+        LibraryTab::Albums => state.albums.len(),
+        LibraryTab::Artists => state.artists.len(),
+        LibraryTab::Podcasts => state.shows.len(),
+        LibraryTab::LikedSongs => 0,
+    };
+    if total_cards == 0 {
+        dl.push_text(CONTENT_LEFT, body_top + 20.0, 16.0, false, TEXT_MUTED, 400.0, s.library_empty);
         return;
     }
 
@@ -2484,7 +2423,17 @@ fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
     let row_step = 282.0;
     let is_artist = state.library_tab == LibraryTab::Artists;
 
-    for (idx, (title, subtitle, img_url, is_liked_hero)) in cards.iter().enumerate() {
+    enum LibSub<'a> {
+        Str(&'a str),
+        Count(usize, &'a str),
+    }
+
+    let draw_lib_card = |dl: &mut DrawList,
+                         idx: usize,
+                         title: &str,
+                         sub: LibSub<'_>,
+                         img_url: Option<&str>,
+                         is_liked_hero: bool| {
         let col = idx % 5;
         let row = idx / 5;
         let focused = state.focus == FocusZone::LibraryItem(idx);
@@ -2494,11 +2443,11 @@ fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
         let cx = CONTENT_LEFT + col as f32 * (art_sz + gap_x) - extra * 0.5;
         let cy = body_top + row as f32 * row_step - state.scroll_y - lift;
         if cy + sz < body_top - 4.0 || cy > limit_y {
-            continue;
+            return;
         }
         let rad = if is_artist { sz * 0.5 } else { 10.0 };
 
-        if *is_liked_hero {
+        if is_liked_hero {
             push_soft_shadow(dl, cx, cy, sz, sz, rad, 12.0, 155);
             push_liked_songs_art(dl, cx, cy, sz, sz, rad);
         } else {
@@ -2511,7 +2460,7 @@ fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
                 rad,
                 accent_from_str(title),
                 title,
-                img_url.as_deref(),
+                img_url,
                 true,
             );
         }
@@ -2524,27 +2473,79 @@ fn render_library(state: &UiState, s: &Strings, dl: &mut DrawList) {
         let base_x = CONTENT_LEFT + col as f32 * (art_sz + gap_x);
         let base_y = body_top + row as f32 * row_step - state.scroll_y;
         if base_y + art_sz + 26.0 < limit_y {
-            dl.push(DrawCmd::Text {
-                x: base_x,
-                y: base_y + art_sz + 11.0,
-                size: 16.0,
-                bold: true,
-                color: TEXT_PRIMARY,
-                text: title.clone(),
-                max_width: art_sz,
-            });
+            dl.push_text(base_x, base_y + art_sz + 11.0, 16.0, true, TEXT_PRIMARY, art_sz, title);
         }
         if base_y + art_sz + 46.0 < limit_y {
-            dl.push(DrawCmd::Text {
-                x: base_x,
-                y: base_y + art_sz + 32.0,
-                size: 13.0,
-                bold: false,
-                color: TEXT_SECONDARY,
-                text: subtitle.clone(),
-                max_width: art_sz,
-            });
+            match sub {
+                LibSub::Str(txt) => {
+                    dl.push_text(base_x, base_y + art_sz + 32.0, 13.0, false, TEXT_SECONDARY, art_sz, txt);
+                }
+                LibSub::Count(n, unit) => {
+                    dl.push_text_fmt(
+                        base_x,
+                        base_y + art_sz + 32.0,
+                        13.0,
+                        false,
+                        TEXT_SECONDARY,
+                        art_sz,
+                        format_args!("{} {}", n, unit),
+                    );
+                }
+            }
         }
+    };
+
+    match state.library_tab {
+        LibraryTab::Playlists => {
+            draw_lib_card(
+                dl,
+                0,
+                s.library_liked_songs,
+                LibSub::Count(state.liked_tracks.len(), s.detail_tracks_count),
+                None,
+                true,
+            );
+            for (i, p) in state.playlists.iter().enumerate() {
+                draw_lib_card(
+                    dl,
+                    i + 1,
+                    &p.name,
+                    LibSub::Count(p.total_tracks as usize, s.detail_tracks_count),
+                    p.best_image_url(),
+                    false,
+                );
+            }
+        }
+        LibraryTab::Albums => {
+            for (i, a) in state.albums.iter().enumerate() {
+                draw_lib_card(
+                    dl,
+                    i,
+                    &a.name,
+                    LibSub::Str(a.year().unwrap_or("Album")),
+                    a.best_image_url(),
+                    false,
+                );
+            }
+        }
+        LibraryTab::Artists => {
+            for (i, a) in state.artists.iter().enumerate() {
+                draw_lib_card(dl, i, &a.name, LibSub::Str(s.library_artists), None, false);
+            }
+        }
+        LibraryTab::Podcasts => {
+            for (i, sh) in state.shows.iter().enumerate() {
+                draw_lib_card(
+                    dl,
+                    i,
+                    &sh.name,
+                    LibSub::Str(&sh.publisher),
+                    sh.best_image_url(),
+                    false,
+                );
+            }
+        }
+        LibraryTab::LikedSongs => {}
     }
 }
 
@@ -2566,20 +2567,27 @@ fn render_search(state: &UiState, s: &Strings, dl: &mut DrawList) {
         color: TEXT_SECONDARY,
         icon_idx: IconId::Search as usize,
     });
-    let (query_text, query_color) = if state.search_query.is_empty() {
-        (s.search_placeholder.to_string(), TEXT_MUTED)
+    if state.search_query.is_empty() {
+        dl.push_text(
+            box_x + 48.0,
+            box_y + 14.0,
+            17.0,
+            false,
+            TEXT_MUTED,
+            box_w - 68.0,
+            s.search_placeholder,
+        );
     } else {
-        (format!("{}|", state.search_query), TEXT_PRIMARY)
-    };
-    dl.push(DrawCmd::Text {
-        x: box_x + 48.0,
-        y: box_y + 14.0,
-        size: 17.0,
-        bold: !state.search_query.is_empty(),
-        color: query_color,
-        text: query_text,
-        max_width: box_w - 68.0,
-    });
+        dl.push_text_fmt(
+            box_x + 48.0,
+            box_y + 14.0,
+            17.0,
+            true,
+            TEXT_PRIMARY,
+            box_w - 68.0,
+            format_args!("{}|", state.search_query),
+        );
+    }
 
     // Left compact frosted TV Keyboard
     let kb_x = CONTENT_LEFT;
@@ -2648,11 +2656,22 @@ fn render_search(state: &UiState, s: &Strings, dl: &mut DrawList) {
         fx += fw + 10.0;
     }
 
-    let items = state.resolved_search_items();
     let list_top = 144.0;
     let limit_y = content_bottom_limit(state);
+    let total_items = match state.search_filter {
+        SearchFilter::All => {
+            state.search_results.tracks.len()
+                + state.search_results.playlists.len()
+                + state.search_results.albums.len()
+                + state.search_results.artists.len()
+        }
+        SearchFilter::Tracks => state.search_results.tracks.len(),
+        SearchFilter::Playlists => state.search_results.playlists.len(),
+        SearchFilter::Albums => state.search_results.albums.len(),
+        SearchFilter::Artists => state.search_results.artists.len(),
+    };
 
-    if items.is_empty() {
+    if total_items == 0 {
         let msg = if state.search_pending {
             "Searching..."
         } else if state.search_query.trim().is_empty() {
@@ -2660,23 +2679,28 @@ fn render_search(state: &UiState, s: &Strings, dl: &mut DrawList) {
         } else {
             s.search_no_results
         };
-        dl.push(DrawCmd::Text {
-            x: res_x + 8.0,
-            y: list_top + 20.0,
-            size: 16.0,
-            bold: false,
-            color: TEXT_MUTED,
-            text: msg.to_string(),
-            max_width: res_w - 16.0,
-        });
+        dl.push_text(res_x + 8.0, list_top + 20.0, 16.0, false, TEXT_MUTED, res_w - 16.0, msg);
         return;
     }
 
+    enum SearchSub<'a> {
+        Track(&'a Track),
+        PlaylistTracks(u32),
+        AlbumYear(&'a str),
+        Static(&'a str),
+    }
+
     let row_h = 56.0;
-    for (idx, item) in items.iter().enumerate() {
+    let draw_search_row = |dl: &mut DrawList,
+                           idx: usize,
+                           title: &str,
+                           sub: SearchSub<'_>,
+                           right_ms: Option<u32>,
+                           image_url: Option<&str>,
+                           kind: ContentKind| {
         let ry = list_top + idx as f32 * (row_h + 2.0) - state.scroll_y;
         if ry < list_top - 4.0 || ry > limit_y {
-            continue;
+            return;
         }
         let focused = state.focus == FocusZone::SearchResult(idx);
         if focused {
@@ -2684,11 +2708,7 @@ fn render_search(state: &UiState, s: &Strings, dl: &mut DrawList) {
             push_focus_halo(dl, res_x, ry, res_w, row_h, 8.0);
         }
 
-        let art_r = if item.kind == ContentKind::Artist {
-            21.0
-        } else {
-            6.0
-        };
+        let art_r = if kind == ContentKind::Artist { 21.0 } else { 6.0 };
         push_cover_art(
             dl,
             res_x + 10.0,
@@ -2696,44 +2716,112 @@ fn render_search(state: &UiState, s: &Strings, dl: &mut DrawList) {
             42.0,
             42.0,
             art_r,
-            accent_from_str(&item.title),
-            &item.title,
-            if item.image_url.is_empty() {
-                None
-            } else {
-                Some(item.image_url.as_str())
-            },
+            accent_from_str(title),
+            title,
+            image_url,
             false,
         );
 
-        dl.push(DrawCmd::Text {
-            x: res_x + 64.0,
-            y: ry + 9.0,
-            size: 15.5,
-            bold: true,
-            color: TEXT_PRIMARY,
-            text: item.title.clone(),
-            max_width: res_w - 144.0,
-        });
-        dl.push(DrawCmd::Text {
-            x: res_x + 64.0,
-            y: ry + 31.0,
-            size: 13.0,
-            bold: false,
-            color: TEXT_SECONDARY,
-            text: item.subtitle.clone(),
-            max_width: res_w - 144.0,
-        });
-        if !item.right_meta.is_empty() {
-            dl.push(DrawCmd::Text {
-                x: res_x + res_w - 60.0,
-                y: ry + 20.0,
-                size: 13.5,
-                bold: false,
-                color: TEXT_SECONDARY,
-                text: item.right_meta.clone(),
-                max_width: 52.0,
-            });
+        dl.push_text(res_x + 64.0, ry + 9.0, 15.5, true, TEXT_PRIMARY, res_w - 144.0, title);
+        match sub {
+            SearchSub::Track(tr) => {
+                let mut art_buf = dl.take_string(32);
+                write_artists_into(tr, &mut art_buf);
+                dl.push_text_buf(res_x + 64.0, ry + 31.0, 13.0, false, TEXT_SECONDARY, res_w - 144.0, art_buf);
+            }
+            SearchSub::PlaylistTracks(n) => {
+                dl.push_text_fmt(
+                    res_x + 64.0,
+                    ry + 31.0,
+                    13.0,
+                    false,
+                    TEXT_SECONDARY,
+                    res_w - 144.0,
+                    format_args!("Playlist · {} tracks", n),
+                );
+            }
+            SearchSub::AlbumYear(yr) => {
+                dl.push_text_fmt(
+                    res_x + 64.0,
+                    ry + 31.0,
+                    13.0,
+                    false,
+                    TEXT_SECONDARY,
+                    res_w - 144.0,
+                    format_args!("Album · {}", yr),
+                );
+            }
+            SearchSub::Static(txt) => {
+                dl.push_text(res_x + 64.0, ry + 31.0, 13.0, false, TEXT_SECONDARY, res_w - 144.0, txt);
+            }
+        }
+        if let Some(ms) = right_ms {
+            let mut dur = dl.take_string(8);
+            write_ms_into(ms, &mut dur);
+            dl.push_text_buf(res_x + res_w - 60.0, ry + 20.0, 13.5, false, TEXT_SECONDARY, 52.0, dur);
+        }
+    };
+
+    let mut idx = 0usize;
+    let inc_tracks = matches!(state.search_filter, SearchFilter::All | SearchFilter::Tracks);
+    let inc_playlists = matches!(state.search_filter, SearchFilter::All | SearchFilter::Playlists);
+    let inc_albums = matches!(state.search_filter, SearchFilter::All | SearchFilter::Albums);
+    let inc_artists = matches!(state.search_filter, SearchFilter::All | SearchFilter::Artists);
+
+    if inc_tracks {
+        for tr in &state.search_results.tracks {
+            draw_search_row(
+                dl,
+                idx,
+                &tr.name,
+                SearchSub::Track(tr),
+                Some(tr.duration_ms),
+                tr.album.best_image_url(),
+                ContentKind::Track,
+            );
+            idx += 1;
+        }
+    }
+    if inc_playlists {
+        for pl in &state.search_results.playlists {
+            draw_search_row(
+                dl,
+                idx,
+                &pl.name,
+                SearchSub::PlaylistTracks(pl.total_tracks),
+                None,
+                pl.best_image_url(),
+                ContentKind::Playlist,
+            );
+            idx += 1;
+        }
+    }
+    if inc_albums {
+        for al in &state.search_results.albums {
+            draw_search_row(
+                dl,
+                idx,
+                &al.name,
+                SearchSub::AlbumYear(al.year().unwrap_or("")),
+                None,
+                al.best_image_url(),
+                ContentKind::Album,
+            );
+            idx += 1;
+        }
+    }
+    if inc_artists {
+        for ar in &state.search_results.artists {
+            draw_search_row(
+                dl,
+                idx,
+                &ar.name,
+                SearchSub::Static("Artist"),
+                None,
+                None,
+                ContentKind::Artist,
+            );
+            idx += 1;
         }
     }
 }
@@ -2766,15 +2854,15 @@ fn render_kb_key(
         push_focus_halo(dl, x, y, w, h, 8.0);
     }
     let font_sz = if label.chars().count() > 2 { 13.5 } else { 17.5 };
-    dl.push(DrawCmd::Text {
-        x: text_center_x(x, w, label, font_sz, true),
-        y: text_center_y(y, h, font_sz),
-        size: font_sz,
-        bold: true,
-        color: fg,
-        text: label.to_string(),
-        max_width: w - 8.0,
-    });
+    dl.push_text(
+        text_center_x(x, w, label, font_sz, true),
+        text_center_y(y, h, font_sz),
+        font_sz,
+        true,
+        fg,
+        w - 8.0,
+        label,
+    );
 }
 
 // ============================================================================
@@ -2782,15 +2870,7 @@ fn render_kb_key(
 // ============================================================================
 
 fn render_devices(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
-    dl.push(DrawCmd::Text {
-        x: CONTENT_LEFT,
-        y: 26.0,
-        size: 34.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: s.devices_title.to_string(),
-        max_width: 600.0,
-    });
+    dl.push_text(CONTENT_LEFT, 26.0, 34.0, true, TEXT_PRIMARY, 600.0, s.devices_title);
 
     let tv_y = 92.0;
     let tv_h = 88.0;
@@ -2825,59 +2905,25 @@ fn render_devices(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
         color: SPOTIFY_GREEN_BRIGHT,
         icon_idx: IconId::Devices as usize,
     });
-    dl.push(DrawCmd::Text {
-        x: CONTENT_LEFT + 86.0,
-        y: tv_y + 20.0,
-        size: 20.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: "LG webOS TV (Native Player)".to_string(),
-        max_width: 620.0,
-    });
-    let sub = if state.audio_quality_badge.is_empty() {
-        state.connection_status.clone()
+    dl.push_text(CONTENT_LEFT + 86.0, tv_y + 20.0, 20.0, true, TEXT_PRIMARY, 620.0, "LG webOS TV (Native Player)");
+    if state.audio_quality_badge.is_empty() {
+        dl.push_text(CONTENT_LEFT + 86.0, tv_y + 50.0, 14.0, false, TEXT_SECONDARY, 680.0, &state.connection_status);
     } else {
-        format!("{} · {}", state.connection_status, state.audio_quality_badge)
-    };
-    dl.push(DrawCmd::Text {
-        x: CONTENT_LEFT + 86.0,
-        y: tv_y + 50.0,
-        size: 14.0,
-        bold: false,
-        color: TEXT_SECONDARY,
-        text: sub,
-        max_width: 680.0,
-    });
-    dl.push(DrawCmd::Text {
-        x: CONTENT_RIGHT - 134.0,
-        y: tv_y + 36.0,
-        size: 13.5,
-        bold: true,
-        color: SPOTIFY_GREEN_BRIGHT,
-        text: s.devices_current.to_string(),
-        max_width: 120.0,
-    });
-
-    dl.push(DrawCmd::Text {
-        x: CONTENT_LEFT,
-        y: 204.0,
-        size: 15.0,
-        bold: true,
-        color: TEXT_SECONDARY,
-        text: s.devices_select_hint.to_string(),
-        max_width: CONTENT_W,
-    });
+        dl.push_text_fmt(
+            CONTENT_LEFT + 86.0,
+            tv_y + 50.0,
+            14.0,
+            false,
+            TEXT_SECONDARY,
+            680.0,
+            format_args!("{} · {}", state.connection_status, state.audio_quality_badge),
+        );
+    }
+    dl.push_text(CONTENT_RIGHT - 134.0, tv_y + 36.0, 13.5, true, SPOTIFY_GREEN_BRIGHT, 120.0, s.devices_current);
+    dl.push_text(CONTENT_LEFT, 204.0, 15.0, true, TEXT_SECONDARY, CONTENT_W, s.devices_select_hint);
 
     if state.devices.is_empty() {
-        dl.push(DrawCmd::Text {
-            x: CONTENT_LEFT,
-            y: 242.0,
-            size: 15.5,
-            bold: false,
-            color: TEXT_MUTED,
-            text: s.devices_none.to_string(),
-            max_width: CONTENT_W,
-        });
+        dl.push_text(CONTENT_LEFT, 242.0, 15.5, false, TEXT_MUTED, CONTENT_W, s.devices_none);
     } else {
         for (i, dev) in state.devices.iter().take(4).enumerate() {
             let row_idx = i + 1;
@@ -2909,28 +2955,28 @@ fn render_devices(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
                 },
                 icon_idx: IconId::Devices as usize,
             });
-            dl.push(DrawCmd::Text {
-                x: CONTENT_LEFT + 58.0,
-                y: ry + 10.0,
-                size: 16.5,
-                bold: true,
-                color: if dev.is_active {
+            dl.push_text(
+                CONTENT_LEFT + 58.0,
+                ry + 10.0,
+                16.5,
+                true,
+                if dev.is_active {
                     SPOTIFY_GREEN_BRIGHT
                 } else {
                     TEXT_PRIMARY
                 },
-                text: dev.name.clone(),
-                max_width: 680.0,
-            });
-            dl.push(DrawCmd::Text {
-                x: CONTENT_LEFT + 58.0,
-                y: ry + 33.0,
-                size: 13.0,
-                bold: false,
-                color: TEXT_SECONDARY,
-                text: format!("{} · Volume {}%", dev.kind, dev.volume_percent),
-                max_width: 520.0,
-            });
+                680.0,
+                &dev.name,
+            );
+            dl.push_text_fmt(
+                CONTENT_LEFT + 58.0,
+                ry + 33.0,
+                13.0,
+                false,
+                TEXT_SECONDARY,
+                520.0,
+                format_args!("{} · Volume {}%", dev.kind, dev.volume_percent),
+            );
             if dev.is_active {
                 dl.push(DrawCmd::Icon {
                     x: CONTENT_RIGHT - 38.0,
@@ -2980,34 +3026,9 @@ fn render_login(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
     let left_x = 104.0;
 
     push_play_fab(dl, left_x + 24.0, 112.0, 48.0, false);
-    dl.push(DrawCmd::Text {
-        x: left_x + 64.0,
-        y: 94.0,
-        size: 36.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: "SpotiRust TV".to_string(),
-        max_width: 460.0,
-    });
-
-    dl.push(DrawCmd::Text {
-        x: left_x,
-        y: 172.0,
-        size: 26.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: s.auth_title.to_string(),
-        max_width: 540.0,
-    });
-    dl.push(DrawCmd::Text {
-        x: left_x,
-        y: 214.0,
-        size: 16.0,
-        bold: false,
-        color: TEXT_SECONDARY,
-        text: s.auth_scan_qr.to_string(),
-        max_width: 540.0,
-    });
+    dl.push_text(left_x + 64.0, 94.0, 36.0, true, TEXT_PRIMARY, 460.0, "SpotiRust TV");
+    dl.push_text(left_x, 172.0, 26.0, true, TEXT_PRIMARY, 540.0, s.auth_title);
+    dl.push_text(left_x, 214.0, 16.0, false, TEXT_SECONDARY, 540.0, s.auth_scan_qr);
 
     let steps = [
         ("1", "Scan the QR code with your phone camera"),
@@ -3016,24 +3037,8 @@ fn render_login(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
     for (i, &(num, text)) in steps.iter().enumerate() {
         let sy = 278.0 + i as f32 * 58.0;
         push_glass_surface(dl, left_x, sy, 34.0, 34.0, 17.0, SPOTIFY_GREEN_DIM, 22);
-        dl.push(DrawCmd::Text {
-            x: left_x + 12.0,
-            y: sy + 8.0,
-            size: 15.0,
-            bold: true,
-            color: SPOTIFY_GREEN_BRIGHT,
-            text: num.to_string(),
-            max_width: 20.0,
-        });
-        dl.push(DrawCmd::Text {
-            x: left_x + 48.0,
-            y: sy + 7.0,
-            size: 16.0,
-            bold: false,
-            color: TEXT_PRIMARY,
-            text: text.to_string(),
-            max_width: 500.0,
-        });
+        dl.push_text(left_x + 12.0, sy + 8.0, 15.0, true, SPOTIFY_GREEN_BRIGHT, 20.0, num);
+        dl.push_text(left_x + 48.0, sy + 7.0, 16.0, false, TEXT_PRIMARY, 500.0, text);
     }
 
     let url_display = if !state.login_pairing_url.is_empty() {
@@ -3044,15 +3049,7 @@ fn render_login(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
         "Starting local pairing server..."
     };
     push_glass_surface(dl, left_x, 418.0, 520.0, 48.0, 10.0, SURFACE, 26);
-    dl.push(DrawCmd::Text {
-        x: left_x + 16.0,
-        y: 434.0,
-        size: 14.5,
-        bold: true,
-        color: SPOTIFY_GREEN_BRIGHT,
-        text: url_display.to_string(),
-        max_width: 488.0,
-    });
+    dl.push_text(left_x + 16.0, 434.0, 14.5, true, SPOTIFY_GREEN_BRIGHT, 488.0, url_display);
 
     push_pill_button(
         dl,
@@ -3102,31 +3099,22 @@ fn render_login(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
     } else {
         "https://accounts.spotify.com"
     };
-    if let Ok(qr) = QrCode::encode(qr_payload) {
-        let mut modules = Vec::with_capacity(qr.size * qr.size);
-        for y in 0..qr.size {
-            for x in 0..qr.size {
-                modules.push(qr.get(x, y));
-            }
-        }
-        dl.push(DrawCmd::QrMatrix {
-            x: qr_card_x + 26.0,
-            y: qr_card_y + 26.0,
-            size: qr_card_sz - 52.0,
-            modules_side: qr.size,
-            modules,
-        });
-    }
-
-    dl.push(DrawCmd::Text {
-        x: qr_card_x + 8.0,
-        y: qr_card_y + qr_card_sz + 24.0,
-        size: 15.0,
-        bold: false,
-        color: TEXT_SECONDARY,
-        text: s.auth_waiting.to_string(),
-        max_width: qr_card_sz,
-    });
+    dl.push_qr_cached(
+        qr_card_x + 26.0,
+        qr_card_y + 26.0,
+        qr_card_sz - 52.0,
+        qr_payload,
+        encode_qr_modules,
+    );
+    dl.push_text(
+        qr_card_x + 8.0,
+        qr_card_y + qr_card_sz + 24.0,
+        15.0,
+        false,
+        TEXT_SECONDARY,
+        qr_card_sz,
+        s.auth_waiting,
+    );
 }
 
 // ============================================================================
@@ -3135,9 +3123,9 @@ fn render_login(state: &UiState, s: &Strings, lang: Lang, dl: &mut DrawList) {
 
 fn render_radio(state: &UiState, s: &Strings, dl: &mut DrawList) {
     let title = if state.radio.title.is_empty() {
-        s.nav_radio.to_string()
+        s.nav_radio
     } else {
-        state.radio.title.clone()
+        state.radio.title.as_str()
     };
 
     let top_y = 26.0;
@@ -3153,30 +3141,14 @@ fn render_radio(state: &UiState, s: &Strings, dl: &mut DrawList) {
         128.0,
         128.0,
         10.0,
-        accent_from_str(&title),
-        &title,
+        accent_from_str(title),
+        title,
         seed_img,
         true,
     );
     let tx = CONTENT_LEFT + 154.0;
-    dl.push(DrawCmd::Text {
-        x: tx,
-        y: top_y + 6.0,
-        size: 12.0,
-        bold: true,
-        color: SPOTIFY_GREEN_BRIGHT,
-        text: "RADIO".to_string(),
-        max_width: 200.0,
-    });
-    dl.push(DrawCmd::Text {
-        x: tx,
-        y: top_y + 26.0,
-        size: 30.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: title,
-        max_width: 640.0,
-    });
+    dl.push_text(tx, top_y + 6.0, 12.0, true, SPOTIFY_GREEN_BRIGHT, 200.0, "RADIO");
+    dl.push_text(tx, top_y + 26.0, 30.0, true, TEXT_PRIMARY, 640.0, title);
     push_pill_button(
         dl,
         tx,
@@ -3224,64 +3196,48 @@ fn render_radio(state: &UiState, s: &Strings, dl: &mut DrawList) {
 }
 
 fn render_jam(state: &UiState, s: &Strings, dl: &mut DrawList) {
-    dl.push(DrawCmd::Text {
-        x: CONTENT_LEFT,
-        y: 26.0,
-        size: 34.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: s.nav_jam.to_string(),
-        max_width: 400.0,
-    });
+    dl.push_text(CONTENT_LEFT, 26.0, 34.0, true, TEXT_PRIMARY, 400.0, s.nav_jam);
 
-    dl.push(DrawCmd::Text {
-        x: CONTENT_LEFT,
-        y: 96.0,
-        size: 24.0,
-        bold: true,
-        color: TEXT_PRIMARY,
-        text: if state.jam.host_name.is_empty() {
-            "Spotify Jam".to_string()
-        } else {
-            format!("{}'s Jam", state.jam.host_name)
-        },
-        max_width: 560.0,
-    });
-    dl.push(DrawCmd::Text {
-        x: CONTENT_LEFT,
-        y: 132.0,
-        size: 15.5,
-        bold: false,
-        color: TEXT_SECONDARY,
-        text: s.jam_scan_qr.to_string(),
-        max_width: 560.0,
-    });
+    if state.jam.host_name.is_empty() {
+        dl.push_text(CONTENT_LEFT, 96.0, 24.0, true, TEXT_PRIMARY, 560.0, "Spotify Jam");
+    } else {
+        dl.push_text_fmt(
+            CONTENT_LEFT,
+            96.0,
+            24.0,
+            true,
+            TEXT_PRIMARY,
+            560.0,
+            format_args!("{}'s Jam", state.jam.host_name),
+        );
+    }
+    dl.push_text(CONTENT_LEFT, 132.0, 15.5, false, TEXT_SECONDARY, 560.0, s.jam_scan_qr);
 
-    dl.push(DrawCmd::Text {
-        x: CONTENT_LEFT,
-        y: 190.0,
-        size: 14.0,
-        bold: true,
-        color: SPOTIFY_GREEN_BRIGHT,
-        text: format!("{} ({})", s.jam_guests, state.jam.guests.len()),
-        max_width: 300.0,
-    });
+    dl.push_text_fmt(
+        CONTENT_LEFT,
+        190.0,
+        14.0,
+        true,
+        SPOTIFY_GREEN_BRIGHT,
+        300.0,
+        format_args!("{} ({})", s.jam_guests, state.jam.guests.len()),
+    );
     for (i, g) in state.jam.guests.iter().take(4).enumerate() {
         let gy = 222.0 + i as f32 * 50.0;
         push_glass_surface(dl, CONTENT_LEFT, gy, 440.0, 42.0, 8.0, SURFACE, 18);
-        dl.push(DrawCmd::Text {
-            x: CONTENT_LEFT + 16.0,
-            y: gy + 12.0,
-            size: 15.0,
-            bold: g.is_host,
-            color: TEXT_PRIMARY,
-            text: if g.is_host {
-                format!("{} (Host)", g.display_name)
-            } else {
-                g.display_name.clone()
-            },
-            max_width: 400.0,
-        });
+        if g.is_host {
+            dl.push_text_fmt(
+                CONTENT_LEFT + 16.0,
+                gy + 12.0,
+                15.0,
+                g.is_host,
+                TEXT_PRIMARY,
+                400.0,
+                format_args!("{} (Host)", g.display_name),
+            );
+        } else {
+            dl.push_text(CONTENT_LEFT + 16.0, gy + 12.0, 15.0, g.is_host, TEXT_PRIMARY, 400.0, &g.display_name);
+        }
     }
 
     push_pill_button(
@@ -3335,21 +3291,7 @@ fn render_jam(state: &UiState, s: &Strings, dl: &mut DrawList) {
     } else {
         state.jam.join_url.as_str()
     };
-    if let Ok(qr) = QrCode::encode(url) {
-        let mut modules = Vec::with_capacity(qr.size * qr.size);
-        for y in 0..qr.size {
-            for x in 0..qr.size {
-                modules.push(qr.get(x, y));
-            }
-        }
-        dl.push(DrawCmd::QrMatrix {
-            x: qr_x + 24.0,
-            y: qr_y + 24.0,
-            size: qr_sz - 48.0,
-            modules_side: qr.size,
-            modules,
-        });
-    }
+    dl.push_qr_cached(qr_x + 24.0, qr_y + 24.0, qr_sz - 48.0, url, encode_qr_modules);
 }
 
 #[cfg(test)]

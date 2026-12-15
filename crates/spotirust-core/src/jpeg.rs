@@ -6,12 +6,16 @@ use std::ffi::{c_void, CString};
 #[cfg(unix)]
 use std::os::raw::{c_char, c_int, c_ulong};
 #[cfg(unix)]
-use std::sync::Once;
+use std::sync::OnceLock;
 
 /// Strict maximum decoded dimension for PNG/WebP to stay well within webOS 3.5 RAM ceiling.
 pub const MAX_IMAGE_DIM: usize = 1280;
 /// Strict maximum decoded dimension for JPEG SOF0/SOF1/SOF2 to prevent OOM on 512 MB TVs.
 pub const MAX_JPEG_DIM: usize = 2048;
+/// Strict cap on progressive JPEG coefficient buffers (24 MB) to stay inside webOS 50 MB RSS budget.
+const MAX_PROG_COEFF_BYTES: usize = 24 * 1024 * 1024;
+/// Strict cap on accumulated PNG IDAT payload (8 MB, matching spotifast's MAX_ART_BYTES).
+const MAX_PNG_IDAT_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(unix)]
 extern "C" {
@@ -26,39 +30,103 @@ pub struct RgbaImage {
     pub data: Vec<u8>,
 }
 
-#[derive(Clone, Default)]
+/// Stack-allocated JPEG Huffman table with an 8-bit O(1) direct LUT + canonical fallback.
+/// Zero heap allocations per table build.
+#[derive(Clone)]
 struct HuffTable {
-    codes: [Vec<(u16, u8)>; 17],
+    fast_sym: [u8; 256],
+    fast_len: [u8; 256],
+    max_code: [i32; 17],
+    delta: [i32; 17],
+    values: [u8; 256],
+    val_count: usize,
+}
+
+impl Default for HuffTable {
+    fn default() -> Self {
+        Self {
+            fast_sym: [0u8; 256],
+            fast_len: [0u8; 256],
+            max_code: [-1i32; 17],
+            delta: [0i32; 17],
+            values: [0u8; 256],
+            val_count: 0,
+        }
+    }
 }
 
 impl HuffTable {
-    fn build(&mut self, bits: &[u8; 16], vals: &[u8]) {
-        for v in &mut self.codes {
-            v.clear();
-        }
-        let mut code: u16 = 0;
+    /// Builds canonical Huffman + 8-bit fast LUT. Returns `false` if the DHT is oversubscribed
+    /// or malformed so the caller rejects the JPEG cleanly without panicking.
+    fn build(&mut self, bits: &[u8; 16], vals: &[u8]) -> bool {
+        self.fast_len.fill(0);
+        self.max_code.fill(-1);
+        self.delta.fill(0);
+        self.val_count = 0;
+
+        let mut code: u32 = 0;
         let mut idx = 0usize;
         for len in 1..=16 {
             let count = bits[len - 1] as usize;
-            for _ in 0..count {
-                if idx < vals.len() {
-                    self.codes[len].push((code, vals[idx]));
+            let limit: u32 = 1u32 << len;
+            if count > 0 {
+                self.delta[len] = (idx as i32) - (code as i32);
+                for _ in 0..count {
+                    if code >= limit || idx >= vals.len() || idx >= 256 {
+                        return false;
+                    }
+                    let sym = vals[idx];
+                    self.values[idx] = sym;
+                    if len <= 8 {
+                        let shift = 8 - len;
+                        let base = (code as usize) << shift;
+                        let fill = 1usize << shift;
+                        if base.checked_add(fill).map_or(true, |end| end > 256) {
+                            return false;
+                        }
+                        for k in 0..fill {
+                            self.fast_sym[base + k] = sym;
+                            self.fast_len[base + k] = len as u8;
+                        }
+                    }
                     idx += 1;
+                    code += 1;
                 }
-                code = code.wrapping_add(1);
+                self.max_code[len] = (code as i32) - 1;
             }
             code <<= 1;
         }
+        self.val_count = idx;
+        true
     }
 
+    #[inline(always)]
     fn decode(&self, br: &mut BitReader<'_>) -> Option<u8> {
-        let mut code: u16 = 0;
+        if br.bits < 8 {
+            br.fill();
+        }
+        if br.bits >= 8 {
+            let top8 = ((br.buf >> (br.bits - 8)) & 0xFF) as usize;
+            let len = self.fast_len[top8];
+            if len != 0 {
+                br.bits -= len;
+                return Some(self.fast_sym[top8]);
+            }
+        }
+        self.decode_slow(br)
+    }
+
+    #[cold]
+    fn decode_slow(&self, br: &mut BitReader<'_>) -> Option<u8> {
+        let mut code: i32 = 0;
         for len in 1..=16 {
-            code = (code << 1) | (br.read_bit()? as u16);
-            for &(c, v) in &self.codes[len] {
-                if c == code {
-                    return Some(v);
+            code = (code << 1) | (br.read_bit()? as i32);
+            if code <= self.max_code[len] {
+                let idx = (code + self.delta[len]) as usize;
+                if idx < self.val_count {
+                    return Some(self.values[idx]);
                 }
+                return None;
             }
         }
         None
@@ -74,6 +142,7 @@ struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
+    #[inline]
     fn new(data: &'a [u8], pos: usize) -> Self {
         Self {
             data,
@@ -84,12 +153,15 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline]
     fn fill(&mut self) {
-        while self.bits <= 24 && self.pos < self.data.len() && !self.hit_marker {
-            let b = self.data[self.pos];
+        let data = self.data;
+        let len = data.len();
+        while self.bits <= 24 && self.pos < len && !self.hit_marker {
+            let b = data[self.pos];
             self.pos += 1;
-            if b == 0xFF && self.pos < self.data.len() {
-                let next = self.data[self.pos];
+            if b == 0xFF && self.pos < len {
+                let next = data[self.pos];
                 if next == 0x00 {
                     self.pos += 1;
                 } else {
@@ -103,26 +175,32 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline(always)]
     fn read_bit(&mut self) -> Option<u8> {
         if self.bits == 0 {
             self.fill();
-        }
-        if self.bits == 0 {
-            return None;
+            if self.bits == 0 {
+                return None;
+            }
         }
         self.bits -= 1;
         Some(((self.buf >> self.bits) & 1) as u8)
     }
 
+    #[inline(always)]
     fn read_bits(&mut self, n: u8) -> Option<u16> {
         if n == 0 {
             return Some(0);
         }
-        let mut v: u16 = 0;
-        for _ in 0..n {
-            v = (v << 1) | (self.read_bit()? as u16);
+        if self.bits < n {
+            self.fill();
+            if self.bits < n {
+                return None;
+            }
         }
-        Some(v)
+        self.bits -= n;
+        let mask = (1u32 << n) - 1;
+        Some(((self.buf >> self.bits) & mask) as u16)
     }
 
     fn consume_restart_marker(&mut self) {
@@ -183,6 +261,7 @@ impl<'a> BitReader<'a> {
     }
 }
 
+#[inline(always)]
 fn extend(v: u16, n: u8) -> i32 {
     if n == 0 || n > 15 {
         return 0;
@@ -206,40 +285,169 @@ const ZIGZAG: [usize; 64] = [
     53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-const COS_TBL: [[f32; 8]; 8] = [
-    [1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000],
-    [0.9807853, 0.8314696, 0.5555702, 0.1950903, -0.1950903, -0.5555702, -0.8314696, -0.9807853],
-    [0.9238795, 0.3826834, -0.3826834, -0.9238795, -0.9238795, -0.3826834, 0.3826834, 0.9238795],
-    [0.8314696, -0.1950903, -0.9807853, -0.5555702, 0.5555702, 0.9807853, 0.1950903, -0.8314696],
-    [0.7071068, -0.7071068, -0.7071068, 0.7071068, 0.7071068, -0.7071068, -0.7071068, 0.7071068],
-    [0.5555702, -0.9807853, 0.1950903, 0.8314696, -0.8314696, -0.1950903, 0.9807853, -0.5555702],
-    [0.3826834, -0.9238795, 0.9238795, -0.3826834, -0.3826834, 0.9238795, -0.9238795, 0.3826834],
-    [0.1950903, -0.5555702, 0.8314696, -0.9807853, 0.9807853, -0.8314696, 0.5555702, -0.1950903],
-];
-
+/// Fast pure-integer separable Loeffler/IJG 8x8 IDCT (zero `f32` ops for ARMv7 + x86_64).
+/// Includes an all-zero-AC fast path for flat/smooth blocks.
 fn idct_8x8(block: &[i32; 64], out: &mut [u8; 64]) {
-    let mut tmp = [0.0f32; 64];
-    for y in 0..8 {
-        for x in 0..8 {
-            let mut sum = 0.0f32;
-            for u in 0..8 {
-                let c = if u == 0 { 0.70710678 } else { 1.0 };
-                sum += c * block[y * 8 + u] as f32 * COS_TBL[u][x];
-            }
-            tmp[y * 8 + x] = sum * 0.5;
-        }
-    }
+    let mut tmp = [0i32; 64];
+
+    // Pass 1: 1D IDCT on columns (results scaled by 4)
     for x in 0..8 {
-        for y in 0..8 {
-            let mut sum = 0.0f32;
-            for v in 0..8 {
-                let c = if v == 0 { 0.70710678 } else { 1.0 };
-                sum += c * tmp[v * 8 + x] * COS_TBL[v][y];
-            }
-            let val = (sum * 0.5 + 128.0).round().clamp(0.0, 255.0) as u8;
-            out[y * 8 + x] = val;
+        let s0 = block[x];
+        let s1 = block[x + 8];
+        let s2 = block[x + 16];
+        let s3 = block[x + 24];
+        let s4 = block[x + 32];
+        let s5 = block[x + 40];
+        let s6 = block[x + 48];
+        let s7 = block[x + 56];
+
+        if (s1 | s2 | s3 | s4 | s5 | s6 | s7) == 0 {
+            let dc = s0.wrapping_shl(2);
+            tmp[x] = dc;
+            tmp[x + 8] = dc;
+            tmp[x + 16] = dc;
+            tmp[x + 24] = dc;
+            tmp[x + 32] = dc;
+            tmp[x + 40] = dc;
+            tmp[x + 48] = dc;
+            tmp[x + 56] = dc;
+            continue;
         }
+
+        let p2 = s2;
+        let p3 = s6;
+        let p1 = p2.wrapping_add(p3).wrapping_mul(2217);
+        let t2 = p1.wrapping_add(p3.wrapping_mul(-7568));
+        let t3 = p1.wrapping_add(p2.wrapping_mul(3135));
+
+        let p2 = s0;
+        let p3 = s4;
+        let t0 = p2.wrapping_add(p3).wrapping_shl(12);
+        let t1 = p2.wrapping_sub(p3).wrapping_shl(12);
+
+        let x0 = t0.wrapping_add(t3).wrapping_add(512);
+        let x3 = t0.wrapping_sub(t3).wrapping_add(512);
+        let x1 = t1.wrapping_add(t2).wrapping_add(512);
+        let x2 = t1.wrapping_sub(t2).wrapping_add(512);
+
+        let mut t0 = s7;
+        let mut t1 = s5;
+        let mut t2 = s3;
+        let mut t3 = s1;
+
+        let p3 = t0.wrapping_add(t2);
+        let p4 = t1.wrapping_add(t3);
+        let p1 = t0.wrapping_add(t3);
+        let p2 = t1.wrapping_add(t2);
+        let p5 = p3.wrapping_add(p4).wrapping_mul(4816);
+
+        t0 = t0.wrapping_mul(1223);
+        t1 = t1.wrapping_mul(8410);
+        t2 = t2.wrapping_mul(12586);
+        t3 = t3.wrapping_mul(6149);
+
+        let p1 = p5.wrapping_add(p1.wrapping_mul(-3686));
+        let p2 = p5.wrapping_add(p2.wrapping_mul(-10498));
+        let p3 = p3.wrapping_mul(-8035);
+        let p4 = p4.wrapping_mul(-1598);
+
+        t3 = t3.wrapping_add(p1).wrapping_add(p4);
+        t2 = t2.wrapping_add(p2).wrapping_add(p3);
+        t1 = t1.wrapping_add(p2).wrapping_add(p4);
+        t0 = t0.wrapping_add(p1).wrapping_add(p3);
+
+        tmp[x] = x0.wrapping_add(t3) >> 10;
+        tmp[x + 56] = x0.wrapping_sub(t3) >> 10;
+        tmp[x + 8] = x1.wrapping_add(t2) >> 10;
+        tmp[x + 48] = x1.wrapping_sub(t2) >> 10;
+        tmp[x + 16] = x2.wrapping_add(t1) >> 10;
+        tmp[x + 40] = x2.wrapping_sub(t1) >> 10;
+        tmp[x + 24] = x3.wrapping_add(t0) >> 10;
+        tmp[x + 32] = x3.wrapping_sub(t0) >> 10;
     }
+
+    // Pass 2: 1D IDCT on rows + level shift (+128) + clamp to [0, 255]
+    const BIAS: i32 = 65536 + (128 << 17);
+    for y in 0..8 {
+        let row = y * 8;
+        let s0 = tmp[row];
+        let s1 = tmp[row + 1];
+        let s2 = tmp[row + 2];
+        let s3 = tmp[row + 3];
+        let s4 = tmp[row + 4];
+        let s5 = tmp[row + 5];
+        let s6 = tmp[row + 6];
+        let s7 = tmp[row + 7];
+
+        if (s1 | s2 | s3 | s4 | s5 | s6 | s7) == 0 {
+            let v = ((s0.wrapping_shl(12).wrapping_add(BIAS)) >> 17).clamp(0, 255) as u8;
+            out[row..row + 8].fill(v);
+            continue;
+        }
+
+        let p2 = s2;
+        let p3 = s6;
+        let p1 = p2.wrapping_add(p3).wrapping_mul(2217);
+        let t2 = p1.wrapping_add(p3.wrapping_mul(-7568));
+        let t3 = p1.wrapping_add(p2.wrapping_mul(3135));
+
+        let p2 = s0;
+        let p3 = s4;
+        let t0 = p2.wrapping_add(p3).wrapping_shl(12);
+        let t1 = p2.wrapping_sub(p3).wrapping_shl(12);
+
+        let x0 = t0.wrapping_add(t3).wrapping_add(BIAS);
+        let x3 = t0.wrapping_sub(t3).wrapping_add(BIAS);
+        let x1 = t1.wrapping_add(t2).wrapping_add(BIAS);
+        let x2 = t1.wrapping_sub(t2).wrapping_add(BIAS);
+
+        let mut t0 = s7;
+        let mut t1 = s5;
+        let mut t2 = s3;
+        let mut t3 = s1;
+
+        let p3 = t0.wrapping_add(t2);
+        let p4 = t1.wrapping_add(t3);
+        let p1 = t0.wrapping_add(t3);
+        let p2 = t1.wrapping_add(t2);
+        let p5 = p3.wrapping_add(p4).wrapping_mul(4816);
+
+        t0 = t0.wrapping_mul(1223);
+        t1 = t1.wrapping_mul(8410);
+        t2 = t2.wrapping_mul(12586);
+        t3 = t3.wrapping_mul(6149);
+
+        let p1 = p5.wrapping_add(p1.wrapping_mul(-3686));
+        let p2 = p5.wrapping_add(p2.wrapping_mul(-10498));
+        let p3 = p3.wrapping_mul(-8035);
+        let p4 = p4.wrapping_mul(-1598);
+
+        t3 = t3.wrapping_add(p1).wrapping_add(p4);
+        t2 = t2.wrapping_add(p2).wrapping_add(p3);
+        t1 = t1.wrapping_add(p2).wrapping_add(p4);
+        t0 = t0.wrapping_add(p1).wrapping_add(p3);
+
+        out[row] = ((x0.wrapping_add(t3)) >> 17).clamp(0, 255) as u8;
+        out[row + 7] = ((x0.wrapping_sub(t3)) >> 17).clamp(0, 255) as u8;
+        out[row + 1] = ((x1.wrapping_add(t2)) >> 17).clamp(0, 255) as u8;
+        out[row + 6] = ((x1.wrapping_sub(t2)) >> 17).clamp(0, 255) as u8;
+        out[row + 2] = ((x2.wrapping_add(t1)) >> 17).clamp(0, 255) as u8;
+        out[row + 5] = ((x2.wrapping_sub(t1)) >> 17).clamp(0, 255) as u8;
+        out[row + 3] = ((x3.wrapping_add(t0)) >> 17).clamp(0, 255) as u8;
+        out[row + 4] = ((x3.wrapping_sub(t0)) >> 17).clamp(0, 255) as u8;
+    }
+}
+
+/// Pure-integer fixed-point JFIF YCbCr -> RGB conversion (zero `f32` ops).
+#[inline(always)]
+fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
+    let y = (y as i32) << 16;
+    let cb = cb as i32 - 128;
+    let cr = cr as i32 - 128;
+    let r = ((y + 91881 * cr + 32768) >> 16).clamp(0, 255) as u8;
+    let g = ((y - 22554 * cb - 46802 * cr + 32768) >> 16).clamp(0, 255) as u8;
+    let b = ((y + 116130 * cb + 32768) >> 16).clamp(0, 255) as u8;
+    (r, g, b)
 }
 
 #[derive(Clone, Default)]
@@ -251,6 +459,65 @@ struct Component {
     dc_id: usize,
     ac_id: usize,
     dc_pred: i32,
+}
+
+/// Writes one decoded MCU's component planes into the destination RGBA buffer.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn write_mcu_rgba(
+    rgba: &mut [u8],
+    width: usize,
+    height: usize,
+    mr: usize,
+    mc: usize,
+    mcu_w: usize,
+    mcu_h: usize,
+    max_h: usize,
+    max_v: usize,
+    comps: &[Component],
+    planes: &[Vec<u8>],
+) {
+    let y_end = mcu_h.min(height.saturating_sub(mr * mcu_h));
+    let x_end = mcu_w.min(width.saturating_sub(mc * mcu_w));
+    let base_y = mr * mcu_h;
+    let base_x = mc * mcu_w;
+
+    if comps.len() >= 3 {
+        let (h0, v0) = (comps[0].h_samp, comps[0].v_samp);
+        let (h1, v1) = (comps[1].h_samp, comps[1].v_samp);
+        let (h2, v2) = (comps[2].h_samp, comps[2].v_samp);
+        let p0 = &planes[0];
+        let p1 = &planes[1];
+        let p2 = &planes[2];
+        for py in 0..y_end {
+            let row_off = ((base_y + py) * width + base_x) * 4;
+            for px in 0..x_end {
+                let yv = sample_plane(p0, h0, v0, px, py, max_h, max_v);
+                let cb = sample_plane(p1, h1, v1, px, py, max_h, max_v);
+                let cr = sample_plane(p2, h2, v2, px, py, max_h, max_v);
+                let (r, g, b) = ycbcr_to_rgb(yv, cb, cr);
+                let di = row_off + px * 4;
+                rgba[di] = r;
+                rgba[di + 1] = g;
+                rgba[di + 2] = b;
+                rgba[di + 3] = 255;
+            }
+        }
+    } else {
+        let (h0, v0) = (comps[0].h_samp, comps[0].v_samp);
+        let p0 = &planes[0];
+        for py in 0..y_end {
+            let row_off = ((base_y + py) * width + base_x) * 4;
+            for px in 0..x_end {
+                let g = sample_plane(p0, h0, v0, px, py, max_h, max_v);
+                let di = row_off + px * 4;
+                rgba[di] = g;
+                rgba[di + 1] = g;
+                rgba[di + 2] = g;
+                rgba[di + 3] = 255;
+            }
+        }
+    }
 }
 
 pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
@@ -276,7 +543,9 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
     let mut restart_interval = 0usize;
     let mut is_progressive = false;
 
-    let mut prog_coeffs: Vec<Vec<[i32; 64]>> = Vec::new();
+    // Progressive DCT coefficients stored as `i16` (8-bit JPEG coeffs fit in [-2048, 2047]),
+    // halving peak RAM vs `i32` on webOS 3.5.
+    let mut prog_coeffs: Vec<Vec<[i16; 64]>> = Vec::new();
     let mut prog_blocks_w: Vec<usize> = Vec::new();
     let mut prog_blocks_h: Vec<usize> = Vec::new();
     let mut max_h = 1usize;
@@ -360,10 +629,13 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                         break;
                     }
                     if th < 4 {
-                        if tc == 0 {
-                            dc_huff[th].build(&bits, &seg[p..p + total]);
+                        let ok = if tc == 0 {
+                            dc_huff[th].build(&bits, &seg[p..p + total])
                         } else {
-                            ac_huff[th].build(&bits, &seg[p..p + total]);
+                            ac_huff[th].build(&bits, &seg[p..p + total])
+                        };
+                        if !ok {
+                            return None;
                         }
                     }
                     p += total;
@@ -413,13 +685,19 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                     prog_coeffs.clear();
                     prog_blocks_w.clear();
                     prog_blocks_h.clear();
+                    let mut total_bytes = 0usize;
                     for c in &comps {
                         let bw = mcu_cols.checked_mul(c.h_samp)?;
                         let bh = mcu_rows.checked_mul(c.v_samp)?;
                         let nblocks = bw.checked_mul(bh)?;
+                        let comp_bytes = nblocks.checked_mul(std::mem::size_of::<[i16; 64]>())?;
+                        total_bytes = total_bytes.checked_add(comp_bytes)?;
+                        if total_bytes > MAX_PROG_COEFF_BYTES {
+                            return None;
+                        }
                         prog_blocks_w.push(bw);
                         prog_blocks_h.push(bh);
-                        prog_coeffs.push(vec![[0i32; 64]; nblocks]);
+                        prog_coeffs.push(vec![[0i16; 64]; nblocks]);
                     }
                 }
             }
@@ -457,8 +735,15 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                     let mcu_w = max_h * 8;
                     let mcu_h = max_v * 8;
                     let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
-                    let mut rgba = vec![255u8; rgba_len];
+                    let mut rgba = vec![0u8; rgba_len];
                     let mut mcu_count = 0usize;
+
+                    // Allocate MCU component planes ONCE and reuse across all MCUs
+                    // (eliminates thousands of per-MCU heap allocations).
+                    let mut planes: Vec<Vec<u8>> = comps
+                        .iter()
+                        .map(|c| vec![128u8; c.h_samp * 8 * c.v_samp * 8])
+                        .collect();
 
                     for mr in 0..mcu_rows {
                         for mc in 0..mcu_cols {
@@ -473,10 +758,6 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                             }
                             mcu_count += 1;
 
-                            let mut planes: Vec<Vec<u8>> = comps
-                                .iter()
-                                .map(|c| vec![128u8; c.h_samp * 8 * c.v_samp * 8])
-                                .collect();
                             for &ci in &scan_comps {
                                 let h_samp = comps[ci].h_samp;
                                 let v_samp = comps[ci].v_samp;
@@ -508,7 +789,8 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                             0
                                         };
                                         comps[ci].dc_pred = comps[ci].dc_pred.wrapping_add(diff);
-                                        block[0] = comps[ci].dc_pred.wrapping_mul(qtables[q_id][0] as i32);
+                                        block[0] =
+                                            comps[ci].dc_pred.wrapping_mul(qtables[q_id][0] as i32);
 
                                         let mut k = 1usize;
                                         while k < 64 {
@@ -541,74 +823,18 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                         let mut px8 = [0u8; 64];
                                         idct_8x8(&block, &mut px8);
                                         for y in 0..8 {
-                                            let dst_y = bv * 8 + y;
-                                            for x in 0..8 {
-                                                plane[dst_y * pw + bh * 8 + x] = px8[y * 8 + x];
-                                            }
+                                            let dst_off = (bv * 8 + y) * pw + bh * 8;
+                                            plane[dst_off..dst_off + 8]
+                                                .copy_from_slice(&px8[y * 8..y * 8 + 8]);
                                         }
                                     }
                                 }
                             }
 
-                            for py in 0..mcu_h {
-                                let iy = mr * mcu_h + py;
-                                if iy >= height {
-                                    continue;
-                                }
-                                for px in 0..mcu_w {
-                                    let ix = mc * mcu_w + px;
-                                    if ix >= width {
-                                        continue;
-                                    }
-                                    let yv = sample_plane(
-                                        &planes[0],
-                                        comps[0].h_samp,
-                                        comps[0].v_samp,
-                                        px,
-                                        py,
-                                        max_h,
-                                        max_v,
-                                    ) as f32;
-                                    let (r, g, b) = if comps.len() >= 3 {
-                                        let cb = sample_plane(
-                                            &planes[1],
-                                            comps[1].h_samp,
-                                            comps[1].v_samp,
-                                            px,
-                                            py,
-                                            max_h,
-                                            max_v,
-                                        ) as f32
-                                            - 128.0;
-                                        let cr = sample_plane(
-                                            &planes[2],
-                                            comps[2].h_samp,
-                                            comps[2].v_samp,
-                                            px,
-                                            py,
-                                            max_h,
-                                            max_v,
-                                        ) as f32
-                                            - 128.0;
-                                        (
-                                            (yv + 1.402 * cr).round().clamp(0.0, 255.0) as u8,
-                                            (yv - 0.344136 * cb - 0.714136 * cr)
-                                                .round()
-                                                .clamp(0.0, 255.0)
-                                                as u8,
-                                            (yv + 1.772 * cb).round().clamp(0.0, 255.0) as u8,
-                                        )
-                                    } else {
-                                        let g = yv.round().clamp(0.0, 255.0) as u8;
-                                        (g, g, g)
-                                    };
-                                    let di = (iy * width + ix) * 4;
-                                    rgba[di] = r;
-                                    rgba[di + 1] = g;
-                                    rgba[di + 2] = b;
-                                    rgba[di + 3] = 255;
-                                }
-                            }
+                            write_mcu_rgba(
+                                &mut rgba, width, height, mr, mc, mcu_w, mcu_h, max_h, max_v,
+                                &comps, &planes,
+                            );
                         }
                     }
                     return Some(RgbaImage {
@@ -628,10 +854,8 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                             let ci = scan_comps[0];
                             let bw = prog_blocks_w[ci];
                             let bh = prog_blocks_h[ci];
-                            let act_w =
-                                (width * comps[ci].h_samp + max_h * 8 - 1) / (max_h * 8);
-                            let act_h =
-                                (height * comps[ci].v_samp + max_v * 8 - 1) / (max_v * 8);
+                            let act_w = (width * comps[ci].h_samp + max_h * 8 - 1) / (max_h * 8);
+                            let act_h = (height * comps[ci].v_samp + max_v * 8 - 1) / (max_v * 8);
                             let dc_id = comps[ci].dc_id;
                             for by in 0..act_h.min(bh) {
                                 for bx in 0..act_w.min(bw) {
@@ -654,11 +878,16 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                             } else {
                                                 0
                                             };
-                                            comps[ci].dc_pred = comps[ci].dc_pred.wrapping_add(diff);
-                                            blk[0] = comps[ci].dc_pred.wrapping_shl(al as u32);
+                                            comps[ci].dc_pred =
+                                                comps[ci].dc_pred.wrapping_add(diff);
+                                            blk[0] = comps[ci]
+                                                .dc_pred
+                                                .wrapping_shl(al as u32)
+                                                .clamp(i16::MIN as i32, i16::MAX as i32)
+                                                as i16;
                                         }
                                     } else if let Some(bit) = br.read_bit() {
-                                        blk[0] |= (bit as i32) << al;
+                                        blk[0] |= ((bit as i32) << al) as i16;
                                     }
                                 }
                             }
@@ -696,11 +925,16 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                                         } else {
                                                             0
                                                         };
-                                                        comps[ci].dc_pred = comps[ci].dc_pred.wrapping_add(diff);
-                                                        blk[0] = comps[ci].dc_pred.wrapping_shl(al as u32);
+                                                        comps[ci].dc_pred =
+                                                            comps[ci].dc_pred.wrapping_add(diff);
+                                                        blk[0] = comps[ci]
+                                                            .dc_pred
+                                                            .wrapping_shl(al as u32)
+                                                            .clamp(i16::MIN as i32, i16::MAX as i32)
+                                                            as i16;
                                                     }
                                                 } else if let Some(bit) = br.read_bit() {
-                                                    blk[0] |= (bit as i32) << al;
+                                                    blk[0] |= ((bit as i32) << al) as i16;
                                                 }
                                             }
                                         }
@@ -756,13 +990,15 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                                 break;
                                             }
                                             let v = extend(br.read_bits(s).unwrap_or(0), s);
-                                            blk[ZIGZAG[k]] = v << al;
+                                            blk[ZIGZAG[k]] = (v << al)
+                                                .clamp(i16::MIN as i32, i16::MAX as i32)
+                                                as i16;
                                             k += 1;
                                         }
                                     }
                                 } else {
-                                    let p1 = 1i32 << al;
-                                    let m1 = (-1i32) << al;
+                                    let p1 = 1i16.wrapping_shl(al as u32);
+                                    let m1 = (-1i16).wrapping_shl(al as u32);
                                     let mut k = ss.max(1);
                                     if eobrun == 0 {
                                         while k <= se_clamped {
@@ -792,9 +1028,9 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                                         && (blk[zz] & p1) == 0
                                                     {
                                                         if blk[zz] >= 0 {
-                                                            blk[zz] += p1;
+                                                            blk[zz] = blk[zz].saturating_add(p1);
                                                         } else {
-                                                            blk[zz] += m1;
+                                                            blk[zz] = blk[zz].saturating_add(m1);
                                                         }
                                                     }
                                                 } else if r == 0 {
@@ -818,9 +1054,9 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                                 && (blk[zz] & p1) == 0
                                             {
                                                 if blk[zz] >= 0 {
-                                                    blk[zz] += p1;
+                                                    blk[zz] = blk[zz].saturating_add(p1);
                                                 } else {
-                                                    blk[zz] += m1;
+                                                    blk[zz] = blk[zz].saturating_add(m1);
                                                 }
                                             }
                                             k += 1;
@@ -842,15 +1078,20 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
         let mcu_w = max_h * 8;
         let mcu_h = max_v * 8;
         let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
-        let mut rgba = vec![255u8; rgba_len];
+        let mut rgba = vec![0u8; rgba_len];
+
+        // Allocate MCU component planes ONCE and reuse across all MCUs
+        let mut planes: Vec<Vec<u8>> = comps
+            .iter()
+            .map(|c| vec![128u8; c.h_samp * 8 * c.v_samp * 8])
+            .collect();
+
         for mr in 0..mcu_rows {
             for mc in 0..mcu_cols {
-                let mut planes: Vec<Vec<u8>> = Vec::with_capacity(comps.len());
                 for (ci, c) in comps.iter().enumerate() {
                     let pw = c.h_samp * 8;
-                    let ph = c.v_samp * 8;
                     let bw = prog_blocks_w[ci];
-                    let mut plane = vec![128u8; pw * ph];
+                    let plane = &mut planes[ci];
                     for bv in 0..c.v_samp {
                         for bh_i in 0..c.h_samp {
                             let by = mr * c.v_samp + bv;
@@ -858,78 +1099,21 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                             let raw = &prog_coeffs[ci][by * bw + bx];
                             let mut deq = [0i32; 64];
                             for i in 0..64 {
-                                deq[i] = raw[i] * qtables[c.q_id][i] as i32;
+                                deq[i] = (raw[i] as i32).wrapping_mul(qtables[c.q_id][i] as i32);
                             }
                             let mut px8 = [0u8; 64];
                             idct_8x8(&deq, &mut px8);
                             for y in 0..8 {
-                                let dst_y = bv * 8 + y;
-                                for x in 0..8 {
-                                    plane[dst_y * pw + bh_i * 8 + x] = px8[y * 8 + x];
-                                }
+                                let dst_off = (bv * 8 + y) * pw + bh_i * 8;
+                                plane[dst_off..dst_off + 8]
+                                    .copy_from_slice(&px8[y * 8..y * 8 + 8]);
                             }
                         }
                     }
-                    planes.push(plane);
                 }
-                for py in 0..mcu_h {
-                    let iy = mr * mcu_h + py;
-                    if iy >= height {
-                        continue;
-                    }
-                    for px in 0..mcu_w {
-                        let ix = mc * mcu_w + px;
-                        if ix >= width {
-                            continue;
-                        }
-                        let yv = sample_plane(
-                            &planes[0],
-                            comps[0].h_samp,
-                            comps[0].v_samp,
-                            px,
-                            py,
-                            max_h,
-                            max_v,
-                        ) as f32;
-                        let (r, g, b) = if comps.len() >= 3 {
-                            let cb = sample_plane(
-                                &planes[1],
-                                comps[1].h_samp,
-                                comps[1].v_samp,
-                                px,
-                                py,
-                                max_h,
-                                max_v,
-                            ) as f32
-                                - 128.0;
-                            let cr = sample_plane(
-                                &planes[2],
-                                comps[2].h_samp,
-                                comps[2].v_samp,
-                                px,
-                                py,
-                                max_h,
-                                max_v,
-                            ) as f32
-                                - 128.0;
-                            (
-                                (yv + 1.402 * cr).round().clamp(0.0, 255.0) as u8,
-                                (yv - 0.344136 * cb - 0.714136 * cr)
-                                    .round()
-                                    .clamp(0.0, 255.0) as u8,
-                                (yv + 1.772 * cb).round().clamp(0.0, 255.0) as u8,
-                            )
-                        } else {
-                            let g = yv.round().clamp(0.0, 255.0) as u8;
-                            (g, g, g)
-                        };
-                        let di = (iy * width + ix) * 4;
-                        rgba[di] = r;
-                        rgba[di + 1] = g;
-                        rgba[di + 2] = b;
-                        rgba[di + 3] = 255;
-                    }
-                }
+                write_mcu_rgba(
+                    &mut rgba, width, height, mr, mc, mcu_w, mcu_h, max_h, max_v, &comps, &planes,
+                );
             }
         }
         return Some(RgbaImage {
@@ -942,6 +1126,7 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
 }
 
 /// Pure-Rust PNG decoder using system `libz.so.1` (`uncompress`) — handles 8-bit RGB, RGBA, Gray, GrayA, Indexed PLTE.
+/// Uses a 2-row rolling unfilter buffer (eliminating full-image `recon` allocation) and hoisted filter/color loops.
 pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
     if data.len() < 33 || &data[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -954,14 +1139,20 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
     let mut idat = Vec::new();
 
     let mut pos = 8usize;
-    while pos + 12 <= data.len() {
+    while pos.checked_add(12).is_some_and(|hdr_end| hdr_end <= data.len()) {
         let len =
             u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let kind = &data[pos + 4..pos + 8];
-        if pos + 12 + len > data.len() {
-            break;
-        }
-        let body = &data[pos + 8..pos + 8 + len];
+        let body_start = pos + 8;
+        let body_end = match body_start.checked_add(len) {
+            Some(v) => v,
+            None => return None,
+        };
+        let next_pos = match body_end.checked_add(4) {
+            Some(v) if v <= data.len() => v,
+            _ => break,
+        };
+        let body = &data[body_start..body_end];
         match kind {
             b"IHDR" if body.len() >= 13 => {
                 width = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
@@ -979,16 +1170,26 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
                 }
             }
             b"PLTE" => {
+                palette.reserve(body.len() / 3);
                 for c in body.chunks_exact(3) {
                     palette.push([c[0], c[1], c[2]]);
                 }
             }
             b"tRNS" => trns.extend_from_slice(body),
-            b"IDAT" => idat.extend_from_slice(body),
+            b"IDAT" => {
+                if idat
+                    .len()
+                    .checked_add(body.len())
+                    .map_or(true, |n| n > MAX_PNG_IDAT_BYTES)
+                {
+                    return None;
+                }
+                idat.extend_from_slice(body);
+            }
             b"IEND" => break,
             _ => {}
         }
-        pos += 12 + len;
+        pos = next_pos;
     }
     if width == 0 || height == 0 || idat.is_empty() {
         return None;
@@ -1004,80 +1205,111 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
     let stride = width.checked_mul(bpp)?;
     let row_bytes = stride.checked_add(1)?;
     let expected = height.checked_mul(row_bytes)?;
-    let recon_len = height.checked_mul(stride)?;
     let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
     let raw = zlib_decompress(&idat, expected)?;
     if raw.len() < expected {
         return None;
     }
 
-    let mut recon = vec![0u8; recon_len];
-    for y in 0..height {
-        let ftype = raw[y * (1 + stride)];
-        let src = &raw[y * (1 + stride) + 1..y * (1 + stride) + 1 + stride];
-        let row_off = y * stride;
-        for x in 0..stride {
-            let a = if x >= bpp { recon[row_off + x - bpp] } else { 0 };
-            let b = if y > 0 { recon[row_off - stride + x] } else { 0 };
-            let c = if x >= bpp && y > 0 {
-                recon[row_off - stride + x - bpp]
-            } else {
-                0
-            };
-            let v = match ftype {
-                0 => src[x],
-                1 => src[x].wrapping_add(a),
-                2 => src[x].wrapping_add(b),
-                3 => src[x].wrapping_add(((a as u16 + b as u16) / 2) as u8),
-                4 => src[x].wrapping_add(paeth(a, b, c)),
-                _ => src[x],
-            };
-            recon[row_off + x] = v;
-        }
-    }
+    // Two-row rolling buffer eliminates the full-frame `recon` buffer (~33% less peak RAM)
+    let mut prev_row = vec![0u8; stride];
+    let mut curr_row = vec![0u8; stride];
+    let mut rgba = vec![0u8; rgba_len];
 
-    let mut rgba = vec![255u8; rgba_len];
     for y in 0..height {
-        for x in 0..width {
-            let si = y * stride + x * bpp;
-            let di = (y * width + x) * 4;
-            match color_type {
-                0 => {
-                    let g = recon[si];
-                    rgba[di] = g;
-                    rgba[di + 1] = g;
-                    rgba[di + 2] = g;
-                    rgba[di + 3] = 255;
+        let ftype = raw[y * row_bytes];
+        let src = &raw[y * row_bytes + 1..y * row_bytes + 1 + stride];
+
+        match ftype {
+            0 => curr_row.copy_from_slice(src),
+            1 => {
+                for x in 0..bpp.min(stride) {
+                    curr_row[x] = src[x];
                 }
-                2 => {
-                    rgba[di] = recon[si];
-                    rgba[di + 1] = recon[si + 1];
-                    rgba[di + 2] = recon[si + 2];
-                    rgba[di + 3] = 255;
+                for x in bpp..stride {
+                    curr_row[x] = src[x].wrapping_add(curr_row[x - bpp]);
                 }
-                3 => {
-                    let idx = recon[si] as usize;
+            }
+            2 => {
+                for x in 0..stride {
+                    curr_row[x] = src[x].wrapping_add(prev_row[x]);
+                }
+            }
+            3 => {
+                for x in 0..bpp.min(stride) {
+                    curr_row[x] = src[x].wrapping_add(prev_row[x] >> 1);
+                }
+                for x in bpp..stride {
+                    let avg = ((curr_row[x - bpp] as u16 + prev_row[x] as u16) >> 1) as u8;
+                    curr_row[x] = src[x].wrapping_add(avg);
+                }
+            }
+            4 => {
+                for x in 0..bpp.min(stride) {
+                    curr_row[x] = src[x].wrapping_add(paeth(0, prev_row[x], 0));
+                }
+                for x in bpp..stride {
+                    let p = paeth(curr_row[x - bpp], prev_row[x], prev_row[x - bpp]);
+                    curr_row[x] = src[x].wrapping_add(p);
+                }
+            }
+            _ => curr_row.copy_from_slice(src),
+        }
+
+        let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
+        match color_type {
+            0 => {
+                for x in 0..width {
+                    let g = curr_row[x];
+                    let di = x * 4;
+                    dst_row[di] = g;
+                    dst_row[di + 1] = g;
+                    dst_row[di + 2] = g;
+                    dst_row[di + 3] = 255;
+                }
+            }
+            2 => {
+                for x in 0..width {
+                    let si = x * 3;
+                    let di = x * 4;
+                    dst_row[di] = curr_row[si];
+                    dst_row[di + 1] = curr_row[si + 1];
+                    dst_row[di + 2] = curr_row[si + 2];
+                    dst_row[di + 3] = 255;
+                }
+            }
+            3 => {
+                for x in 0..width {
+                    let idx = curr_row[x] as usize;
                     let rgb = palette.get(idx).copied().unwrap_or([0, 0, 0]);
                     let alpha = trns.get(idx).copied().unwrap_or(255);
-                    rgba[di] = rgb[0];
-                    rgba[di + 1] = rgb[1];
-                    rgba[di + 2] = rgb[2];
-                    rgba[di + 3] = alpha;
+                    let di = x * 4;
+                    dst_row[di] = rgb[0];
+                    dst_row[di + 1] = rgb[1];
+                    dst_row[di + 2] = rgb[2];
+                    dst_row[di + 3] = alpha;
                 }
-                4 => {
-                    let g = recon[si];
-                    rgba[di] = g;
-                    rgba[di + 1] = g;
-                    rgba[di + 2] = g;
-                    rgba[di + 3] = recon[si + 1];
-                }
-                6 => {
-                    rgba[di..di + 4].copy_from_slice(&recon[si..si + 4]);
-                }
-                _ => {}
             }
+            4 => {
+                for x in 0..width {
+                    let si = x * 2;
+                    let g = curr_row[si];
+                    let di = x * 4;
+                    dst_row[di] = g;
+                    dst_row[di + 1] = g;
+                    dst_row[di + 2] = g;
+                    dst_row[di + 3] = curr_row[si + 1];
+                }
+            }
+            6 => {
+                dst_row.copy_from_slice(&curr_row);
+            }
+            _ => {}
         }
+
+        std::mem::swap(&mut prev_row, &mut curr_row);
     }
+
     Some(RgbaImage {
         width: width as u32,
         height: height as u32,
@@ -1085,7 +1317,7 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
     })
 }
 
-#[inline]
+#[inline(always)]
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let (a, b, c) = (a as i32, b as i32, c as i32);
     let p = a + b - c;
@@ -1105,16 +1337,18 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 type ZlibUncompressFn = unsafe extern "C" fn(*mut u8, *mut c_ulong, *const u8, c_ulong) -> c_int;
 
 #[cfg(unix)]
-static ZLIB_ONCE: Once = Once::new();
+struct ZlibLib {
+    _handle: usize,
+    uncompress: ZlibUncompressFn,
+}
+
 #[cfg(unix)]
-static mut ZLIB_HANDLE: *mut c_void = std::ptr::null_mut();
-#[cfg(unix)]
-static mut ZLIB_UNCOMPRESS: Option<ZlibUncompressFn> = None;
+static ZLIB_LIB: OnceLock<Option<ZlibLib>> = OnceLock::new();
 
 #[cfg(unix)]
 fn cached_zlib_uncompress() -> Option<ZlibUncompressFn> {
-    unsafe {
-        ZLIB_ONCE.call_once(|| {
+    ZLIB_LIB
+        .get_or_init(|| unsafe {
             for name in ["libz.so.1", "libz.so"] {
                 if let Ok(cs) = CString::new(name) {
                     let h = dlopen(cs.as_ptr(), 1);
@@ -1122,18 +1356,21 @@ fn cached_zlib_uncompress() -> Option<ZlibUncompressFn> {
                         if let Ok(sym) = CString::new("uncompress") {
                             let p = dlsym(h, sym.as_ptr());
                             if !p.is_null() {
-                                ZLIB_HANDLE = h;
-                                ZLIB_UNCOMPRESS = Some(std::mem::transmute::<*mut c_void, ZlibUncompressFn>(p));
-                                break;
+                                return Some(ZlibLib {
+                                    _handle: h as usize,
+                                    uncompress: std::mem::transmute::<*mut c_void, ZlibUncompressFn>(
+                                        p,
+                                    ),
+                                });
                             }
                         }
                     }
                 }
             }
-        });
-        let _ = ZLIB_HANDLE;
-        ZLIB_UNCOMPRESS
-    }
+            None
+        })
+        .as_ref()
+        .map(|lib| lib.uncompress)
 }
 
 #[cfg(unix)]
@@ -1172,21 +1409,19 @@ type WebPFreeFn = unsafe extern "C" fn(*mut c_void);
 
 #[cfg(unix)]
 struct WebPLib {
-    _handle: *mut c_void,
+    _handle: usize,
     get_info: Option<WebPGetInfoFn>,
     decode_rgba: WebPDecodeRgbaFn,
     free: WebPFreeFn,
 }
 
 #[cfg(unix)]
-static WEBP_ONCE: Once = Once::new();
-#[cfg(unix)]
-static mut WEBP_LIB: Option<WebPLib> = None;
+static WEBP_LIB: OnceLock<Option<WebPLib>> = OnceLock::new();
 
 #[cfg(unix)]
 fn cached_webp_lib() -> Option<&'static WebPLib> {
-    unsafe {
-        WEBP_ONCE.call_once(|| {
+    WEBP_LIB
+        .get_or_init(|| unsafe {
             for name in ["libwebp.so.7", "libwebp.so.6", "libwebp.so"] {
                 if let Ok(cs) = CString::new(name) {
                     let h = dlopen(cs.as_ptr(), 1);
@@ -1206,21 +1441,22 @@ fn cached_webp_lib() -> Option<&'static WebPLib> {
                                         Some(std::mem::transmute::<*mut c_void, WebPGetInfoFn>(ip))
                                     }
                                 });
-                                WEBP_LIB = Some(WebPLib {
-                                    _handle: h,
+                                return Some(WebPLib {
+                                    _handle: h as usize,
                                     get_info: info_fn,
-                                    decode_rgba: std::mem::transmute::<*mut c_void, WebPDecodeRgbaFn>(dec_p),
+                                    decode_rgba: std::mem::transmute::<*mut c_void, WebPDecodeRgbaFn>(
+                                        dec_p,
+                                    ),
                                     free: std::mem::transmute::<*mut c_void, WebPFreeFn>(free_p),
                                 });
-                                break;
                             }
                         }
                     }
                 }
             }
-        });
-        WEBP_LIB.as_ref()
-    }
+            None
+        })
+        .as_ref()
 }
 
 /// Optional native WebP decoder via cached `libwebp.so.7` / `libwebp.so.6` (`WebPDecodeRGBA`).
@@ -1278,7 +1514,7 @@ pub fn decode_webp_rgba(_data: &[u8]) -> Option<RgbaImage> {
     None
 }
 
-#[inline]
+#[inline(always)]
 fn sample_plane(
     plane: &[u8],
     h_samp: usize,
@@ -1288,15 +1524,23 @@ fn sample_plane(
     max_h: usize,
     max_v: usize,
 ) -> u8 {
-    let sx = (px * h_samp) / max_h;
-    let sy = (py * v_samp) / max_v;
+    let sx = if h_samp == max_h {
+        px
+    } else {
+        (px * h_samp) / max_h
+    };
+    let sy = if v_samp == max_v {
+        py
+    } else {
+        (py * v_samp) / max_v
+    };
     let pw = h_samp * 8;
     plane[(sy * pw + sx).min(plane.len() - 1)]
 }
 
 /// Pure-integer fixed-point bilinear RGBA resizer (zero `f32` ops in pixel loop for ARMv7 soft-float).
 fn bilinear_resize_rgba_int(src: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
-    let mut out = vec![255u8; (nw as usize) * (nh as usize) * 4];
+    let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
     let max_x = (w - 1) as u64;
     let max_y = (h - 1) as u64;
     let x_step: u64 = ((w as u64) << 16) / (nw as u64);
@@ -1333,11 +1577,26 @@ fn bilinear_resize_rgba_int(src: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec
         for (x, &(x0_off, x1_off, fx)) in x_lut.iter().enumerate() {
             let inv_fx = 256 - fx;
             let d = x * 4;
-            for c in 0..4 {
-                let top = row0[x0_off + c] as u32 * inv_fx + row0[x1_off + c] as u32 * fx;
-                let bot = row1[x0_off + c] as u32 * inv_fx + row1[x1_off + c] as u32 * fx;
-                dst_row[d + c] = ((top * inv_fy + bot * fy + 32_768) >> 16) as u8;
-            }
+            let p00 = &row0[x0_off..x0_off + 4];
+            let p01 = &row0[x1_off..x1_off + 4];
+            let p10 = &row1[x0_off..x0_off + 4];
+            let p11 = &row1[x1_off..x1_off + 4];
+
+            let t0 = p00[0] as u32 * inv_fx + p01[0] as u32 * fx;
+            let b0 = p10[0] as u32 * inv_fx + p11[0] as u32 * fx;
+            dst_row[d] = ((t0 * inv_fy + b0 * fy + 32_768) >> 16) as u8;
+
+            let t1 = p00[1] as u32 * inv_fx + p01[1] as u32 * fx;
+            let b1 = p10[1] as u32 * inv_fx + p11[1] as u32 * fx;
+            dst_row[d + 1] = ((t1 * inv_fy + b1 * fy + 32_768) >> 16) as u8;
+
+            let t2 = p00[2] as u32 * inv_fx + p01[2] as u32 * fx;
+            let b2 = p10[2] as u32 * inv_fx + p11[2] as u32 * fx;
+            dst_row[d + 2] = ((t2 * inv_fy + b2 * fy + 32_768) >> 16) as u8;
+
+            let t3 = p00[3] as u32 * inv_fx + p01[3] as u32 * fx;
+            let b3 = p10[3] as u32 * inv_fx + p11[3] as u32 * fx;
+            dst_row[d + 3] = ((t3 * inv_fy + b3 * fy + 32_768) >> 16) as u8;
         }
     }
     out
@@ -1369,13 +1628,30 @@ pub fn downsample_rgba(src: &[u8], w: u32, h: u32, max_dim: u32) -> (Vec<u8>, u3
 
 /// Fast integer bilinear downscale on an `RgbaImage` bounded by `(max_w, max_h)`.
 pub fn downscale_rgba(img: RgbaImage, max_w: u32, max_h: u32) -> RgbaImage {
-    if (img.width <= max_w && img.height <= max_h) || max_w == 0 || max_h == 0 {
+    let expected = (img.width as usize)
+        .saturating_mul(img.height as usize)
+        .saturating_mul(4);
+    if img.width == 0
+        || img.height == 0
+        || max_w == 0
+        || max_h == 0
+        || img.data.len() < expected
+        || (img.width <= max_w && img.height <= max_h)
+    {
         return img;
     }
-    let scale = (max_w as f32 / img.width as f32).min(max_h as f32 / img.height as f32);
-    let nw = ((img.width as f32 * scale).round() as u32).max(1).min(max_w);
-    let nh = ((img.height as f32 * scale).round() as u32).max(1).min(max_h);
-    let out = bilinear_resize_rgba_int(&img.data, img.width, img.height, nw, nh);
+    let w = img.width as u64;
+    let h = img.height as u64;
+    let mw = max_w as u64;
+    let mh = max_h as u64;
+    let (nw, nh) = if w * mh >= h * mw {
+        let nh = ((h * mw + w / 2) / w).max(1).min(mh) as u32;
+        (max_w, nh)
+    } else {
+        let nw = ((w * mh + h / 2) / h).max(1).min(mw) as u32;
+        (nw, max_h)
+    };
+    let out = bilinear_resize_rgba_int(&img.data[..expected], img.width, img.height, nw, nh);
     RgbaImage {
         width: nw,
         height: nh,
@@ -1399,6 +1675,73 @@ pub fn decode_image_rgba(data: &[u8], max_w: u32, max_h: u32) -> Option<RgbaImag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_integer_idct_matches_float_reference() {
+        const COS_TBL: [[f32; 8]; 8] = [
+            [1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000],
+            [0.9807853, 0.8314696, 0.5555702, 0.1950903, -0.1950903, -0.5555702, -0.8314696, -0.9807853],
+            [0.9238795, 0.3826834, -0.3826834, -0.9238795, -0.9238795, -0.3826834, 0.3826834, 0.9238795],
+            [0.8314696, -0.1950903, -0.9807853, -0.5555702, 0.5555702, 0.9807853, 0.1950903, -0.8314696],
+            [0.7071068, -0.7071068, -0.7071068, 0.7071068, 0.7071068, -0.7071068, -0.7071068, 0.7071068],
+            [0.5555702, -0.9807853, 0.1950903, 0.8314696, -0.8314696, -0.1950903, 0.9807853, -0.5555702],
+            [0.3826834, -0.9238795, 0.9238795, -0.3826834, -0.3826834, 0.9238795, -0.9238795, 0.3826834],
+            [0.1950903, -0.5555702, 0.8314696, -0.9807853, 0.9807853, -0.8314696, 0.5555702, -0.1950903],
+        ];
+        fn ref_idct(block: &[i32; 64], out: &mut [u8; 64]) {
+            let mut tmp = [0.0f32; 64];
+            for y in 0..8 {
+                for x in 0..8 {
+                    let mut sum = 0.0f32;
+                    for u in 0..8 {
+                        let c = if u == 0 { 0.70710678 } else { 1.0 };
+                        sum += c * block[y * 8 + u] as f32 * COS_TBL[u][x];
+                    }
+                    tmp[y * 8 + x] = sum * 0.5;
+                }
+            }
+            for x in 0..8 {
+                for y in 0..8 {
+                    let mut sum = 0.0f32;
+                    for v in 0..8 {
+                        let c = if v == 0 { 0.70710678 } else { 1.0 };
+                        sum += c * tmp[v * 8 + x] * COS_TBL[v][y];
+                    }
+                    out[y * 8 + x] = (sum * 0.5 + 128.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+
+        // Test DC-only and mixed AC/DC blocks
+        let mut blocks = vec![[0i32; 64]; 3];
+        blocks[0][0] = 320;
+        blocks[1][0] = -400;
+        blocks[1][1] = 120;
+        blocks[1][8] = -90;
+        blocks[1][9] = 64;
+        blocks[1][17] = -33;
+        for i in 0..64 {
+            blocks[2][i] = ((i as i32 * 37) % 180) - 90;
+        }
+        blocks[2][0] = 200;
+
+        for blk in &blocks {
+            let mut fast_out = [0u8; 64];
+            let mut ref_out = [0u8; 64];
+            idct_8x8(blk, &mut fast_out);
+            ref_idct(blk, &mut ref_out);
+            for i in 0..64 {
+                let diff = (fast_out[i] as i32 - ref_out[i] as i32).abs();
+                assert!(
+                    diff <= 1,
+                    "IDCT mismatch at {}: fast={} ref={}",
+                    i,
+                    fast_out[i],
+                    ref_out[i]
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_downsample_rgba_caps_dimensions() {
@@ -1510,5 +1853,69 @@ mod tests {
         ];
         assert!(decode_jpeg_rgba(&bad_dc_jpeg).is_none());
         bad_dc_jpeg.clear();
+    }
+
+    #[test]
+    fn test_jpeg_oversubscribed_dht_returns_none_without_panic() {
+        // Malformed DHT with bits[0] = 3 (only 2 1-bit codes exist) must return None, never panic
+        let bad_dht_jpeg: &[u8] = &[
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC4, 0x00, 0x16, 0x00, // DHT: DC table 0, len=22
+            3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 3 codes of length 1 (oversubscribed!)
+            0, 1, 2,
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+            0x00, 0xFF, 0xD9,
+        ];
+        assert!(decode_jpeg_rgba(bad_dht_jpeg).is_none());
+    }
+
+    #[test]
+    fn test_decode_png_rejects_overflow_chunk_len_and_huge_idat() {
+        // 1. Chunk with len = 0xFFFF_FFF8 must not wrap usize on 32-bit ARMv7
+        let mut png_wrap = Vec::new();
+        png_wrap.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0];
+        png_wrap.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        png_wrap.extend_from_slice(b"IHDR");
+        png_wrap.extend_from_slice(&ihdr);
+        png_wrap.extend_from_slice(&[0, 0, 0, 0]);
+        // Malicious chunk length 0xFFFF_FFF8
+        png_wrap.extend_from_slice(&0xFFFF_FFF8u32.to_be_bytes());
+        png_wrap.extend_from_slice(b"IDAT");
+        png_wrap.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(decode_png_rgba(&png_wrap).is_none());
+
+        // 2. 1x1 PNG with > MAX_PNG_IDAT_BYTES accumulated across IDAT chunks must return None
+        let mut png_huge = Vec::new();
+        png_huge.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_huge.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        png_huge.extend_from_slice(b"IHDR");
+        png_huge.extend_from_slice(&ihdr);
+        png_huge.extend_from_slice(&[0, 0, 0, 0]);
+        let chunk_sz = 5 * 1024 * 1024usize;
+        for _ in 0..2 {
+            png_huge.extend_from_slice(&(chunk_sz as u32).to_be_bytes());
+            png_huge.extend_from_slice(b"IDAT");
+            png_huge.resize(png_huge.len() + chunk_sz, 0);
+            png_huge.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        assert!(decode_png_rgba(&png_huge).is_none());
+    }
+
+    #[test]
+    fn test_downscale_rgba_guards_zero_and_truncated_input() {
+        let zero_w = RgbaImage { width: 0, height: 100, data: Vec::new() };
+        let res = downscale_rgba(zero_w, 64, 64);
+        assert_eq!(res.width, 0);
+
+        let zero_h = RgbaImage { width: 100, height: 0, data: Vec::new() };
+        let res = downscale_rgba(zero_h, 64, 64);
+        assert_eq!(res.height, 0);
+
+        let truncated = RgbaImage { width: 100, height: 100, data: vec![0u8; 16] };
+        let res = downscale_rgba(truncated, 32, 32);
+        assert_eq!(res.width, 100);
+        assert_eq!(res.data.len(), 16);
     }
 }

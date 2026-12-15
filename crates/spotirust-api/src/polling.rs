@@ -23,11 +23,15 @@ pub const BURST_WINDOW: Duration = Duration::from_secs(10);
 pub const REMOTE_ACTIVE_INTERVAL: Duration = Duration::from_secs(15);
 pub const LOCAL_TV_ACTIVE_INTERVAL: Duration = Duration::from_secs(20);
 pub const IDLE_INTERVAL: Duration = Duration::from_secs(30);
+pub const IDLE_BACKOFF_STEP: Duration = Duration::from_secs(45);
+pub const IDLE_BACKOFF_MAX: Duration = Duration::from_secs(60);
 pub const TRACK_END_GRACE: Duration = Duration::from_secs(1);
 
 /// Base and maximum exponential backoff applied after consecutive poll network failures.
 pub const ERROR_BACKOFF_BASE: Duration = Duration::from_secs(4);
 pub const ERROR_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Maximum 429 `Retry-After` cooldown accepted by the scheduler.
+pub const RATE_LIMIT_MAX: Duration = Duration::from_secs(60);
 
 /// Minimum discrepancy between expected and observed `progress_ms` to classify as an external seek.
 pub const EXTERNAL_SEEK_THRESHOLD_MS: u32 = 1_500;
@@ -102,6 +106,8 @@ pub struct PollingScheduler {
     is_playing: bool,
     is_local_tv: bool,
     consecutive_errors: u32,
+    idle_polls: u32,
+    retry_after_until: Option<Instant>,
 }
 
 impl Default for PollingScheduler {
@@ -125,6 +131,8 @@ impl PollingScheduler {
             is_playing: false,
             is_local_tv: false,
             consecutive_errors: 0,
+            idle_polls: 0,
+            retry_after_until: None,
         }
     }
 
@@ -147,6 +155,7 @@ impl PollingScheduler {
     pub fn on_user_command(&mut self, now: Instant) {
         self.poll_gen = self.poll_gen.wrapping_add(1);
         self.burst_until = Some(now + BURST_WINDOW);
+        self.idle_polls = 0;
     }
 
     /// Triggers a 4-second polling burst for the next 10 seconds after a Connect device switch
@@ -154,6 +163,7 @@ impl PollingScheduler {
     pub fn on_device_switch(&mut self, now: Instant) {
         self.poll_gen = self.poll_gen.wrapping_add(1);
         self.burst_until = Some(now + BURST_WINDOW);
+        self.idle_polls = 0;
     }
 
     /// Marks whether the TV app is currently backgrounded/minimized.
@@ -183,6 +193,43 @@ impl PollingScheduler {
 
     pub fn consecutive_errors(&self) -> u32 {
         self.consecutive_errors
+    }
+
+    pub fn is_local_tv(&self) -> bool {
+        self.is_local_tv
+    }
+
+    pub fn idle_polls(&self) -> u32 {
+        self.idle_polls
+    }
+
+    /// Records an HTTP 429 `Retry-After` response without dropping playback state.
+    pub fn on_rate_limited(&mut self, now: Instant, retry_after_secs: u64) {
+        let _ = self.on_rate_limited_with_gen(self.poll_gen, now, retry_after_secs);
+    }
+
+    /// Generation-checked variant of [`on_rate_limited`]. Returns `false` if `gen` is stale.
+    pub fn on_rate_limited_with_gen(
+        &mut self,
+        gen: u64,
+        now: Instant,
+        retry_after_secs: u64,
+    ) -> bool {
+        if gen != self.poll_gen {
+            return false;
+        }
+        let effective_now = match self.last_poll {
+            Some(prev) if now < prev => prev,
+            _ => now,
+        };
+        let wait = Duration::from_secs(retry_after_secs.max(1)).min(RATE_LIMIT_MAX);
+        let target = effective_now + wait;
+        self.last_poll = Some(effective_now);
+        self.retry_after_until = match self.retry_after_until {
+            Some(existing) if existing > target => Some(existing),
+            _ => Some(target),
+        };
+        true
     }
 
     /// Records a network error or timeout without resetting playback state (`last_track_id`,
@@ -250,7 +297,6 @@ impl PollingScheduler {
             _ => now,
         };
 
-        let prev_track_id = self.last_track_id.clone();
         let prev_playing = self.is_playing;
         let prev_progress_ms = self.last_progress_ms;
         let was_polled = self.has_polled;
@@ -263,17 +309,18 @@ impl PollingScheduler {
         self.last_poll = Some(effective_now);
         self.has_polled = true;
         self.consecutive_errors = 0;
+        self.retry_after_until = None;
 
         let mut report = PollSyncReport::default();
 
         match state {
             Some(st) => {
-                let (new_track_key, duration_ms) = match &st.track {
+                let (new_track_key, duration_ms): (Option<&str>, u32) = match &st.track {
                     Some(track) => {
                         let key = if !track.id.is_empty() {
-                            track.id.clone()
+                            track.id.as_str()
                         } else {
-                            track.uri.clone()
+                            track.uri.as_str()
                         };
                         (Some(key), track.duration_ms)
                     }
@@ -284,13 +331,25 @@ impl PollingScheduler {
                     compensate_rtt_progress_ms(st.progress_ms, duration_ms, st.is_playing, rtt);
                 report.compensated_progress_ms = compensated;
 
-                let same_track = prev_track_id == new_track_key;
+                let same_track = self.last_track_id.as_deref() == new_track_key;
 
-                if was_polled && !same_track {
-                    report.events.push(PollSyncEvent::TrackChanged {
-                        previous_track_id: prev_track_id.clone(),
-                        new_track_id: new_track_key.clone(),
-                    });
+                if !same_track {
+                    let prev_owned = self.last_track_id.take();
+                    self.last_track_id = new_track_key.map(String::from);
+                    self.track_end_fired = false;
+                    if was_polled {
+                        report.events.push(PollSyncEvent::TrackChanged {
+                            previous_track_id: prev_owned,
+                            new_track_id: self.last_track_id.clone(),
+                        });
+                    }
+                } else if st.is_playing
+                    && duration_ms > 0
+                    && compensated.saturating_add(EXTERNAL_SEEK_THRESHOLD_MS) < duration_ms
+                    && self.track_end_fired
+                {
+                    // External rewind on the same track re-arms track-end detection.
+                    self.track_end_fired = false;
                 }
 
                 if was_polled && prev_playing && !st.is_playing {
@@ -331,20 +390,7 @@ impl PollingScheduler {
                     }
                 }
 
-                // Update track identity and single-shot track-end state.
-                if !same_track {
-                    self.last_track_id = new_track_key.clone();
-                    self.track_end_fired = false;
-                } else if st.is_playing
-                    && duration_ms > 0
-                    && compensated.saturating_add(EXTERNAL_SEEK_THRESHOLD_MS) < duration_ms
-                    && self.track_end_fired
-                {
-                    // External rewind on the same track re-arms track-end detection.
-                    self.track_end_fired = false;
-                }
-
-                if let Some(ref tid) = new_track_key {
+                if let Some(tid) = new_track_key {
                     let reached_end = duration_ms > 0 && compensated >= duration_ms;
                     let stopped_at_end = duration_ms > 0
                         && !st.is_playing
@@ -360,7 +406,7 @@ impl PollingScheduler {
                         self.track_end_fired = true;
                         report.track_ended_once = true;
                         report.events.push(PollSyncEvent::TrackEnded {
-                            track_id: tid.clone(),
+                            track_id: tid.to_string(),
                         });
                     }
                 }
@@ -371,8 +417,15 @@ impl PollingScheduler {
                     None => false,
                 };
                 self.last_progress_ms = compensated;
-
                 if st.is_playing {
+                    self.idle_polls = 0;
+                } else {
+                    self.idle_polls = self.idle_polls.saturating_add(1);
+                }
+
+                // Skip redundant 1s track-end grace polls when native librespot (`is_local_tv`)
+                // is driving playback locally.
+                if st.is_playing && !self.is_local_tv {
                     if new_track_key.is_some() {
                         if self.track_end_fired {
                             self.track_end_poll_at = None;
@@ -394,13 +447,18 @@ impl PollingScheduler {
                         self.track_end_poll_at = None;
                     }
                 } else {
+                    if !st.is_playing && new_track_key.is_none() {
+                        self.last_track_id = None;
+                        self.track_end_fired = false;
+                    }
                     self.track_end_poll_at = None;
                 }
             }
             None => {
-                if was_polled && prev_track_id.is_some() {
+                let prev_owned = self.last_track_id.take();
+                if was_polled && prev_owned.is_some() {
                     report.events.push(PollSyncEvent::TrackChanged {
-                        previous_track_id: prev_track_id,
+                        previous_track_id: prev_owned,
                         new_track_id: None,
                     });
                 }
@@ -409,17 +467,28 @@ impl PollingScheduler {
                 }
                 self.is_playing = false;
                 self.is_local_tv = false;
-                self.last_track_id = None;
                 self.last_progress_ms = 0;
                 self.track_end_fired = false;
                 self.track_end_poll_at = None;
+                self.idle_polls = self.idle_polls.saturating_add(1);
             }
         }
 
         report
     }
 
-    /// Returns the active polling interval at `now`, including bounded backoff on errors.
+    fn idle_interval(&self) -> Duration {
+        if self.idle_polls <= 2 {
+            IDLE_INTERVAL
+        } else if self.idle_polls <= 5 {
+            IDLE_BACKOFF_STEP
+        } else {
+            IDLE_BACKOFF_MAX
+        }
+    }
+
+    /// Returns the active polling interval at `now`, including bounded backoff on errors
+    /// and adaptive idle backoff (30s -> 45s -> 60s) when paused/inactive.
     pub fn current_interval(&self, now: Instant) -> Duration {
         if self.consecutive_errors > 0 {
             let shift = (self.consecutive_errors - 1).min(4);
@@ -432,7 +501,7 @@ impl PollingScheduler {
             return backoff;
         }
         if self.backgrounded {
-            return IDLE_INTERVAL;
+            return self.idle_interval();
         }
         if let Some(until) = self.burst_until {
             if now < until {
@@ -440,7 +509,7 @@ impl PollingScheduler {
             }
         }
         if !self.is_playing {
-            IDLE_INTERVAL
+            self.idle_interval()
         } else if self.is_local_tv {
             LOCAL_TV_ACTIVE_INTERVAL
         } else {
@@ -448,18 +517,35 @@ impl PollingScheduler {
         }
     }
 
-    /// Returns the next `Instant` at which a poll should be issued.
+    /// Returns the next `Instant` at which a poll should be issued, respecting any
+    /// active HTTP 429 `Retry-After` cooldown.
     pub fn next_poll_at(&self, now: Instant) -> Instant {
-        let last = match self.last_poll {
-            Some(t) => t,
-            None => return now,
-        };
-        let scheduled = last + self.current_interval(now);
-        if !self.backgrounded && !self.track_end_fired && self.consecutive_errors == 0 {
-            if let Some(end_at) = self.track_end_poll_at {
-                if end_at < scheduled {
-                    return end_at;
+        let mut scheduled = match self.last_poll {
+            Some(last) => {
+                let base = last + self.current_interval(now);
+                if !self.backgrounded
+                    && !self.is_local_tv
+                    && !self.track_end_fired
+                    && self.consecutive_errors == 0
+                {
+                    if let Some(end_at) = self.track_end_poll_at {
+                        if end_at < base {
+                            end_at
+                        } else {
+                            base
+                        }
+                    } else {
+                        base
+                    }
+                } else {
+                    base
                 }
+            }
+            None => now,
+        };
+        if let Some(until) = self.retry_after_until {
+            if until > scheduled {
+                scheduled = until;
             }
         }
         scheduled
@@ -851,5 +937,68 @@ mod tests {
         // Next poll MUST still be anchored to `t_later + 15s`, NOT `t0 + 15s`!
         assert!(!sched.should_poll(t_later + Duration::from_secs(14)));
         assert!(sched.should_poll(t_later + Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn test_adaptive_idle_backoff_and_reset_on_activity() {
+        let t0 = Instant::now();
+        let mut sched = PollingScheduler::new();
+        let paused = make_state("t1", false, false, 10_000, 180_000);
+
+        // First 2 idle polls -> 30s
+        sched.on_poll_completed(t0, Some(&paused));
+        assert_eq!(sched.current_interval(t0), Duration::from_secs(30));
+        sched.on_poll_completed(t0 + Duration::from_secs(30), Some(&paused));
+        assert_eq!(sched.current_interval(t0 + Duration::from_secs(30)), Duration::from_secs(30));
+
+        // 3rd idle poll -> 45s
+        sched.on_poll_completed(t0 + Duration::from_secs(60), Some(&paused));
+        assert_eq!(sched.current_interval(t0 + Duration::from_secs(60)), Duration::from_secs(45));
+
+        // 6th idle poll -> capped at 60s
+        for i in 0..3u64 {
+            sched.on_poll_completed(t0 + Duration::from_secs(105 + i * 45), Some(&paused));
+        }
+        assert_eq!(sched.idle_polls(), 6);
+        assert_eq!(sched.current_interval(t0 + Duration::from_secs(240)), Duration::from_secs(60));
+
+        // User command resets idle backoff immediately
+        sched.on_user_command(t0 + Duration::from_secs(250));
+        assert_eq!(sched.idle_polls(), 0);
+        assert_eq!(sched.current_interval(t0 + Duration::from_secs(251)), BURST_INTERVAL);
+    }
+
+    #[test]
+    fn test_rate_limit_retry_after_cooldown() {
+        let t0 = Instant::now();
+        let mut sched = PollingScheduler::new();
+        sched.on_poll_completed(t0, Some(&make_state("t1", true, false, 10_000, 180_000)));
+
+        // 429 with Retry-After: 40 overrides normal 15s interval and preserves state
+        let t1 = t0 + Duration::from_secs(15);
+        sched.on_rate_limited(t1, 40);
+        assert_eq!(sched.last_track_id(), Some("t1"));
+        assert!(!sched.should_poll(t1 + Duration::from_secs(39)));
+        assert!(sched.should_poll(t1 + Duration::from_secs(40)));
+
+        // Successful poll clears cooldown
+        sched.on_poll_completed(
+            t1 + Duration::from_secs(40),
+            Some(&make_state("t1", true, false, 50_000, 180_000)),
+        );
+        assert!(sched.should_poll(t1 + Duration::from_secs(55)));
+    }
+
+    #[test]
+    fn test_local_tv_skips_redundant_track_end_grace_poll() {
+        let t0 = Instant::now();
+        let mut sched = PollingScheduler::new();
+        // Local TV player with 3s left on track -> should wait full 20s interval, not 4s grace poll
+        let local_ending = make_state("t1", true, true, 177_000, 180_000);
+        sched.on_poll_completed(t0, Some(&local_ending));
+        assert!(sched.is_local_tv());
+        assert!(!sched.should_poll(t0 + Duration::from_secs(4)));
+        assert!(!sched.should_poll(t0 + Duration::from_secs(19)));
+        assert!(sched.should_poll(t0 + Duration::from_secs(20)));
     }
 }

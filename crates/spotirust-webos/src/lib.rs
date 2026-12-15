@@ -347,21 +347,232 @@ pub enum DrawCmd {
 #[derive(Debug, Clone, Default)]
 pub struct DrawList {
     pub commands: Vec<DrawCmd>,
+    text_pool: Vec<String>,
+    qr_pool: Vec<Vec<bool>>,
+    qr_cache: Vec<(String, usize, Vec<bool>)>,
 }
 
 impl DrawList {
     pub fn new() -> Self {
         Self {
-            commands: Vec::with_capacity(256),
+            commands: Vec::with_capacity(320),
+            text_pool: Vec::with_capacity(160),
+            qr_pool: Vec::with_capacity(2),
+            qr_cache: Vec::with_capacity(4),
         }
     }
 
+    /// Clears commands while recycling all `String` and `Vec<bool>` heap buffers
+    /// back into internal pools so warm frames perform zero heap allocations.
+    const MAX_TEXT_POOL_LEN: usize = 512;
+    const MAX_POOLED_STRING_CAP: usize = 512;
+    const MAX_QR_POOL_LEN: usize = 4;
+
     pub fn clear(&mut self) {
-        self.commands.clear();
+        let base = self.text_pool.len();
+        let mut drained = 0usize;
+        for cmd in self.commands.drain(..) {
+            match cmd {
+                DrawCmd::Text { mut text, .. } => {
+                    text.clear();
+                    if text.capacity() <= Self::MAX_POOLED_STRING_CAP
+                        && self.text_pool.len() < Self::MAX_TEXT_POOL_LEN
+                    {
+                        self.text_pool.push(text);
+                        drained += 1;
+                    }
+                }
+                DrawCmd::QrMatrix { mut modules, .. } => {
+                    modules.clear();
+                    if self.qr_pool.len() < Self::MAX_QR_POOL_LEN {
+                        self.qr_pool.push(modules);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Reverse returned strings so pop() hands them back in FIFO order,
+        // matching each call site's exact capacity from the previous frame.
+        if drained > 1 {
+            self.text_pool[base..].reverse();
+        }
     }
 
     pub fn push(&mut self, cmd: DrawCmd) {
         self.commands.push(cmd);
+    }
+
+    /// Borrows a cleared `String` buffer from the internal pool (zero-alloc on warm frames).
+    #[inline]
+    pub fn take_string(&mut self, min_cap: usize) -> String {
+        if let Some(last) = self.text_pool.last() {
+            if last.capacity() >= min_cap {
+                return self.text_pool.pop().unwrap();
+            }
+        }
+        if let Some(pos) = self.text_pool.iter().rposition(|s| s.capacity() >= min_cap) {
+            return self.text_pool.swap_remove(pos);
+        }
+        if let Some(mut s) = self.text_pool.pop() {
+            s.reserve(min_cap);
+            return s;
+        }
+        String::with_capacity(min_cap.max(64))
+    }
+
+    /// Returns a temporary `String` buffer back to the internal pool for reuse.
+    #[inline]
+    pub fn return_string(&mut self, mut s: String) {
+        s.clear();
+        if s.capacity() <= Self::MAX_POOLED_STRING_CAP
+            && self.text_pool.len() < Self::MAX_TEXT_POOL_LEN
+        {
+            self.text_pool.push(s);
+        }
+    }
+
+    /// Pushes a `DrawCmd::Text` copying `text` into a pooled `String` buffer.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_text(
+        &mut self,
+        x: f32,
+        y: f32,
+        size: f32,
+        bold: bool,
+        color: [u8; 4],
+        max_width: f32,
+        text: &str,
+    ) {
+        let mut buf = self.take_string(text.len());
+        buf.push_str(text);
+        self.commands.push(DrawCmd::Text {
+            x,
+            y,
+            size,
+            bold,
+            color,
+            text: buf,
+            max_width,
+        });
+    }
+
+    /// Pushes a `DrawCmd::Text` with ASCII-uppercased `text` into a pooled `String` buffer.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_text_upper(
+        &mut self,
+        x: f32,
+        y: f32,
+        size: f32,
+        bold: bool,
+        color: [u8; 4],
+        max_width: f32,
+        text: &str,
+    ) {
+        let mut buf = self.take_string(text.len());
+        for ch in text.chars() {
+            buf.push(ch.to_ascii_uppercase());
+        }
+        self.commands.push(DrawCmd::Text {
+            x,
+            y,
+            size,
+            bold,
+            color,
+            text: buf,
+            max_width,
+        });
+    }
+
+    /// Pushes a `DrawCmd::Text` formatted via `std::fmt::Write` directly into a pooled buffer.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_text_fmt(
+        &mut self,
+        x: f32,
+        y: f32,
+        size: f32,
+        bold: bool,
+        color: [u8; 4],
+        max_width: f32,
+        args: std::fmt::Arguments<'_>,
+    ) {
+        let mut buf = self.take_string(0);
+        let _ = std::fmt::Write::write_fmt(&mut buf, args);
+        self.commands.push(DrawCmd::Text {
+            x,
+            y,
+            size,
+            bold,
+            color,
+            text: buf,
+            max_width,
+        });
+    }
+
+    /// Pushes a `DrawCmd::Text` using an already-populated pooled `String` buffer.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_text_buf(
+        &mut self,
+        x: f32,
+        y: f32,
+        size: f32,
+        bold: bool,
+        color: [u8; 4],
+        max_width: f32,
+        text: String,
+    ) {
+        self.commands.push(DrawCmd::Text {
+            x,
+            y,
+            size,
+            bold,
+            color,
+            text,
+            max_width,
+        });
+    }
+
+    /// Pushes a `DrawCmd::QrMatrix` backed by an internal payload cache and pooled `Vec<bool>`.
+    /// `encode` is invoked only on cache miss (zero QR re-encoding and zero allocations on warm frames).
+    pub fn push_qr_cached<F>(&mut self, x: f32, y: f32, size: f32, payload: &str, encode: F)
+    where
+        F: FnOnce(&str) -> Option<(usize, Vec<bool>)>,
+    {
+        let cache_idx = if let Some(i) = self.qr_cache.iter().position(|(k, _, _)| k == payload) {
+            i
+        } else {
+            let (side, mods) = match encode(payload) {
+                Some(v) => v,
+                None => return,
+            };
+            if self.qr_cache.len() >= 4 {
+                self.qr_cache.remove(0);
+            }
+            self.qr_cache.push((payload.to_string(), side, mods));
+            self.qr_cache.len() - 1
+        };
+        let modules_side = self.qr_cache[cache_idx].1;
+        let needed = self.qr_cache[cache_idx].2.len();
+        let mut buf = if let Some(pos) = self.qr_pool.iter().rposition(|v| v.capacity() >= needed) {
+            self.qr_pool.swap_remove(pos)
+        } else if let Some(mut v) = self.qr_pool.pop() {
+            v.reserve(needed);
+            v
+        } else {
+            Vec::with_capacity(needed)
+        };
+        buf.clear();
+        buf.extend_from_slice(&self.qr_cache[cache_idx].2);
+        self.commands.push(DrawCmd::QrMatrix {
+            x,
+            y,
+            size,
+            modules_side,
+            modules: buf,
+        });
     }
 
     pub fn len(&self) -> usize {
@@ -512,6 +723,58 @@ void main() {
     gl_FragColor = col;
 }
 ";
+
+    /// Unified GLES2 multi-texture batch vertex shader (merges Solid, 9-slice Circle,
+    /// Font Atlas, and Icon Atlas into a single draw call on Mali-450).
+    pub const UBER_BATCH_VS: &str = "
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+attribute vec4 a_col;
+attribute vec4 a_mode;
+varying vec2 v_uv;
+varying vec4 v_col;
+varying float v_mode;
+void main() {
+    v_uv = a_uv;
+    v_col = a_col;
+    v_mode = a_mode.x;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+";
+
+    /// Unified GLES2 multi-texture batch fragment shader (GLSL ES 1.00).
+    /// Texture units: 0 = circle_tex, 1 = font_tex, 2 = icon_tex.
+    /// Modes: 0 = Solid/Gradient, 1 = CircleAlpha, 2 = FontAlpha, 3 = IconAlpha, 4 = IconRgba.
+    /// Keeps varyings at 3 (7 floats) and avoids SDF register pressure on Mali-450 Utgard PP;
+    /// rounded strokes route through the dedicated `SDF_RECT_FS` (`rect_prog`).
+    /// CRITICAL Mali-450 INVARIANT: `highp` float precision avoids half-float UV
+    /// quantization artifacts on large font atlases.
+    pub const UBER_BATCH_FS: &str = "
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying vec2 v_uv;
+varying vec4 v_col;
+varying float v_mode;
+uniform sampler2D u_circle_tex;
+uniform sampler2D u_font_tex;
+uniform sampler2D u_icon_tex;
+void main() {
+    if (v_mode < 0.5) {
+        gl_FragColor = v_col;
+    } else if (v_mode < 1.5) {
+        gl_FragColor = vec4(v_col.rgb, texture2D(u_circle_tex, v_uv).a * v_col.a);
+    } else if (v_mode < 2.5) {
+        gl_FragColor = vec4(v_col.rgb, texture2D(u_font_tex, v_uv).a * v_col.a);
+    } else if (v_mode < 3.5) {
+        gl_FragColor = vec4(v_col.rgb, texture2D(u_icon_tex, v_uv).a * v_col.a);
+    } else {
+        gl_FragColor = texture2D(u_icon_tex, v_uv) * v_col;
+    }
+}
+";
 }
 
 #[cfg(unix)]
@@ -528,6 +791,12 @@ union SdlEventRaw {
     raw: [u8; 64],
 }
 
+const UBER_MODE_SOLID: u8 = 0;
+const UBER_MODE_CIRCLE: u8 = 1;
+const UBER_MODE_FONT: u8 = 2;
+const UBER_MODE_ICON_ALPHA: u8 = 3;
+const UBER_MODE_ICON_RGBA: u8 = 4;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct BatchVert {
@@ -536,12 +805,12 @@ struct BatchVert {
     u: f32,
     v: f32,
     col: [u8; 4],
+    mode: [u8; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
 enum DrawRunKind {
-    Solid,
-    AlphaTex(c_uint),
+    UberBatch,
     RgbaTex(c_uint),
     SdfRect {
         w: f32,
@@ -850,8 +1119,7 @@ impl Drop for SdlContext {
 
 struct Gles2Context {
     _lib: *mut c_void,
-    solid_prog: c_uint,
-    alpha_prog: c_uint,
+    uber_prog: c_uint,
     rgba_prog: c_uint,
     rect_prog: c_uint,
     rect_u_size: c_int,
@@ -956,6 +1224,10 @@ impl Gles2Context {
                 unsafe extern "C" fn(c_uint, c_int, *const *const c_char, *const c_int)
             );
             let gl_compile = sym!("glCompileShader", unsafe extern "C" fn(c_uint));
+            let gl_get_shader_iv = opt_sym!(
+                "glGetShaderiv",
+                unsafe extern "C" fn(c_uint, c_uint, *mut c_int)
+            );
             let gl_create_prog = sym!("glCreateProgram", unsafe extern "C" fn() -> c_uint);
             let gl_delete_shader = opt_sym!("glDeleteShader", unsafe extern "C" fn(c_uint));
             let gl_delete_program = opt_sym!("glDeleteProgram", unsafe extern "C" fn(c_uint));
@@ -965,6 +1237,10 @@ impl Gles2Context {
                 unsafe extern "C" fn(c_uint, c_uint, *const c_char)
             );
             let gl_link = sym!("glLinkProgram", unsafe extern "C" fn(c_uint));
+            let gl_get_prog_iv = opt_sym!(
+                "glGetProgramiv",
+                unsafe extern "C" fn(c_uint, c_uint, *mut c_int)
+            );
             let gl_get_uni = sym!(
                 "glGetUniformLocation",
                 unsafe extern "C" fn(c_uint, *const c_char) -> c_int
@@ -975,8 +1251,9 @@ impl Gles2Context {
             let c_apos = b"a_pos\0".as_ptr() as *const c_char;
             let c_auv = b"a_uv\0".as_ptr() as *const c_char;
             let c_acol = b"a_col\0".as_ptr() as *const c_char;
+            let c_amode = b"a_mode\0".as_ptr() as *const c_char;
 
-            let compile_prog = |vs_s: &str, fs_s: &str, has_col: bool| -> Result<c_uint> {
+            let compile_prog = |vs_s: &str, fs_s: &str, has_col: bool, has_mode: bool| -> Result<c_uint> {
                 let vs_c = CString::new(vs_s)
                     .map_err(|_| Error::Io("vertex shader contains NUL byte".into()))?;
                 let fs_c = CString::new(fs_s)
@@ -985,10 +1262,31 @@ impl Gles2Context {
                 let vp = vs_c.as_ptr();
                 gl_shader_src(vs, 1, &vp, std::ptr::null());
                 gl_compile(vs);
+                if let Some(get_siv) = gl_get_shader_iv {
+                    let mut ok: c_int = 0;
+                    get_siv(vs, 0x8B81, &mut ok);
+                    if ok == 0 {
+                        if let Some(del) = gl_delete_shader {
+                            del(vs);
+                        }
+                        return Err(Error::Io("GLES2 vertex shader compile failed".into()));
+                    }
+                }
                 let fs = gl_create_shader(0x8B30);
                 let fp = fs_c.as_ptr();
                 gl_shader_src(fs, 1, &fp, std::ptr::null());
                 gl_compile(fs);
+                if let Some(get_siv) = gl_get_shader_iv {
+                    let mut ok: c_int = 0;
+                    get_siv(fs, 0x8B81, &mut ok);
+                    if ok == 0 {
+                        if let Some(del) = gl_delete_shader {
+                            del(vs);
+                            del(fs);
+                        }
+                        return Err(Error::Io("GLES2 fragment shader compile failed".into()));
+                    }
+                }
                 let p = gl_create_prog();
                 gl_attach(p, vs);
                 gl_attach(p, fs);
@@ -997,19 +1295,31 @@ impl Gles2Context {
                 if has_col {
                     gl_bind_attr(p, 2, c_acol);
                 }
+                if has_mode {
+                    gl_bind_attr(p, 3, c_amode);
+                }
                 gl_link(p);
                 if let Some(del) = gl_delete_shader {
                     del(vs);
                     del(fs);
                 }
+                if let Some(get_piv) = gl_get_prog_iv {
+                    let mut ok: c_int = 0;
+                    get_piv(p, 0x8B82, &mut ok);
+                    if ok == 0 {
+                        if let Some(del_p) = gl_delete_program {
+                            del_p(p);
+                        }
+                        return Err(Error::Io("GLES2 program link failed".into()));
+                    }
+                }
                 Ok(p)
             };
 
-            let solid_prog = compile_prog(shaders::TEX_BATCH_VS, shaders::SOLID_FS, true)?;
-            let alpha_prog = compile_prog(shaders::TEX_BATCH_VS, shaders::ALPHA_TEX_FS, true)?;
-            let rgba_prog = compile_prog(shaders::TEX_BATCH_VS, shaders::RGBA_TEX_FS, true)?;
-            let rect_prog = compile_prog(shaders::SDF_RECT_VS, shaders::SDF_RECT_FS, false)?;
-            let tex_prog = compile_prog(shaders::SDF_RECT_VS, shaders::ROUNDED_TEX_FS, false)?;
+            let uber_prog = compile_prog(shaders::UBER_BATCH_VS, shaders::UBER_BATCH_FS, true, true)?;
+            let rgba_prog = compile_prog(shaders::TEX_BATCH_VS, shaders::RGBA_TEX_FS, true, false)?;
+            let rect_prog = compile_prog(shaders::SDF_RECT_VS, shaders::SDF_RECT_FS, false, false)?;
+            let tex_prog = compile_prog(shaders::SDF_RECT_VS, shaders::ROUNDED_TEX_FS, false, false)?;
 
             macro_rules! uni {
                 ($p:expr, $n:literal) => {
@@ -1017,8 +1327,10 @@ impl Gles2Context {
                 };
             }
 
-            gl_use_program(alpha_prog);
-            gl_uniform1i(uni!(alpha_prog, "u_tex"), 0);
+            gl_use_program(uber_prog);
+            gl_uniform1i(uni!(uber_prog, "u_circle_tex"), 0);
+            gl_uniform1i(uni!(uber_prog, "u_font_tex"), 1);
+            gl_uniform1i(uni!(uber_prog, "u_icon_tex"), 2);
             gl_use_program(rgba_prog);
             gl_uniform1i(uni!(rgba_prog, "u_tex"), 0);
             gl_use_program(0);
@@ -1126,8 +1438,7 @@ impl Gles2Context {
 
             Ok(Self {
                 _lib: handle,
-                solid_prog,
-                alpha_prog,
+                uber_prog,
                 rgba_prog,
                 rect_prog,
                 rect_u_size: uni!(rect_prog, "u_size"),
@@ -1222,8 +1533,7 @@ impl Drop for Gles2Context {
                 del_buf(2, self.batch_vbos.as_ptr());
             }
             if let Some(del_prog) = self.gl_delete_program {
-                del_prog(self.solid_prog);
-                del_prog(self.alpha_prog);
+                del_prog(self.uber_prog);
                 del_prog(self.rgba_prog);
                 del_prog(self.rect_prog);
                 del_prog(self.tex_prog);
@@ -1389,6 +1699,7 @@ impl WebOsSurface {
         }
         if let Some(ref mut gl) = self.gl {
             unsafe {
+                (gl.gl_active_texture)(0x84C0);
                 gl.bind_tex(gl.font_tex);
                 (gl.gl_pixel_store_i)(0x0CF5, 1);
                 (gl.gl_tex_image_2d)(
@@ -1413,6 +1724,7 @@ impl WebOsSurface {
         }
         if let Some(ref mut gl) = self.gl {
             unsafe {
+                (gl.gl_active_texture)(0x84C0);
                 gl.bind_tex(gl.icon_tex);
                 (gl.gl_pixel_store_i)(0x0CF5, 1);
                 (gl.gl_tex_image_2d)(
@@ -1450,6 +1762,7 @@ impl WebOsSurface {
             unsafe {
                 let mut tex: c_uint = 0;
                 (gl.gl_gen_textures)(1, &mut tex);
+                (gl.gl_active_texture)(0x84C0);
                 gl.bind_tex(tex);
                 (gl.gl_pixel_store_i)(0x0CF5, 1);
                 (gl.gl_tex_param_i)(0x0DE1, 0x2801, 0x2601);
@@ -1479,22 +1792,12 @@ impl WebOsSurface {
         }
     }
 
-    fn circle_tex_id(&self) -> c_uint {
-        self.gl.as_ref().map(|g| g.circle_tex).unwrap_or(1)
-    }
-
-    fn font_tex_id(&self) -> c_uint {
-        self.gl.as_ref().map(|g| g.font_tex).unwrap_or(2)
-    }
-
-    fn icon_tex_id(&self) -> c_uint {
-        self.gl.as_ref().map(|g| g.icon_tex).unwrap_or(3)
-    }
-
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn push_quad(
         &mut self,
         kind: DrawRunKind,
+        mode: u8,
         x0: f32,
         y0: f32,
         x1: f32,
@@ -1507,19 +1810,17 @@ impl WebOsSurface {
         bot: [u8; 4],
     ) {
         let start = self.batch_verts.len() as c_int;
+        let m = [mode, 0, 0, 0];
         self.batch_verts.extend_from_slice(&[
-            BatchVert { x: x0, y: y0, u: u0, v: v0, col: top },
-            BatchVert { x: x1, y: y0, u: u1, v: v0, col: top },
-            BatchVert { x: x0, y: y1, u: u0, v: v1, col: bot },
-            BatchVert { x: x1, y: y0, u: u1, v: v0, col: top },
-            BatchVert { x: x1, y: y1, u: u1, v: v1, col: bot },
-            BatchVert { x: x0, y: y1, u: u0, v: v1, col: bot },
+            BatchVert { x: x0, y: y0, u: u0, v: v0, col: top, mode: m },
+            BatchVert { x: x1, y: y0, u: u1, v: v0, col: top, mode: m },
+            BatchVert { x: x0, y: y1, u: u0, v: v1, col: bot, mode: m },
+            BatchVert { x: x1, y: y0, u: u1, v: v0, col: top, mode: m },
+            BatchVert { x: x1, y: y1, u: u1, v: v1, col: bot, mode: m },
+            BatchVert { x: x0, y: y1, u: u0, v: v1, col: bot, mode: m },
         ]);
         let can_merge = match (self.runs.last(), kind) {
-            (Some(last), DrawRunKind::Solid) => matches!(last.kind, DrawRunKind::Solid),
-            (Some(last), DrawRunKind::AlphaTex(t)) => {
-                matches!(last.kind, DrawRunKind::AlphaTex(lt) if lt == t)
-            }
+            (Some(last), DrawRunKind::UberBatch) => matches!(last.kind, DrawRunKind::UberBatch),
             (Some(last), DrawRunKind::RgbaTex(t)) => {
                 matches!(last.kind, DrawRunKind::RgbaTex(lt) if lt == t)
             }
@@ -1539,6 +1840,7 @@ impl WebOsSurface {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn push_9slice_rounded_rect(
         &mut self,
         x: f32,
@@ -1552,7 +1854,8 @@ impl WebOsSurface {
         let r = radius.min(w * 0.5).min(h * 0.5);
         if r < 1.0 {
             self.push_quad(
-                DrawRunKind::Solid,
+                DrawRunKind::UberBatch,
+                UBER_MODE_SOLID,
                 ndc_x(x),
                 ndc_y(y),
                 ndc_x(x + w),
@@ -1566,7 +1869,7 @@ impl WebOsSurface {
             );
             return;
         }
-        let k = DrawRunKind::AlphaTex(self.circle_tex_id());
+        let k = DrawRunKind::UberBatch;
         let lerp_col = |t: f32| -> [u8; 4] {
             [
                 (top[0] as f32 + (bot[0] as f32 - top[0] as f32) * t).round() as u8,
@@ -1587,18 +1890,18 @@ impl WebOsSurface {
         let y2 = ndc_y(y + h - r);
         let y3 = ndc_y(y + h);
 
-        // 4 antialiased corners from pre-baked 64x64 circle_tex
-        self.push_quad(k, x0, y0, x1, y1, 0.0, 0.0, 0.5, 0.5, top, c_top_mid);
-        self.push_quad(k, x2, y0, x3, y1, 0.5, 0.0, 1.0, 0.5, top, c_top_mid);
-        self.push_quad(k, x0, y2, x1, y3, 0.0, 0.5, 0.5, 1.0, c_bot_mid, bot);
-        self.push_quad(k, x2, y2, x3, y3, 0.5, 0.5, 1.0, 1.0, c_bot_mid, bot);
-        // 3 interior non-overlapping strips using opaque center texel (0.5, 0.5)
+        // 4 antialiased corners from pre-baked 64x64 circle_tex (unit 0, mode 1)
+        self.push_quad(k, UBER_MODE_CIRCLE, x0, y0, x1, y1, 0.0, 0.0, 0.5, 0.5, top, c_top_mid);
+        self.push_quad(k, UBER_MODE_CIRCLE, x2, y0, x3, y1, 0.5, 0.0, 1.0, 0.5, top, c_top_mid);
+        self.push_quad(k, UBER_MODE_CIRCLE, x0, y2, x1, y3, 0.0, 0.5, 0.5, 1.0, c_bot_mid, bot);
+        self.push_quad(k, UBER_MODE_CIRCLE, x2, y2, x3, y3, 0.5, 0.5, 1.0, 1.0, c_bot_mid, bot);
+        // 3 interior non-overlapping strips using branchless solid mode (mode 0)
         if w > r * 2.0 {
-            self.push_quad(k, x1, y0, x2, y1, 0.5, 0.5, 0.5, 0.5, top, c_top_mid);
-            self.push_quad(k, x1, y2, x2, y3, 0.5, 0.5, 0.5, 0.5, c_bot_mid, bot);
+            self.push_quad(k, UBER_MODE_SOLID, x1, y0, x2, y1, 0.5, 0.5, 0.5, 0.5, top, c_top_mid);
+            self.push_quad(k, UBER_MODE_SOLID, x1, y2, x2, y3, 0.5, 0.5, 0.5, 0.5, c_bot_mid, bot);
         }
         if h > r * 2.0 {
-            self.push_quad(k, x0, y1, x3, y2, 0.5, 0.5, 0.5, 0.5, c_top_mid, c_bot_mid);
+            self.push_quad(k, UBER_MODE_SOLID, x0, y1, x3, y2, 0.5, 0.5, 0.5, 0.5, c_top_mid, c_bot_mid);
         }
     }
 
@@ -1615,9 +1918,6 @@ impl WebOsSurface {
     {
         self.batch_verts.clear();
         self.runs.clear();
-
-        let font_tex = self.font_tex_id();
-        let icon_tex = self.icon_tex_id();
 
         for cmd in commands {
             match cmd {
@@ -1667,6 +1967,7 @@ impl WebOsSurface {
                         };
                         self.push_quad(
                             k,
+                            UBER_MODE_SOLID,
                             ndc_x(rx),
                             ndc_y(ry),
                             ndc_x(rx + rw),
@@ -1681,7 +1982,8 @@ impl WebOsSurface {
                     } else {
                         let side_h = (rh - sw * 2.0).max(0.0);
                         self.push_quad(
-                            DrawRunKind::Solid,
+                            DrawRunKind::UberBatch,
+                            UBER_MODE_SOLID,
                             ndc_x(rx),
                             ndc_y(ry),
                             ndc_x(rx + rw),
@@ -1694,7 +1996,8 @@ impl WebOsSurface {
                             *color,
                         );
                         self.push_quad(
-                            DrawRunKind::Solid,
+                            DrawRunKind::UberBatch,
+                            UBER_MODE_SOLID,
                             ndc_x(rx),
                             ndc_y(ry + rh - sw),
                             ndc_x(rx + rw),
@@ -1708,7 +2011,8 @@ impl WebOsSurface {
                         );
                         if side_h > 0.0 {
                             self.push_quad(
-                                DrawRunKind::Solid,
+                                DrawRunKind::UberBatch,
+                                UBER_MODE_SOLID,
                                 ndc_x(rx),
                                 ndc_y(ry + sw),
                                 ndc_x(rx + sw),
@@ -1721,7 +2025,8 @@ impl WebOsSurface {
                                 *color,
                             );
                             self.push_quad(
-                                DrawRunKind::Solid,
+                                DrawRunKind::UberBatch,
+                                UBER_MODE_SOLID,
                                 ndc_x(rx + rw - sw),
                                 ndc_y(ry + sw),
                                 ndc_x(rx + rw),
@@ -1748,7 +2053,8 @@ impl WebOsSurface {
                         continue;
                     }
                     self.push_quad(
-                        DrawRunKind::Solid,
+                        DrawRunKind::UberBatch,
+                        UBER_MODE_SOLID,
                         ndc_x(*x),
                         ndc_y(*y),
                         ndc_x(*x + *w),
@@ -1784,7 +2090,7 @@ impl WebOsSurface {
                     } else {
                         LOGICAL_WIDTH
                     };
-                    let k = DrawRunKind::AlphaTex(font_tex);
+                    let k = DrawRunKind::UberBatch;
                     for ch in text.chars() {
                         let glyph = match glyph_lookup(ch, *bold, *size) {
                             Some(g) => g,
@@ -1825,6 +2131,7 @@ impl WebOsSurface {
                             {
                                 self.push_quad(
                                     k,
+                                    UBER_MODE_FONT,
                                     ndc_x(gx),
                                     ndc_y(gy),
                                     ndc_x(gx + glyph.w),
@@ -1864,13 +2171,14 @@ impl WebOsSurface {
                     if is_offscreen(*x, *y, dw, dh) {
                         continue;
                     }
-                    let k = if uv.full_color {
-                        DrawRunKind::RgbaTex(icon_tex)
+                    let mode = if uv.full_color {
+                        UBER_MODE_ICON_RGBA
                     } else {
-                        DrawRunKind::AlphaTex(icon_tex)
+                        UBER_MODE_ICON_ALPHA
                     };
                     self.push_quad(
-                        k,
+                        DrawRunKind::UberBatch,
+                        mode,
                         ndc_x(*x),
                         ndc_y(*y),
                         ndc_x(*x + dw),
@@ -1899,6 +2207,7 @@ impl WebOsSurface {
                         if *radius < 0.5 {
                             self.push_quad(
                                 DrawRunKind::RgbaTex(tex),
+                                UBER_MODE_SOLID,
                                 ndc_x(*x),
                                 ndc_y(*y),
                                 ndc_x(*x + *w),
@@ -1919,6 +2228,7 @@ impl WebOsSurface {
                                     radius: *radius,
                                     tint: *tint,
                                 },
+                                UBER_MODE_SOLID,
                                 ndc_x(*x),
                                 ndc_y(*y),
                                 ndc_x(*x + *w),
@@ -1946,7 +2256,8 @@ impl WebOsSurface {
                     let white = [255, 255, 255, 255];
                     let black = [0, 0, 0, 255];
                     self.push_quad(
-                        DrawRunKind::Solid,
+                        DrawRunKind::UberBatch,
+                        UBER_MODE_SOLID,
                         ndc_x(*x),
                         ndc_y(*y),
                         ndc_x(*x + *size),
@@ -1968,7 +2279,8 @@ impl WebOsSurface {
                                 let mx = *x + (col + quiet) as f32 * cell;
                                 let my = *y + (row + quiet) as f32 * cell;
                                 self.push_quad(
-                                    DrawRunKind::Solid,
+                                    DrawRunKind::UberBatch,
+                                    UBER_MODE_SOLID,
                                     ndc_x(mx),
                                     ndc_y(my),
                                     ndc_x(mx + cell),
@@ -2019,7 +2331,12 @@ impl WebOsSurface {
             if self.batch_verts.is_empty() {
                 return;
             }
-            (gl.gl_active_texture)(0x84C0);
+            // Bind static atlases once per frame across GLES2 texture units 0/1/2
+            (gl.gl_active_texture)(0x84C1); // GL_TEXTURE1 = font_tex
+            (gl.gl_bind_texture)(0x0DE1, gl.font_tex);
+            (gl.gl_active_texture)(0x84C2); // GL_TEXTURE2 = icon_tex
+            (gl.gl_bind_texture)(0x0DE1, gl.icon_tex);
+            (gl.gl_active_texture)(0x84C0); // GL_TEXTURE0 = circle_tex / dynamic art
             gl.vbo_idx ^= 1;
             let vbo = gl.batch_vbos[gl.vbo_idx];
             (gl.gl_bind_buffer)(0x8892, vbo);
@@ -2035,9 +2352,11 @@ impl WebOsSurface {
             (gl.gl_enable_vattr)(0);
             (gl.gl_enable_vattr)(1);
             (gl.gl_enable_vattr)(2);
+            (gl.gl_enable_vattr)(3);
             (gl.gl_vattr_ptr)(0, 2, 0x1406, 0, stride, std::ptr::null());
             (gl.gl_vattr_ptr)(1, 2, 0x1406, 0, stride, 8 as *const c_void);
             (gl.gl_vattr_ptr)(2, 4, 0x1401, 1, stride, 16 as *const c_void);
+            (gl.gl_vattr_ptr)(3, 4, 0x1401, 0, stride, 20 as *const c_void);
 
             gl.active_prog = 0;
             gl.active_tex = 0;
@@ -2045,12 +2364,9 @@ impl WebOsSurface {
             for i in 0..n_runs {
                 let run = self.runs[i];
                 match run.kind {
-                    DrawRunKind::Solid => {
-                        gl.use_prog(gl.solid_prog);
-                    }
-                    DrawRunKind::AlphaTex(tex) => {
-                        gl.use_prog(gl.alpha_prog);
-                        gl.bind_tex(tex);
+                    DrawRunKind::UberBatch => {
+                        gl.use_prog(gl.uber_prog);
+                        gl.bind_tex(gl.circle_tex);
                     }
                     DrawRunKind::RgbaTex(tex) => {
                         gl.use_prog(gl.rgba_prog);
@@ -2116,6 +2432,7 @@ impl WebOsSurface {
                 (gl.gl_draw_arrays)(0x0004, run.start, run.count);
             }
 
+            (gl.gl_disable_vattr)(3);
             (gl.gl_disable_vattr)(2);
             (gl.gl_disable_vattr)(1);
             (gl.gl_disable_vattr)(0);
@@ -2388,9 +2705,9 @@ mod tests {
         assert!(surface.last_batch_has_sdf_rect());
         assert!(surface.last_batch_has_rounded_tex());
         assert!(surface.last_batch_vertex_count() > 60);
-        // Solid (2 merged), AlphaTex(circle), SdfRect, AlphaTex(icon), RoundedTex, Solid(QR merged)
+        // UberBatch (Solid+Gradient+Circle merged), SdfRect, UberBatch(Icon), RoundedTex, UberBatch(QR)
         // Note: Text with no font atlas skips drawing instead of emitting full-atlas quads.
-        assert_eq!(surface.last_batch_run_count(), 6);
+        assert_eq!(surface.last_batch_run_count(), 5);
     }
 
     #[test]
@@ -2557,5 +2874,37 @@ mod tests {
         // 4 solid edge quads merged into 1 run (24 vertices)
         assert_eq!(surface.last_batch_run_count(), 1);
         assert_eq!(surface.last_batch_vertex_count(), 24);
+    }
+
+    #[test]
+    fn test_uber_batch_merges_solid_circle_text_and_icon_into_single_run() {
+        let mut surface = WebOsSurface::headless();
+        let mut dl = DrawList::new();
+        dl.push(DrawCmd::Rect {
+            x: 0.0, y: 0.0, w: 1280.0, h: 720.0, radius: 0.0, color: [18, 18, 18, 255],
+        });
+        dl.push(DrawCmd::Rect {
+            x: 40.0, y: 40.0, w: 200.0, h: 100.0, radius: 12.0, color: [40, 40, 40, 255],
+        });
+        dl.push_text(60.0, 60.0, 20.0, true, [255, 255, 255, 255], 160.0, "Hello");
+        dl.push(DrawCmd::Icon {
+            x: 200.0, y: 60.0, size: 24.0, color: [29, 185, 84, 255], icon_idx: 0,
+        });
+        surface.build_batch_with_atlases(
+            &dl.commands,
+            |_, _, _| Some(GlyphUv {
+                u0: 0.0, v0: 0.0, u1: 0.1, v1: 0.1,
+                xoff: 0.0, yoff: 0.0, w: 10.0, h: 16.0, advance: 12.0,
+            }),
+            |_| Some(IconUv {
+                u0: 0.0, v0: 0.0, u1: 0.1, v1: 0.1, aspect: 1.0, full_color: false,
+            }),
+        );
+        // All 4 primitive types merge into 1 single GLES2 UberBatch draw call!
+        assert_eq!(surface.last_batch_run_count(), 1);
+        assert_eq!(std::mem::size_of::<BatchVert>(), 24);
+        assert!(shaders::UBER_BATCH_FS.contains("GL_FRAGMENT_PRECISION_HIGH"));
+        assert!(shaders::UBER_BATCH_FS.contains("precision highp float;"));
+        assert!(!shaders::UBER_BATCH_FS.contains("sdfBox"));
     }
 }

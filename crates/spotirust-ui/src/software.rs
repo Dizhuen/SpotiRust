@@ -15,6 +15,268 @@ use std::path::{Path, PathBuf};
 pub const RENDER_1080P_W: u32 = 1920;
 pub const RENDER_1080P_H: u32 = 1080;
 
+/// Bit-exact `(v / 255) as u8` for all `v` in `0..=65534` (max blend numerator is `255*255+127 = 65152`).
+#[inline(always)]
+fn div255(v: u32) -> u8 {
+    ((v + 1 + (v >> 8)) >> 8) as u8
+}
+
+/// Blends a horizontal span `[x0, x1)` of a single scanline with constant `color`.
+/// Bit-exact with per-pixel `blend_pixel` (max u16 intermediate = 65407 <= 65535),
+/// using 4-pixel-wide SSE2 on x86_64 and branchless `div255` on ARM/webOS.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blend_span_avx2(ptr: *mut u8, len: usize, color: [u8; 4]) {
+    use std::arch::x86_64::*;
+    if color[3] == 255 {
+        let v = _mm256_set1_epi32(u32::from_ne_bytes(color) as i32);
+        let mut i = 0usize;
+        while i + 128 <= len {
+            _mm256_storeu_si256(ptr.add(i) as *mut __m256i, v);
+            _mm256_storeu_si256(ptr.add(i + 32) as *mut __m256i, v);
+            _mm256_storeu_si256(ptr.add(i + 64) as *mut __m256i, v);
+            _mm256_storeu_si256(ptr.add(i + 96) as *mut __m256i, v);
+            i += 128;
+        }
+        while i + 32 <= len {
+            _mm256_storeu_si256(ptr.add(i) as *mut __m256i, v);
+            i += 32;
+        }
+        while i + 4 <= len {
+            std::ptr::copy_nonoverlapping(color.as_ptr(), ptr.add(i), 4);
+            i += 4;
+        }
+        return;
+    }
+    let a = color[3] as u32;
+    let inv = 255 - a;
+    let sr = (color[0] as u32 * a + 127) as u16;
+    let sg = (color[1] as u32 * a + 127) as u16;
+    let sb = (color[2] as u32 * a + 127) as u16;
+
+    let zero = _mm256_setzero_si256();
+    let inv_v = _mm256_set1_epi16(inv as i16);
+    let one_v = _mm256_set1_epi16(1);
+    let src_v = _mm256_setr_epi16(
+        sr as i16, sg as i16, sb as i16, 0, sr as i16, sg as i16, sb as i16, 0,
+        sr as i16, sg as i16, sb as i16, 0, sr as i16, sg as i16, sb as i16, 0,
+    );
+    let alpha_mask = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+
+    let mut i = 0usize;
+    while i + 64 <= len {
+        let dst0 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let lo0 = _mm256_unpacklo_epi8(dst0, zero);
+        let hi0 = _mm256_unpackhi_epi8(dst0, zero);
+        let vlo0 = _mm256_add_epi16(_mm256_mullo_epi16(lo0, inv_v), src_v);
+        let rlo0 = _mm256_srli_epi16(
+            _mm256_add_epi16(_mm256_add_epi16(vlo0, one_v), _mm256_srli_epi16(vlo0, 8)),
+            8,
+        );
+        let vhi0 = _mm256_add_epi16(_mm256_mullo_epi16(hi0, inv_v), src_v);
+        let rhi0 = _mm256_srli_epi16(
+            _mm256_add_epi16(_mm256_add_epi16(vhi0, one_v), _mm256_srli_epi16(vhi0, 8)),
+            8,
+        );
+        _mm256_storeu_si256(
+            ptr.add(i) as *mut __m256i,
+            _mm256_or_si256(_mm256_packus_epi16(rlo0, rhi0), alpha_mask),
+        );
+
+        let dst1 = _mm256_loadu_si256(ptr.add(i + 32) as *const __m256i);
+        let lo1 = _mm256_unpacklo_epi8(dst1, zero);
+        let hi1 = _mm256_unpackhi_epi8(dst1, zero);
+        let vlo1 = _mm256_add_epi16(_mm256_mullo_epi16(lo1, inv_v), src_v);
+        let rlo1 = _mm256_srli_epi16(
+            _mm256_add_epi16(_mm256_add_epi16(vlo1, one_v), _mm256_srli_epi16(vlo1, 8)),
+            8,
+        );
+        let vhi1 = _mm256_add_epi16(_mm256_mullo_epi16(hi1, inv_v), src_v);
+        let rhi1 = _mm256_srli_epi16(
+            _mm256_add_epi16(_mm256_add_epi16(vhi1, one_v), _mm256_srli_epi16(vhi1, 8)),
+            8,
+        );
+        _mm256_storeu_si256(
+            ptr.add(i + 32) as *mut __m256i,
+            _mm256_or_si256(_mm256_packus_epi16(rlo1, rhi1), alpha_mask),
+        );
+        i += 64;
+    }
+    while i + 32 <= len {
+        let dst = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let lo = _mm256_unpacklo_epi8(dst, zero);
+        let hi = _mm256_unpackhi_epi8(dst, zero);
+        let vlo = _mm256_add_epi16(_mm256_mullo_epi16(lo, inv_v), src_v);
+        let rlo = _mm256_srli_epi16(
+            _mm256_add_epi16(_mm256_add_epi16(vlo, one_v), _mm256_srli_epi16(vlo, 8)),
+            8,
+        );
+        let vhi = _mm256_add_epi16(_mm256_mullo_epi16(hi, inv_v), src_v);
+        let rhi = _mm256_srli_epi16(
+            _mm256_add_epi16(_mm256_add_epi16(vhi, one_v), _mm256_srli_epi16(vhi, 8)),
+            8,
+        );
+        _mm256_storeu_si256(
+            ptr.add(i) as *mut __m256i,
+            _mm256_or_si256(_mm256_packus_epi16(rlo, rhi), alpha_mask),
+        );
+        i += 32;
+    }
+    let sr32 = sr as u32;
+    let sg32 = sg as u32;
+    let sb32 = sb as u32;
+    while i + 4 <= len {
+        let p = ptr.add(i);
+        *p = div255(sr32 + (*p as u32) * inv);
+        *p.add(1) = div255(sg32 + (*p.add(1) as u32) * inv);
+        *p.add(2) = div255(sb32 + (*p.add(2) as u32) * inv);
+        *p.add(3) = 255;
+        i += 4;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn blend_span(row: &mut [u8], x0: usize, x1: usize, color: [u8; 4]) {
+    if x0 >= x1 || color[3] == 0 {
+        return;
+    }
+    let slice = &mut row[x0 * 4..x1 * 4];
+    let len = slice.len();
+    let ptr = slice.as_mut_ptr();
+    if is_x86_feature_detected!("avx2") {
+        unsafe { blend_span_avx2(ptr, len, color) };
+        return;
+    }
+    if color[3] == 255 {
+        unsafe {
+            use std::arch::x86_64::*;
+            let v = _mm_set1_epi32(u32::from_ne_bytes(color) as i32);
+            let mut i = 0usize;
+            while i + 64 <= len {
+                _mm_storeu_si128(ptr.add(i) as *mut __m128i, v);
+                _mm_storeu_si128(ptr.add(i + 16) as *mut __m128i, v);
+                _mm_storeu_si128(ptr.add(i + 32) as *mut __m128i, v);
+                _mm_storeu_si128(ptr.add(i + 48) as *mut __m128i, v);
+                i += 64;
+            }
+            while i + 16 <= len {
+                _mm_storeu_si128(ptr.add(i) as *mut __m128i, v);
+                i += 16;
+            }
+            while i + 4 <= len {
+                std::ptr::copy_nonoverlapping(color.as_ptr(), ptr.add(i), 4);
+                i += 4;
+            }
+        }
+        return;
+    }
+    let a = color[3] as u32;
+    let inv = 255 - a;
+    let sr = (color[0] as u32 * a + 127) as u16;
+    let sg = (color[1] as u32 * a + 127) as u16;
+    let sb = (color[2] as u32 * a + 127) as u16;
+    unsafe {
+        use std::arch::x86_64::*;
+        let zero = _mm_setzero_si128();
+        let inv_v = _mm_set1_epi16(inv as i16);
+        let one_v = _mm_set1_epi16(1);
+        let src_v = _mm_set_epi16(
+            0,
+            sb as i16,
+            sg as i16,
+            sr as i16,
+            0,
+            sb as i16,
+            sg as i16,
+            sr as i16,
+        );
+        let alpha_mask = _mm_set1_epi32(0xFF00_0000u32 as i32);
+
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let dst = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+            let lo = _mm_unpacklo_epi8(dst, zero);
+            let hi = _mm_unpackhi_epi8(dst, zero);
+
+            let vlo = _mm_add_epi16(_mm_mullo_epi16(lo, inv_v), src_v);
+            let rlo = _mm_srli_epi16(
+                _mm_add_epi16(_mm_add_epi16(vlo, one_v), _mm_srli_epi16(vlo, 8)),
+                8,
+            );
+
+            let vhi = _mm_add_epi16(_mm_mullo_epi16(hi, inv_v), src_v);
+            let rhi = _mm_srli_epi16(
+                _mm_add_epi16(_mm_add_epi16(vhi, one_v), _mm_srli_epi16(vhi, 8)),
+                8,
+            );
+
+            let packed = _mm_or_si128(_mm_packus_epi16(rlo, rhi), alpha_mask);
+            _mm_storeu_si128(ptr.add(i) as *mut __m128i, packed);
+            i += 16;
+        }
+        let sr32 = sr as u32;
+        let sg32 = sg as u32;
+        let sb32 = sb as u32;
+        while i + 4 <= len {
+            let p = ptr.add(i);
+            *p = div255(sr32 + (*p as u32) * inv);
+            *p.add(1) = div255(sg32 + (*p.add(1) as u32) * inv);
+            *p.add(2) = div255(sb32 + (*p.add(2) as u32) * inv);
+            *p.add(3) = 255;
+            i += 4;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn blend_span(row: &mut [u8], x0: usize, x1: usize, color: [u8; 4]) {
+    if x0 >= x1 || color[3] == 0 {
+        return;
+    }
+    let slice = &mut row[x0 * 4..x1 * 4];
+    if color[3] == 255 {
+        for px in slice.chunks_exact_mut(4) {
+            px.copy_from_slice(&color);
+        }
+        return;
+    }
+    let a = color[3] as u32;
+    let inv = 255 - a;
+    let sr = color[0] as u32 * a + 127;
+    let sg = color[1] as u32 * a + 127;
+    let sb = color[2] as u32 * a + 127;
+    for px in slice.chunks_exact_mut(4) {
+        px[0] = div255(sr + px[0] as u32 * inv);
+        px[1] = div255(sg + px[1] as u32 * inv);
+        px[2] = div255(sb + px[2] as u32 * inv);
+        px[3] = 255;
+    }
+}
+
+/// Blends a single pixel at column `px` inside an already-bounds-checked scanline `row`.
+#[inline(always)]
+fn blend_pixel_in_row(row: &mut [u8], px: usize, r: u8, g: u8, b: u8, a: u8) {
+    if a == 0 {
+        return;
+    }
+    let idx = px * 4;
+    if a == 255 {
+        row[idx] = r;
+        row[idx + 1] = g;
+        row[idx + 2] = b;
+        row[idx + 3] = 255;
+        return;
+    }
+    let a32 = a as u32;
+    let inv = 255 - a32;
+    row[idx] = div255(r as u32 * a32 + row[idx] as u32 * inv + 127);
+    row[idx + 1] = div255(g as u32 * a32 + row[idx + 1] as u32 * inv + 127);
+    row[idx + 2] = div255(b as u32 * a32 + row[idx + 2] as u32 * inv + 127);
+    row[idx + 3] = 255;
+}
+
 pub struct SoftwareRenderer {
     width: u32,
     height: u32,
@@ -55,13 +317,56 @@ impl SoftwareRenderer {
     }
 
     pub fn render_to_rgba(&self, commands: &[DrawCmd], bg: [u8; 4]) -> Vec<u8> {
-        let pixel_count = (self.width as usize) * (self.height as usize);
+        let w_usize = self.width as usize;
+        let h_usize = self.height as usize;
+        let pixel_count = w_usize * h_usize;
         let mut fb = vec![0u8; pixel_count * 4];
-        for px in fb.chunks_exact_mut(4) {
-            px.copy_from_slice(&bg);
+        let s = self.scale;
+
+        // Skip redundant full-screen bg clear when cmd[0] is an opaque full-screen sharp rect.
+        let first_covers_all = matches!(
+            commands.first(),
+            Some(DrawCmd::Rect { x, y, w, h, radius, color })
+                if color[3] == 255
+                    && *radius * s < 1.0
+                    && *x * s <= 0.0
+                    && *y * s <= 0.0
+                    && (*x + *w) * s >= self.width as f32
+                    && (*y + *h) * s >= self.height as f32
+        );
+        if h_usize >= 256 && commands.len() >= 16 {
+            let mid_y = h_usize / 2;
+            let stride = w_usize * 4;
+            let (top_fb, bot_fb) = fb.split_at_mut(mid_y * stride);
+            let h_i32 = self.height as i32;
+            let mid_i32 = mid_y as i32;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    self.render_band(bot_fb, mid_i32, h_i32, commands, bg, first_covers_all);
+                });
+                self.render_band(top_fb, 0, mid_i32, commands, bg, first_covers_all);
+            });
+        } else {
+            self.render_band(&mut fb, 0, self.height as i32, commands, bg, first_covers_all);
+        }
+        fb
+    }
+
+    fn render_band(
+        &self,
+        fb: &mut [u8],
+        band_y0: i32,
+        band_y1: i32,
+        commands: &[DrawCmd],
+        bg: [u8; 4],
+        first_covers_all: bool,
+    ) {
+        let s = self.scale;
+        if !first_covers_all {
+            let px_count = (self.width as usize) * ((band_y1 - band_y0) as usize);
+            blend_span(fb, 0, px_count, [bg[0], bg[1], bg[2], 255]);
         }
 
-        let s = self.scale;
         for cmd in commands {
             match cmd {
                 DrawCmd::Rect {
@@ -72,7 +377,17 @@ impl SoftwareRenderer {
                     radius,
                     color,
                 } => {
-                    self.draw_rounded_rect(&mut fb, *x * s, *y * s, *w * s, *h * s, *radius * s, *color);
+                    self.draw_rounded_rect(
+                        fb,
+                        band_y0,
+                        band_y1,
+                        *x * s,
+                        *y * s,
+                        *w * s,
+                        *h * s,
+                        *radius * s,
+                        *color,
+                    );
                 }
                 DrawCmd::StrokeRect {
                     x,
@@ -84,7 +399,9 @@ impl SoftwareRenderer {
                     color,
                 } => {
                     self.draw_stroke_rect(
-                        &mut fb,
+                        fb,
+                        band_y0,
+                        band_y1,
                         *x * s,
                         *y * s,
                         *w * s,
@@ -103,7 +420,9 @@ impl SoftwareRenderer {
                     bottom_color,
                 } => {
                     self.draw_gradient_rect(
-                        &mut fb,
+                        fb,
+                        band_y0,
+                        band_y1,
                         *x * s,
                         *y * s,
                         *w * s,
@@ -122,7 +441,9 @@ impl SoftwareRenderer {
                     max_width,
                 } => {
                     self.draw_text(
-                        &mut fb,
+                        fb,
+                        band_y0,
+                        band_y1,
                         *x * s,
                         *y * s,
                         *size * s,
@@ -139,7 +460,7 @@ impl SoftwareRenderer {
                     color,
                     icon_idx,
                 } => {
-                    self.draw_icon(&mut fb, *x * s, *y * s, *size * s, *color, *icon_idx);
+                    self.draw_icon(fb, band_y0, band_y1, *x * s, *y * s, *size * s, *color, *icon_idx);
                 }
                 DrawCmd::Image {
                     x,
@@ -151,7 +472,9 @@ impl SoftwareRenderer {
                     tint,
                 } => {
                     self.draw_image(
-                        &mut fb,
+                        fb,
+                        band_y0,
+                        band_y1,
                         *x * s,
                         *y * s,
                         *w * s,
@@ -168,11 +491,10 @@ impl SoftwareRenderer {
                     modules_side,
                     modules,
                 } => {
-                    self.draw_qr(&mut fb, *x * s, *y * s, *size * s, *modules_side, modules);
+                    self.draw_qr(fb, band_y0, band_y1, *x * s, *y * s, *size * s, *modules_side, modules);
                 }
             }
         }
-        fb
     }
 
     pub fn render_screen_png(&self, state: &UiState) -> Vec<u8> {
@@ -181,35 +503,29 @@ impl SoftwareRenderer {
         encode_png_rgba(self.width, self.height, &rgba)
     }
 
-    #[inline]
-    fn blend_pixel(&self, fb: &mut [u8], px: i32, py: i32, src: [u8; 4]) {
-        if px < 0 || py < 0 || px >= self.width as i32 || py >= self.height as i32 || src[3] == 0 {
-            return;
-        }
-        let idx = ((py as usize) * (self.width as usize) + (px as usize)) * 4;
-        if src[3] == 255 {
-            fb[idx..idx + 4].copy_from_slice(&src);
-            return;
-        }
-        let a = src[3] as u32;
-        let inv = 255 - a;
-        fb[idx] = ((src[0] as u32 * a + fb[idx] as u32 * inv + 127) / 255) as u8;
-        fb[idx + 1] = ((src[1] as u32 * a + fb[idx + 1] as u32 * inv + 127) / 255) as u8;
-        fb[idx + 2] = ((src[2] as u32 * a + fb[idx + 2] as u32 * inv + 127) / 255) as u8;
-        fb[idx + 3] = 255;
-    }
-
-    fn bounds_i32(&self, x: f32, y: f32, w: f32, h: f32) -> (i32, i32, i32, i32) {
+    #[inline(always)]
+    fn bounds_i32(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        band_y0: i32,
+        band_y1: i32,
+    ) -> (i32, i32, i32, i32) {
         let x0 = (x.floor() as i32).max(0);
-        let y0 = (y.floor() as i32).max(0);
+        let y0 = (y.floor() as i32).max(band_y0);
         let x1 = ((x + w).ceil() as i32).min(self.width as i32);
-        let y1 = ((y + h).ceil() as i32).min(self.height as i32);
+        let y1 = ((y + h).ceil() as i32).min(band_y1);
         (x0, y0, x1, y1)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_rounded_rect(
         &self,
         fb: &mut [u8],
+        band_y0: i32,
+        band_y1: i32,
         x: f32,
         y: f32,
         w: f32,
@@ -220,13 +536,18 @@ impl SoftwareRenderer {
         if w <= 0.0 || h <= 0.0 || color[3] == 0 {
             return;
         }
-        let (x0, y0, x1, y1) = self.bounds_i32(x, y, w, h);
+        let (x0, y0, x1, y1) = self.bounds_i32(x, y, w, h, band_y0, band_y1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let stride = (self.width as usize) * 4;
         let r = radius.min(w * 0.5).min(h * 0.5);
         if r < 1.0 {
+            let ux0 = x0 as usize;
+            let ux1 = x1 as usize;
             for py in y0..y1 {
-                for px in x0..x1 {
-                    self.blend_pixel(fb, px, py, color);
-                }
+                let row = &mut fb[((py - band_y0) as usize) * stride..((py - band_y0) as usize + 1) * stride];
+                blend_span(row, ux0, ux1, color);
             }
             return;
         }
@@ -234,19 +555,84 @@ impl SoftwareRenderer {
         let cy = y + h * 0.5;
         let bx = w * 0.5 - r;
         let by = h * 0.5 - r;
+        let inner_r = r - 0.501;
+        let inner_r_sq = inner_r * inner_r;
+        let outer_r = r + 0.501;
+        let outer_r_sq = outer_r * outer_r;
+        let alpha_f = color[3] as f32;
+        let c0 = color[0];
+        let c1 = color[1];
+        let c2 = color[2];
+
         for py in y0..y1 {
             let dy = (py as f32 + 0.5 - cy).abs() - by;
-            for px in x0..x1 {
-                let dx = (px as f32 + 0.5 - cx).abs() - bx;
-                let d = if dx > 0.0 && dy > 0.0 {
-                    (dx * dx + dy * dy).sqrt() - r
+            if dy >= outer_r {
+                continue;
+            }
+            let row = &mut fb[((py - band_y0) as usize) * stride..((py - band_y0) as usize + 1) * stride];
+
+            let (outer_half, inner_half) = if dy <= 0.0 {
+                (bx + outer_r, bx + inner_r)
+            } else {
+                let oh = bx + (outer_r_sq - dy * dy).max(0.0).sqrt();
+                let ih = if dy < inner_r {
+                    bx + (inner_r_sq - dy * dy).max(0.0).sqrt()
                 } else {
-                    dx.max(dy) - r
+                    -1.0
                 };
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    let a = ((color[3] as f32) * cov).round() as u8;
-                    self.blend_pixel(fb, px, py, [color[0], color[1], color[2], a]);
+                (oh, ih)
+            };
+
+            let ox0 = ((cx - outer_half - 0.5).floor() as i32).max(x0).min(x1);
+            let ox1 = ((cx + outer_half - 0.5).ceil() as i32 + 1).max(ox0).min(x1);
+
+            if inner_half > 0.0 {
+                let ix0 = ((cx - inner_half - 0.5).ceil() as i32).max(ox0).min(ox1);
+                let ix1 = ((cx + inner_half - 0.5).floor() as i32).max(ix0).min(ox1);
+
+                // Left anti-aliased edge
+                for px in ox0..ix0 {
+                    let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                    let d = if dx > 0.0 && dy > 0.0 {
+                        (dx * dx + dy * dy).sqrt() - r
+                    } else {
+                        dx.max(dy) - r
+                    };
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (alpha_f * cov).round() as u8;
+                        blend_pixel_in_row(row, px as usize, c0, c1, c2, a);
+                    }
+                }
+                // Full-coverage interior span (cov == 1.0 guaranteed)
+                blend_span(row, ix0 as usize, ix1 as usize, color);
+                // Right anti-aliased edge
+                for px in ix1..ox1 {
+                    let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                    let d = if dx > 0.0 && dy > 0.0 {
+                        (dx * dx + dy * dy).sqrt() - r
+                    } else {
+                        dx.max(dy) - r
+                    };
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (alpha_f * cov).round() as u8;
+                        blend_pixel_in_row(row, px as usize, c0, c1, c2, a);
+                    }
+                }
+            } else {
+                for px in ox0..ox1 {
+                    let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                    let d = if dx > 0.0 && dy > 0.0 {
+                        (dx * dx + dy * dy).sqrt() - r
+                    } else {
+                        dx.max(dy) - r
+                    };
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (alpha_f * cov).round() as u8;
+                        blend_pixel_in_row(row, px as usize, c0, c1, c2, a);
+                    }
                 }
             }
         }
@@ -256,6 +642,8 @@ impl SoftwareRenderer {
     fn draw_stroke_rect(
         &self,
         fb: &mut [u8],
+        band_y0: i32,
+        band_y1: i32,
         x: f32,
         y: f32,
         w: f32,
@@ -271,7 +659,11 @@ impl SoftwareRenderer {
         let ry = y - stroke_w;
         let rw = w + stroke_w * 2.0;
         let rh = h + stroke_w * 2.0;
-        let (x0, y0, x1, y1) = self.bounds_i32(rx, ry, rw, rh);
+        let (x0, y0, x1, y1) = self.bounds_i32(rx, ry, rw, rh, band_y0, band_y1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let stride = (self.width as usize) * 4;
         let cx = rx + rw * 0.5;
         let cy = ry + rh * 0.5;
         let half_w = rw * 0.5 - stroke_w * 0.5;
@@ -280,19 +672,115 @@ impl SoftwareRenderer {
         let bx = half_w - r;
         let by = half_h - r;
         let half_sw = stroke_w * 0.5;
+        let outer_r = r + half_sw + 0.501;
+        let outer_r_sq = outer_r * outer_r;
+        let inner_r = r - half_sw - 0.501;
+        let inner_r_sq = inner_r * inner_r;
+        let alpha_f = color[3] as f32;
+        let c0 = color[0];
+        let c1 = color[1];
+        let c2 = color[2];
+
         for py in y0..y1 {
             let dy = (py as f32 + 0.5 - cy).abs() - by;
-            for px in x0..x1 {
-                let dx = (px as f32 + 0.5 - cx).abs() - bx;
-                let d = if dx > 0.0 && dy > 0.0 {
-                    (dx * dx + dy * dy).sqrt() - r
-                } else {
-                    dx.max(dy) - r
-                };
-                let cov = (half_sw + 0.5 - d.abs()).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    let a = ((color[3] as f32) * cov).round() as u8;
-                    self.blend_pixel(fb, px, py, [color[0], color[1], color[2], a]);
+            if dy >= outer_r {
+                continue;
+            }
+            let row = &mut fb[((py - band_y0) as usize) * stride..((py - band_y0) as usize + 1) * stride];
+
+            let outer_half = if dy <= 0.0 {
+                bx + outer_r
+            } else {
+                bx + (outer_r_sq - dy * dy).max(0.0).sqrt()
+            };
+            let ox0 = ((cx - outer_half - 0.5).floor() as i32).max(x0).min(x1);
+            let ox1 = ((cx + outer_half - 0.5).ceil() as i32 + 1).max(ox0).min(x1);
+
+            let inner_half = if dy <= 0.0 {
+                bx + inner_r
+            } else if inner_r > 0.0 && dy < inner_r {
+                bx + (inner_r_sq - dy * dy).max(0.0).sqrt()
+            } else {
+                -1.0
+            };
+
+            if inner_half > 0.0 {
+                // Skip hollow interior span (works for both rounded rects and circles!)
+                let hx0 = ((cx - inner_half - 0.5).ceil() as i32).max(ox0).min(ox1);
+                let hx1 = ((cx + inner_half - 0.5).floor() as i32).max(hx0).min(ox1);
+                for px in ox0..hx0 {
+                    let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                    let d = if dx > 0.0 && dy > 0.0 {
+                        (dx * dx + dy * dy).sqrt() - r
+                    } else {
+                        dx.max(dy) - r
+                    };
+                    let cov = (half_sw + 0.5 - d.abs()).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (alpha_f * cov).round() as u8;
+                        blend_pixel_in_row(row, px as usize, c0, c1, c2, a);
+                    }
+                }
+                for px in hx1..ox1 {
+                    let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                    let d = if dx > 0.0 && dy > 0.0 {
+                        (dx * dx + dy * dy).sqrt() - r
+                    } else {
+                        dx.max(dy) - r
+                    };
+                    let cov = (half_sw + 0.5 - d.abs()).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (alpha_f * cov).round() as u8;
+                        blend_pixel_in_row(row, px as usize, c0, c1, c2, a);
+                    }
+                }
+            } else if dy > 0.0 && bx > 0.0 {
+                let sx0 = ((cx - bx - 0.5).ceil() as i32).max(ox0).min(ox1);
+                let sx1 = ((cx + bx - 0.5).floor() as i32).max(sx0).min(ox1);
+                for px in ox0..sx0 {
+                    let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                    let d = if dx > 0.0 {
+                        (dx * dx + dy * dy).sqrt() - r
+                    } else {
+                        dy - r
+                    };
+                    let cov = (half_sw + 0.5 - d.abs()).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (alpha_f * cov).round() as u8;
+                        blend_pixel_in_row(row, px as usize, c0, c1, c2, a);
+                    }
+                }
+                let straight_cov = (half_sw + 0.5 - (dy - r).abs()).clamp(0.0, 1.0);
+                if straight_cov > 0.0 {
+                    let a = (alpha_f * straight_cov).round() as u8;
+                    blend_span(row, sx0 as usize, sx1 as usize, [c0, c1, c2, a]);
+                }
+                for px in sx1..ox1 {
+                    let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                    let d = if dx > 0.0 {
+                        (dx * dx + dy * dy).sqrt() - r
+                    } else {
+                        dy - r
+                    };
+                    let cov = (half_sw + 0.5 - d.abs()).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (alpha_f * cov).round() as u8;
+                        blend_pixel_in_row(row, px as usize, c0, c1, c2, a);
+                    }
+                }
+            } else {
+                for px in ox0..ox1 {
+                    let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                    let d = if dx > 0.0 && dy > 0.0 {
+                        (dx * dx + dy * dy).sqrt() - r
+                    } else {
+                        dx.max(dy) - r
+                    };
+                    let cov = (half_sw + 0.5 - d.abs()).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let a = (alpha_f * cov).round() as u8;
+                        blend_pixel_in_row(row, px as usize, c0, c1, c2, a);
+                    }
                 }
             }
         }
@@ -302,6 +790,8 @@ impl SoftwareRenderer {
     fn draw_gradient_rect(
         &self,
         fb: &mut [u8],
+        band_y0: i32,
+        band_y1: i32,
         x: f32,
         y: f32,
         w: f32,
@@ -312,18 +802,35 @@ impl SoftwareRenderer {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let (x0, y0, x1, y1) = self.bounds_i32(x, y, w, h);
+        let (x0, y0, x1, y1) = self.bounds_i32(x, y, w, h, band_y0, band_y1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let stride = (self.width as usize) * 4;
+        let ux0 = x0 as usize;
+        let ux1 = x1 as usize;
+        let t0 = top[0] as f32;
+        let t1 = top[1] as f32;
+        let t2 = top[2] as f32;
+        let t3 = top[3] as f32;
+        let d0 = bot[0] as f32 - t0;
+        let d1 = bot[1] as f32 - t1;
+        let d2 = bot[2] as f32 - t2;
+        let d3 = bot[3] as f32 - t3;
+
         for py in y0..y1 {
             let t = ((py as f32 + 0.5 - y) / h).clamp(0.0, 1.0);
             let col = [
-                (top[0] as f32 + (bot[0] as f32 - top[0] as f32) * t).round() as u8,
-                (top[1] as f32 + (bot[1] as f32 - top[1] as f32) * t).round() as u8,
-                (top[2] as f32 + (bot[2] as f32 - top[2] as f32) * t).round() as u8,
-                (top[3] as f32 + (bot[3] as f32 - top[3] as f32) * t).round() as u8,
+                (t0 + d0 * t).round() as u8,
+                (t1 + d1 * t).round() as u8,
+                (t2 + d2 * t).round() as u8,
+                (t3 + d3 * t).round() as u8,
             ];
-            for px in x0..x1 {
-                self.blend_pixel(fb, px, py, col);
+            if col[3] == 0 {
+                continue;
             }
+            let row = &mut fb[((py - band_y0) as usize) * stride..((py - band_y0) as usize + 1) * stride];
+            blend_span(row, ux0, ux1, col);
         }
     }
 
@@ -331,6 +838,8 @@ impl SoftwareRenderer {
     fn draw_text(
         &self,
         fb: &mut [u8],
+        band_y0: i32,
+        band_y1: i32,
         x: f32,
         y: f32,
         size: f32,
@@ -339,7 +848,12 @@ impl SoftwareRenderer {
         text: &str,
         max_width: f32,
     ) {
-        if text.is_empty() || size <= 0.0 || color[3] == 0 {
+        if text.is_empty()
+            || size <= 0.0
+            || color[3] == 0
+            || y + size * 2.0 < band_y0 as f32
+            || y - size > band_y1 as f32
+        {
             return;
         }
         let scale = size / BAKED_SIZE;
@@ -389,6 +903,8 @@ impl SoftwareRenderer {
                 let gh = glyph.h as f32 * scale;
                 self.blit_alpha_region(
                     fb,
+                    band_y0,
+                    band_y1,
                     &self.font_alpha,
                     ATLAS_W,
                     ATLAS_H,
@@ -407,7 +923,18 @@ impl SoftwareRenderer {
         }
     }
 
-    fn draw_icon(&self, fb: &mut [u8], x: f32, y: f32, size: f32, color: [u8; 4], icon_idx: usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_icon(
+        &self,
+        fb: &mut [u8],
+        band_y0: i32,
+        band_y1: i32,
+        x: f32,
+        y: f32,
+        size: f32,
+        color: [u8; 4],
+        icon_idx: usize,
+    ) {
         if size <= 0.0 || color[3] == 0 {
             return;
         }
@@ -420,6 +947,8 @@ impl SoftwareRenderer {
         }
         self.blit_alpha_region(
             fb,
+            band_y0,
+            band_y1,
             &self.icon_alpha,
             ICON_ATLAS_W,
             ICON_ATLAS_H,
@@ -439,6 +968,8 @@ impl SoftwareRenderer {
     fn draw_image(
         &self,
         fb: &mut [u8],
+        band_y0: i32,
+        band_y1: i32,
         x: f32,
         y: f32,
         w: f32,
@@ -448,16 +979,30 @@ impl SoftwareRenderer {
         tint: [u8; 4],
     ) {
         if let Some(img) = self.textures.get(&texture_id) {
-            let (x0, y0, x1, y1) = self.bounds_i32(x, y, w, h);
+            if img.width == 0 || img.height == 0 {
+                return;
+            }
+            let (x0, y0, x1, y1) = self.bounds_i32(x, y, w, h, band_y0, band_y1);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let stride = (self.width as usize) * 4;
+            let img_w = img.width as usize;
             let r = radius.min(w * 0.5).min(h * 0.5);
             let cx = x + w * 0.5;
             let cy = y + h * 0.5;
             let bx = w * 0.5 - r;
             let by = h * 0.5 - r;
+            let img_wf = img.width as f32;
+            let img_hf = img.height as f32;
+            let max_sx = (img.width - 1) as f32;
+            let max_sy = (img.height - 1) as f32;
+
             for py in y0..y1 {
-                let sy = (((py as f32 + 0.5 - y) / h) * img.height as f32)
-                    .clamp(0.0, (img.height - 1) as f32) as usize;
+                let sy = (((py as f32 + 0.5 - y) / h) * img_hf).clamp(0.0, max_sy) as usize;
                 let dy = (py as f32 + 0.5 - cy).abs() - by;
+                let row = &mut fb[((py - band_y0) as usize) * stride..((py - band_y0) as usize + 1) * stride];
+                let img_row_off = sy * img_w * 4;
                 for px in x0..x1 {
                     let cov = if r >= 1.0 {
                         let dx = (px as f32 + 0.5 - cx).abs() - bx;
@@ -473,27 +1018,27 @@ impl SoftwareRenderer {
                     if cov <= 0.0 {
                         continue;
                     }
-                    let sx = (((px as f32 + 0.5 - x) / w) * img.width as f32)
-                        .clamp(0.0, (img.width - 1) as f32) as usize;
-                    let idx = (sy * img.width as usize + sx) * 4;
+                    let sx = (((px as f32 + 0.5 - x) / w) * img_wf).clamp(0.0, max_sx) as usize;
+                    let idx = img_row_off + sx * 4;
                     if idx + 3 < img.data.len() {
                         let base_a = ((img.data[idx + 3] as u16 * tint[3] as u16) / 255) as f32;
-                        let col = [
-                            ((img.data[idx] as u16 * tint[0] as u16) / 255) as u8,
-                            ((img.data[idx + 1] as u16 * tint[1] as u16) / 255) as u8,
-                            ((img.data[idx + 2] as u16 * tint[2] as u16) / 255) as u8,
-                            (base_a * cov).round() as u8,
-                        ];
-                        self.blend_pixel(fb, px, py, col);
+                        let cr = ((img.data[idx] as u16 * tint[0] as u16) / 255) as u8;
+                        let cg = ((img.data[idx + 1] as u16 * tint[1] as u16) / 255) as u8;
+                        let cb = ((img.data[idx + 2] as u16 * tint[2] as u16) / 255) as u8;
+                        let ca = (base_a * cov).round() as u8;
+                        blend_pixel_in_row(row, px as usize, cr, cg, cb, ca);
                     }
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_qr(
         &self,
         fb: &mut [u8],
+        band_y0: i32,
+        band_y1: i32,
         x: f32,
         y: f32,
         size: f32,
@@ -503,10 +1048,11 @@ impl SoftwareRenderer {
         if modules_side == 0 || size <= 0.0 {
             return;
         }
-        self.draw_rounded_rect(fb, x, y, size, size, 0.0, [255, 255, 255, 255]);
+        self.draw_rounded_rect(fb, band_y0, band_y1, x, y, size, size, 0.0, [255, 255, 255, 255]);
         let quiet = 2usize;
         let total_cells = modules_side + quiet * 2;
         let cell = size / total_cells as f32;
+        let cell_ceil = cell.ceil();
         for row in 0..modules_side {
             for col in 0..modules_side {
                 let idx = row * modules_side + col;
@@ -515,10 +1061,12 @@ impl SoftwareRenderer {
                     let my = y + (row + quiet) as f32 * cell;
                     self.draw_rounded_rect(
                         fb,
+                        band_y0,
+                        band_y1,
                         mx,
                         my,
-                        cell.ceil(),
-                        cell.ceil(),
+                        cell_ceil,
+                        cell_ceil,
                         0.0,
                         [0, 0, 0, 255],
                     );
@@ -531,6 +1079,8 @@ impl SoftwareRenderer {
     fn blit_alpha_region(
         &self,
         fb: &mut [u8],
+        band_y0: i32,
+        band_y1: i32,
         atlas: &[u8],
         atlas_w: u32,
         atlas_h: u32,
@@ -547,30 +1097,57 @@ impl SoftwareRenderer {
         if dw <= 0.0 || dh <= 0.0 {
             return;
         }
-        let (x0, y0, x1, y1) = self.bounds_i32(dx, dy, dw, dh);
+        let (x0, y0, x1, y1) = self.bounds_i32(dx, dy, dw, dh, band_y0, band_y1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let stride = (self.width as usize) * 4;
+        let aw = atlas_w as usize;
+        let max_ax = atlas_w as i32 - 1;
+        let max_ay = atlas_h as i32 - 1;
+        let max_ax_u = atlas_w as usize - 1;
+        let max_ay_u = atlas_h as usize - 1;
+        let alpha_scale = color[3] as f32 / 255.0;
+        let c0 = color[0];
+        let c1 = color[1];
+        let c2 = color[2];
+
         for py in y0..y1 {
             let v = (py as f32 + 0.5 - dy) / dh;
             let ay = sy + v * sh - 0.5;
-            let ay0 = (ay.floor() as i32).clamp(0, atlas_h as i32 - 1) as usize;
-            let ay1 = (ay0 + 1).min(atlas_h as usize - 1);
-            let fy = (ay - ay.floor()).clamp(0.0, 1.0);
+            let ay_fl = ay.floor();
+            let ay0 = (ay_fl as i32).clamp(0, max_ay) as usize;
+            let ay1 = (ay0 + 1).min(max_ay_u);
+            let fy = (ay - ay_fl).clamp(0.0, 1.0);
+            let arow0 = &atlas[ay0 * aw..(ay0 + 1) * aw];
+            let arow1 = &atlas[ay1 * aw..(ay1 + 1) * aw];
+            let row = &mut fb[((py - band_y0) as usize) * stride..((py - band_y0) as usize + 1) * stride];
+
             for px in x0..x1 {
                 let u = (px as f32 + 0.5 - dx) / dw;
                 let ax = sx + u * sw - 0.5;
-                let ax0 = (ax.floor() as i32).clamp(0, atlas_w as i32 - 1) as usize;
-                let ax1 = (ax0 + 1).min(atlas_w as usize - 1);
-                let fx = (ax - ax.floor()).clamp(0.0, 1.0);
+                let ax_fl = ax.floor();
+                let ax0 = (ax_fl as i32).clamp(0, max_ax) as usize;
+                let ax1 = (ax0 + 1).min(max_ax_u);
 
-                let aw = atlas_w as usize;
-                let a00 = atlas[ay0 * aw + ax0] as f32;
-                let a10 = atlas[ay0 * aw + ax1] as f32;
-                let a01 = atlas[ay1 * aw + ax0] as f32;
-                let a11 = atlas[ay1 * aw + ax1] as f32;
+                let b00 = arow0[ax0];
+                let b10 = arow0[ax1];
+                let b01 = arow1[ax0];
+                let b11 = arow1[ax1];
+                if (b00 | b10 | b01 | b11) == 0 {
+                    continue;
+                }
+
+                let fx = (ax - ax_fl).clamp(0.0, 1.0);
+                let a00 = b00 as f32;
+                let a10 = b10 as f32;
+                let a01 = b01 as f32;
+                let a11 = b11 as f32;
                 let top = a00 + (a10 - a00) * fx;
                 let bot = a01 + (a11 - a01) * fx;
-                let alpha = ((top + (bot - top) * fy) * (color[3] as f32 / 255.0)).round() as u8;
+                let alpha = ((top + (bot - top) * fy) * alpha_scale).round() as u8;
                 if alpha > 0 {
-                    self.blend_pixel(fb, px, py, [color[0], color[1], color[2], alpha]);
+                    blend_pixel_in_row(row, px as usize, c0, c1, c2, alpha);
                 }
             }
         }

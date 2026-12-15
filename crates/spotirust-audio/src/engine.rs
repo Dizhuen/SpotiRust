@@ -7,7 +7,6 @@
 
 use crate::backend::{AudioBackend, AudioQuality, DEFAULT_BACKEND_SAMPLE_RATE_HZ};
 use spotirust_core::error::Result;
-use std::collections::VecDeque;
 
 /// Spotifast stall threshold: 7 seconds without playback progress triggers recovery.
 pub const STALL_THRESHOLD_MS: u64 = 7_000;
@@ -252,7 +251,12 @@ impl PcmRingBuffer {
         if second > 0 {
             self.buf[..second].copy_from_slice(&data[first..to_write]);
         }
-        self.write_pos = (self.write_pos + to_write) % cap;
+        let next_write = self.write_pos + to_write;
+        self.write_pos = if next_write >= cap {
+            next_write - cap
+        } else {
+            next_write
+        };
         self.len += to_write;
         self.refresh_state_after_push();
         to_write
@@ -271,7 +275,12 @@ impl PcmRingBuffer {
         if second > 0 {
             dst[first..to_read].copy_from_slice(&self.buf[..second]);
         }
-        self.read_pos = (self.read_pos + to_read) % cap;
+        let next_read = self.read_pos + to_read;
+        self.read_pos = if next_read >= cap {
+            next_read - cap
+        } else {
+            next_read
+        };
         self.len -= to_read;
         self.refresh_state_after_pop();
         to_read
@@ -524,7 +533,9 @@ pub struct SoftKneeLimiter {
     gain: f64,
     attack: f64,
     release: f64,
-    held: VecDeque<[f64; 2]>,
+    /// Fixed-length circular look-ahead delay line (zero heap alloc, no VecDeque wrap overhead).
+    held: Vec<[f64; 2]>,
+    cursor: usize,
 }
 
 impl SoftKneeLimiter {
@@ -535,13 +546,12 @@ impl SoftKneeLimiter {
             DEFAULT_SAMPLE_RATE_HZ as f64
         };
         let lookahead = ((LIMITER_LOOKAHEAD_MS / 1000.0 * sr).round() as usize).max(1);
-        let mut held = VecDeque::with_capacity(lookahead + 1);
-        held.resize(lookahead, [0.0; 2]);
         Self {
             gain: 1.0,
             attack: limiter_coeff(LIMITER_ATTACK_MS, sr),
             release: limiter_coeff(LIMITER_RELEASE_MS, sr),
-            held,
+            held: vec![[0.0; 2]; lookahead],
+            cursor: 0,
         }
     }
 
@@ -556,40 +566,64 @@ impl SoftKneeLimiter {
     /// Resets gain and zeros the look-ahead delay line without heap allocation (called on seek/flush).
     pub fn reset(&mut self) {
         self.gain = 1.0;
+        self.cursor = 0;
         for frame in self.held.iter_mut() {
             *frame = [0.0; 2];
         }
     }
 
     /// Processes interleaved stereo `f64` frames in-place, limiting output to `±full_scale`.
+    /// Fast-paths frames below knee onset (`-2 dBFS`) to avoid per-sample `log10()`/`powf()`.
     pub fn process_f64(&mut self, frames: &mut [f64], full_scale: f64) {
         if !(full_scale.is_finite() && full_scale > 0.0) {
             return;
         }
         let threshold_db = ratio_to_db(full_scale) + LIMITER_THRESHOLD_DB;
+        let knee_onset_linear =
+            full_scale * db_to_ratio(LIMITER_THRESHOLD_DB - LIMITER_KNEE_DB * 0.5);
         let ceiling = full_scale;
+        let held_len = self.held.len();
+        let mut cursor = self.cursor;
+        let mut gain = self.gain;
+        let attack = self.attack;
+        let release = self.release;
+
         for frame in frames.chunks_mut(2) {
             let l = frame[0];
             let r = if frame.len() > 1 { frame[1] } else { 0.0 };
             let peak = l.abs().max(r.abs());
-            let target = db_to_ratio(-soft_knee_reduction_db(ratio_to_db(peak) - threshold_db));
-            let coeff = if target < self.gain {
-                self.attack
+            if peak <= knee_onset_linear {
+                if gain < 1.0 {
+                    gain += (1.0 - gain) * release;
+                    if 1.0 - gain < 1e-12 {
+                        gain = 1.0;
+                    }
+                }
             } else {
-                self.release
-            };
-            self.gain += (target - self.gain) * coeff;
+                let target =
+                    db_to_ratio(-soft_knee_reduction_db(ratio_to_db(peak) - threshold_db));
+                let coeff = if target < gain { attack } else { release };
+                gain += (target - gain) * coeff;
+            }
 
-            self.held.push_back([l, r]);
-            let due = self.held.pop_front().unwrap_or([0.0; 2]);
-            frame[0] = (due[0] * self.gain).clamp(-ceiling, ceiling);
+            let due = self.held[cursor];
+            self.held[cursor] = [l, r];
+            cursor += 1;
+            if cursor == held_len {
+                cursor = 0;
+            }
+
+            frame[0] = (due[0] * gain).clamp(-ceiling, ceiling);
             if frame.len() > 1 {
-                frame[1] = (due[1] * self.gain).clamp(-ceiling, ceiling);
+                frame[1] = (due[1] * gain).clamp(-ceiling, ceiling);
             }
         }
+        self.cursor = cursor;
+        self.gain = gain;
     }
 
     /// Processes interleaved stereo s16le PCM bytes in-place with pre-gain `pre_scale`.
+    /// Fast-paths frames below knee onset (`-2 dBFS`) to avoid per-sample `log10()`/`powf()`.
     pub fn process_s16le(&mut self, pcm: &mut [u8], pre_scale: f64, full_scale: f64) {
         if !(full_scale.is_finite() && full_scale > 0.0) {
             return;
@@ -600,24 +634,43 @@ impl SoftKneeLimiter {
             1.0
         };
         let threshold_db = ratio_to_db(full_scale) + LIMITER_THRESHOLD_DB;
+        let knee_onset_linear =
+            full_scale * db_to_ratio(LIMITER_THRESHOLD_DB - LIMITER_KNEE_DB * 0.5);
         let ceiling = full_scale;
-        const INV_I16: f64 = 1.0 / 32768.0;
-        for frame in pcm.chunks_exact_mut(4) {
-            let l = (i16::from_le_bytes([frame[0], frame[1]]) as f64) * INV_I16 * gain_in;
-            let r = (i16::from_le_bytes([frame[2], frame[3]]) as f64) * INV_I16 * gain_in;
-            let peak = l.abs().max(r.abs());
-            let target = db_to_ratio(-soft_knee_reduction_db(ratio_to_db(peak) - threshold_db));
-            let coeff = if target < self.gain {
-                self.attack
-            } else {
-                self.release
-            };
-            self.gain += (target - self.gain) * coeff;
+        let held_len = self.held.len();
+        let mut cursor = self.cursor;
+        let mut gain = self.gain;
+        let attack = self.attack;
+        let release = self.release;
+        let scale_in = gain_in * (1.0 / 32768.0);
 
-            self.held.push_back([l, r]);
-            let due = self.held.pop_front().unwrap_or([0.0; 2]);
-            let out_l = (due[0] * self.gain).clamp(-ceiling, ceiling);
-            let out_r = (due[1] * self.gain).clamp(-ceiling, ceiling);
+        for frame in pcm.chunks_exact_mut(4) {
+            let l = (i16::from_le_bytes([frame[0], frame[1]]) as f64) * scale_in;
+            let r = (i16::from_le_bytes([frame[2], frame[3]]) as f64) * scale_in;
+            let peak = l.abs().max(r.abs());
+            if peak <= knee_onset_linear {
+                if gain < 1.0 {
+                    gain += (1.0 - gain) * release;
+                    if 1.0 - gain < 1e-12 {
+                        gain = 1.0;
+                    }
+                }
+            } else {
+                let target =
+                    db_to_ratio(-soft_knee_reduction_db(ratio_to_db(peak) - threshold_db));
+                let coeff = if target < gain { attack } else { release };
+                gain += (target - gain) * coeff;
+            }
+
+            let due = self.held[cursor];
+            self.held[cursor] = [l, r];
+            cursor += 1;
+            if cursor == held_len {
+                cursor = 0;
+            }
+
+            let out_l = (due[0] * gain).clamp(-ceiling, ceiling);
+            let out_r = (due[1] * gain).clamp(-ceiling, ceiling);
             let s_l = (out_l * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
             let s_r = (out_r * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
             let lb = s_l.to_le_bytes();
@@ -627,6 +680,8 @@ impl SoftKneeLimiter {
             frame[2] = rb[0];
             frame[3] = rb[1];
         }
+        self.cursor = cursor;
+        self.gain = gain;
     }
 }
 
@@ -644,6 +699,7 @@ fn duration_ms_to_frames(sample_rate: u32, ms: u32) -> u32 {
 pub struct VolumeRamp {
     current: f32,
     target: f32,
+    step: f32,
     remaining_frames: u32,
     ramp_frames: u32,
 }
@@ -658,6 +714,7 @@ impl VolumeRamp {
         Self {
             current: clamped,
             target: clamped,
+            step: 0.0,
             remaining_frames: 0,
             ramp_frames: duration_ms_to_frames(sample_rate, ramp_ms),
         }
@@ -667,6 +724,7 @@ impl VolumeRamp {
         self.ramp_frames = duration_ms_to_frames(sample_rate, ramp_ms);
         if self.remaining_frames > self.ramp_frames {
             self.remaining_frames = self.ramp_frames;
+            self.step = (self.target - self.current) / (self.remaining_frames as f32);
         }
     }
 
@@ -691,6 +749,7 @@ impl VolumeRamp {
         };
         self.current = clamped;
         self.target = clamped;
+        self.step = 0.0;
         self.remaining_frames = 0;
     }
 
@@ -704,26 +763,45 @@ impl VolumeRamp {
         if (clamped - self.target).abs() > 1e-6 {
             self.target = clamped;
             self.remaining_frames = self.ramp_frames;
+            self.step = (self.target - self.current) / (self.remaining_frames as f32);
         }
     }
 
-    /// Returns this frame's gain, advancing one frame toward `target`.
+    /// Returns this frame's gain, advancing one frame toward `target` (zero per-frame division).
     #[inline]
     pub fn next_gain(&mut self) -> f32 {
         let gain = self.current;
         if self.remaining_frames > 0 {
-            self.current += (self.target - self.current) / (self.remaining_frames as f32);
+            self.current += self.step;
             self.remaining_frames -= 1;
             if self.remaining_frames == 0 {
                 self.current = self.target;
+                self.step = 0.0;
             }
         }
         gain
     }
 
     /// Applies stereo-linked smooth volume ramp to interleaved s16le PCM bytes in-place.
+    /// Uses unity bypass, zero-fill mute, and Q15 integer scaling when not actively ramping.
     pub fn apply_s16le(&mut self, pcm: &mut [u8]) {
-        if self.remaining_frames == 0 && (self.current - 1.0).abs() < 1e-6 {
+        if self.remaining_frames == 0 {
+            if (self.current - 1.0).abs() < 1e-6 {
+                return;
+            }
+            if self.current <= 1e-6 {
+                pcm.fill(0);
+                return;
+            }
+            // Steady-state Q15 fixed-point integer gain (zero float conversions on ARMv7).
+            let g_q15 = (self.current * 32_768.0).round() as i32;
+            for pair in pcm.chunks_exact_mut(2) {
+                let s = i16::from_le_bytes([pair[0], pair[1]]) as i32;
+                let scaled = ((s * g_q15 + 16_384) >> 15).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                let b = scaled.to_le_bytes();
+                pair[0] = b[0];
+                pair[1] = b[1];
+            }
             return;
         }
         for frame in pcm.chunks_exact_mut(4) {
@@ -836,6 +914,10 @@ impl FadeEnvelope {
 
     pub fn apply_s16le(&mut self, pcm: &mut [u8]) {
         if self.is_open() {
+            return;
+        }
+        if self.level <= 0.0 && self.target <= 0.0 {
+            pcm.fill(0);
             return;
         }
         for frame in pcm.chunks_exact_mut(4) {

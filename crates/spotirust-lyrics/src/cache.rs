@@ -3,7 +3,9 @@
 //! Disk cache features:
 //! - Separate positive (30-day) and negative (7-day) TTLs
 //! - Stale outage fallback (`previously_found`)
-//! - 512 KB read cap and 200-file LRU/mtime pruning
+//! - 512 KB read cap and 200-file LRU/mtime pruning (two-phase, zero `stat()` when under cap)
+//! - Direct streaming JSON serialization (zero intermediate `JsonValue` AST allocations)
+//! - Race-free atomic temp file naming (`<pid>-<seq>.tmp`, adapted from spotifast)
 //! - Explicit per-entry invalidation (`invalidate_entry`) and full purge (`clear_cache_dir`)
 //!
 //! In-memory cache (`LyricsMemoryCache`) keeps at most two tracks (active + preloaded next track)
@@ -11,11 +13,13 @@
 
 use crate::LyricsQuery;
 use spotirust_core::crypto::sha256_hex;
-use spotirust_core::json::JsonValue;
+use spotirust_core::json::{write_escaped_into, JsonValue};
 use spotirust_core::models::{LyricLine, Lyrics};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Found lyrics are cached for 30 days.
@@ -181,15 +185,22 @@ pub fn now_epoch_secs() -> u64 {
 
 /// Computes the SHA-256 hex cache key for a `LyricsQuery`.
 pub fn cache_key(query: &LyricsQuery) -> String {
-    let raw = format!(
-        "{}|{}|{}|{}",
-        query.artist, query.title, query.album, query.duration_ms
-    );
+    let cap = query.artist.len() + query.title.len() + query.album.len() + 24;
+    let mut raw = String::with_capacity(cap);
+    raw.push_str(&query.artist);
+    raw.push('|');
+    raw.push_str(&query.title);
+    raw.push('|');
+    raw.push_str(&query.album);
+    raw.push('|');
+    let _ = write!(raw, "{}", query.duration_ms);
     sha256_hex(raw.as_bytes())
 }
 
 pub fn cache_path(cache_dir: &Path, query: &LyricsQuery) -> PathBuf {
-    cache_dir.join(format!("{}.json", cache_key(query)))
+    let mut file_name = cache_key(query);
+    file_name.push_str(".json");
+    cache_dir.join(file_name)
 }
 
 /// Removes a single disk cache entry for `query`, returning `true` if a file was deleted.
@@ -224,30 +235,50 @@ struct CacheEntry {
     found: Option<Lyrics>,
 }
 
-fn lyrics_to_json(lyrics: &Lyrics) -> JsonValue {
-    let lines = lyrics
-        .lines
-        .iter()
-        .map(|line| {
-            JsonValue::object(vec![
-                (
-                    "start_ms",
-                    match line.start_ms {
-                        Some(ms) => JsonValue::Number(ms as f64),
-                        None => JsonValue::Null,
-                    },
-                ),
-                ("text", JsonValue::String(line.text.clone())),
-            ])
-        })
-        .collect();
-    JsonValue::object(vec![
-        ("track_id", JsonValue::String(lyrics.track_id.clone())),
-        ("lines", JsonValue::Array(lines)),
-        ("synced", JsonValue::Bool(lyrics.synced)),
-        ("instrumental", JsonValue::Bool(lyrics.instrumental)),
-        ("source", JsonValue::String(lyrics.source.clone())),
-    ])
+/// Streams a cache entry directly into a single pre-sized JSON `String`,
+/// avoiding intermediate `JsonValue` AST allocations and per-line clones.
+fn serialize_cache_entry(found: &Option<Lyrics>, now_secs: u64) -> String {
+    let est_cap = match found {
+        Some(lyrics) => {
+            let text_bytes: usize = lyrics.lines.iter().map(|l| l.text.len() + 36).sum();
+            128 + lyrics.track_id.len() + lyrics.source.len() + text_bytes
+        }
+        None => 64,
+    };
+    let mut out = String::with_capacity(est_cap);
+    let _ = write!(out, "{{\"cached_at_epoch_secs\":{},\"found\":", now_secs);
+    match found {
+        None => out.push_str("null"),
+        Some(lyrics) => {
+            out.push_str("{\"track_id\":\"");
+            write_escaped_into(&lyrics.track_id, &mut out);
+            out.push_str("\",\"lines\":[");
+            for (i, line) in lyrics.lines.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"start_ms\":");
+                match line.start_ms {
+                    Some(ms) => {
+                        let _ = write!(out, "{}", ms);
+                    }
+                    None => out.push_str("null"),
+                }
+                out.push_str(",\"text\":\"");
+                write_escaped_into(&line.text, &mut out);
+                out.push_str("\"}");
+            }
+            out.push_str("],\"synced\":");
+            out.push_str(if lyrics.synced { "true" } else { "false" });
+            out.push_str(",\"instrumental\":");
+            out.push_str(if lyrics.instrumental { "true" } else { "false" });
+            out.push_str(",\"source\":\"");
+            write_escaped_into(&lyrics.source, &mut out);
+            out.push_str("\"}");
+        }
+    }
+    out.push('}');
+    out
 }
 
 fn lyrics_from_json(v: &JsonValue) -> Option<Lyrics> {
@@ -269,10 +300,15 @@ fn lyrics_from_json(v: &JsonValue) -> Option<Lyrics> {
     let mut lines = Vec::with_capacity(raw_lines.len());
     for item in raw_lines {
         let text = item.get("text").and_then(|x| x.as_str())?.to_string();
-        let start_ms = item
-            .get("start_ms")
-            .and_then(|x| x.as_u64())
-            .map(|n| n as u32);
+        let start_ms = match item.get("start_ms") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Number(n))
+                if n.is_finite() && *n >= 0.0 && *n <= (u32::MAX as f64) && n.fract() == 0.0 =>
+            {
+                Some(*n as u32)
+            }
+            _ => return None,
+        };
         lines.push(LyricLine { start_ms, text });
     }
     Some(Lyrics {
@@ -351,28 +387,18 @@ pub fn previously_found(path: &Path) -> Option<Lyrics> {
 /// Atomically writes a cache entry (`Some(lyrics)` or negative `None`) with the given timestamp,
 /// unlinking `.tmp` on failure and pruning oldest cache files if `MAX_CACHE_FILES` is exceeded.
 pub fn write_cache_at(path: &Path, found: &Option<Lyrics>, now_secs: u64) {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = fs::create_dir_all(parent);
         }
     }
-    let payload = JsonValue::object(vec![
-        (
-            "cached_at_epoch_secs",
-            JsonValue::Number(now_secs as f64),
-        ),
-        (
-            "found",
-            match found {
-                Some(lyrics) => lyrics_to_json(lyrics),
-                None => JsonValue::Null,
-            },
-        ),
-    ])
-    .to_json_string();
+    let payload = serialize_cache_entry(found, now_secs);
 
+    let seq = WRITES.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".{}-{}.tmp", std::process::id(), seq));
     let tmp_path = PathBuf::from(tmp_os);
 
     let write_res = (|| -> std::io::Result<()> {
@@ -398,13 +424,17 @@ pub fn write_cache(path: &Path, found: &Option<Lyrics>) {
     write_cache_at(path, found, now_epoch_secs());
 }
 
+/// Two-phase directory pruner:
+/// 1. Scans `.json` filenames with zero `stat()` calls; exits immediately when `<= max_files`.
+/// 2. Only when over `max_files`, fetches `mtime` and uses O(N) partial selection to evict oldest.
 fn prune_cache_dir(dir: &Path, keep_path: &Path, max_files: usize) {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
     };
 
-    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut saw_keep = false;
     for entry in entries.flatten() {
         let p = entry.path();
         let is_json = p
@@ -412,24 +442,87 @@ fn prune_cache_dir(dir: &Path, keep_path: &Path, max_files: usize) {
             .and_then(|ext| ext.to_str())
             .map(|ext| ext.eq_ignore_ascii_case("json"))
             .unwrap_or(false);
-        if !is_json || p == keep_path {
+        if !is_json {
             continue;
         }
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(UNIX_EPOCH);
-        files.push((modified, p));
+        if p == keep_path {
+            saw_keep = true;
+            continue;
+        }
+        candidates.push(p);
     }
 
-    let total = files.len() + if keep_path.exists() { 1 } else { 0 };
+    let total = candidates.len() + if saw_keep { 1 } else { 0 };
     if total <= max_files {
         return;
     }
 
-    files.sort_by_key(|(mtime, _)| *mtime);
-    let to_remove = total - max_files;
+    let mut files: Vec<(SystemTime, PathBuf)> = candidates
+        .into_iter()
+        .map(|p| {
+            let modified = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            (modified, p)
+        })
+        .collect();
+
+    let to_remove = (total - max_files).min(files.len());
+    if to_remove == 0 {
+        return;
+    }
+    // O(N) partial selection puts the `to_remove` oldest files in `files[..to_remove]`
+    files.select_nth_unstable_by_key(to_remove - 1, |(mtime, _)| *mtime);
     for (_, p) in files.into_iter().take(to_remove) {
         let _ = fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_malformed_non_null_start_ms_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "spotirust_lyrics_start_ms_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let now = 1_700_000_000u64;
+
+        let bad_payloads = [
+            r#"{"cached_at_epoch_secs":1700000000,"found":{"track_id":"t1","lines":[{"start_ms":"not_a_num","text":"hi"}],"synced":true,"instrumental":false,"source":"lrclib"}}"#,
+            r#"{"cached_at_epoch_secs":1700000000,"found":{"track_id":"t1","lines":[{"start_ms":-500,"text":"hi"}],"synced":true,"instrumental":false,"source":"lrclib"}}"#,
+            r#"{"cached_at_epoch_secs":1700000000,"found":{"track_id":"t1","lines":[{"start_ms":true,"text":"hi"}],"synced":true,"instrumental":false,"source":"lrclib"}}"#,
+            r#"{"cached_at_epoch_secs":1700000000,"found":{"track_id":"t1","lines":[{"start_ms":12.5,"text":"hi"}],"synced":true,"instrumental":false,"source":"lrclib"}}"#,
+        ];
+
+        for (i, raw) in bad_payloads.iter().enumerate() {
+            let p = dir.join(format!("bad_{i}.json"));
+            fs::write(&p, raw).unwrap();
+            assert_eq!(
+                read_fresh_cache_at(&p, now + 10),
+                CacheLookup::Miss,
+                "malformed start_ms payload #{i} must be rejected as Miss"
+            );
+        }
+
+        // Valid null and valid integer start_ms must still succeed
+        let ok_path = dir.join("ok.json");
+        fs::write(
+            &ok_path,
+            r#"{"cached_at_epoch_secs":1700000000,"found":{"track_id":"t1","lines":[{"start_ms":null,"text":"unsynced"},{"start_ms":1500,"text":"synced"}],"synced":true,"instrumental":false,"source":"lrclib"}}"#,
+        )
+        .unwrap();
+        match read_fresh_cache_at(&ok_path, now + 10) {
+            CacheLookup::Hit(l) => {
+                assert_eq!(l.lines[0].start_ms, None);
+                assert_eq!(l.lines[1].start_ms, Some(1500));
+            }
+            other => panic!("expected Hit, got {:?}", other),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

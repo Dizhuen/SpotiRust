@@ -1,6 +1,6 @@
 //! Spotify Jam collaborative session manager and pure-`std` LAN invite responder for LG webOS TV.
 
-use crate::zeroconf::{read_http_request, url_decode, HttpReadError};
+use crate::zeroconf::{poll_listener_readable, read_http_request, url_decode, HttpReadError};
 use spotirust_core::crypto::random_bytes;
 use spotirust_core::error::{Error, Result};
 use spotirust_core::json::JsonValue;
@@ -293,7 +293,7 @@ impl JamInviteResponder {
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
+                        let _ = poll_listener_readable(&listener, 50);
                     }
                     Err(_) => {
                         thread::sleep(Duration::from_millis(25));
@@ -351,12 +351,23 @@ fn handle_jam_http(stream: &mut TcpStream, manager: &Arc<Mutex<JamManager>>) {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let active_id = mgr.session().map(|s| s.session_id.clone());
-        match active_id {
-            Some(sid) if req.path == format!("/jam/{}", sid) && req.method == "GET" => {
+        let route = mgr.session().and_then(|s| {
+            let rest = req.path.strip_prefix("/jam/")?;
+            if rest == s.session_id && req.method == "GET" {
+                Some(0u8)
+            } else if rest.strip_suffix("/join") == Some(s.session_id.as_str())
+                && req.method == "POST"
+            {
+                Some(1u8)
+            } else {
+                None
+            }
+        });
+        match route {
+            Some(0) => {
                 (200, "OK", mgr.to_invite_json().to_json_string())
             }
-            Some(sid) if req.path == format!("/jam/{}/join", sid) && req.method == "POST" => {
+            Some(1) => {
                 let name = extract_name_param(&req.query)
                     .or_else(|| extract_name_param(&req.body))
                     .unwrap_or_default();

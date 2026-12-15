@@ -7,8 +7,5 @@ description = "Spotify TV 10-screen UI, Magic Remote state machine, and 1080p so
 [dependencies]
 spotirust-core = { path = "../spotirust-core" }
 spotirust-webos = { path = "../spotirust-webos" }
-spotirust-queue = { path = "../spotirust-queue" }
-spotirust-lyrics = { path = "../spotirust-lyrics" }
-spotirust-connect = { path = "../spotirust-connect" }
 spotirust-api = { path = "../spotirust-api" }
 spotirust-auth = { path = "../spotirust-auth" }

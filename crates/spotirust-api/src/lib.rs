@@ -417,13 +417,13 @@ impl<T: HttpTransport> SpotifyApi<T> {
             }
 
             if resp.status == 429 {
-                let text = resp.text().unwrap_or_default();
-                let (_, reason) = parser::parse_api_error(&text);
+                let text = resp.as_str().unwrap_or("");
+                let (_, reason) = parser::parse_api_error(text);
                 if reason.as_deref() == Some("QUOTA_EXCEEDED") || text.contains("QUOTA_EXCEEDED") {
                     return Err(Error::QuotaExhausted);
                 }
                 let raw_wait = resp.retry_after_secs().unwrap_or(1);
-                let wait_secs = raw_wait.min(MAX_RETRY_AFTER_SECS);
+                let wait_secs = raw_wait.max(1).min(MAX_RETRY_AFTER_SECS);
                 self.last_retry_after_secs
                     .store(wait_secs, Ordering::SeqCst);
                 self.extend_cooldown(Duration::from_secs(wait_secs));
@@ -452,24 +452,24 @@ impl<T: HttpTransport> SpotifyApi<T> {
                 if resp.status == 204 || resp.body.is_empty() {
                     return Ok(JsonValue::Null);
                 }
-                let text = resp.text()?;
+                let text = resp.as_str()?;
                 if text.trim().is_empty() {
                     return Ok(JsonValue::Null);
                 }
                 if method != HttpMethod::Get {
-                    return match JsonValue::parse(&text) {
+                    return match JsonValue::parse(text) {
                         Ok(val) => Ok(val),
                         Err(_) => Ok(JsonValue::Null),
                     };
                 }
-                return JsonValue::parse(&text);
+                return JsonValue::parse(text);
             }
 
-            let text = resp.text().unwrap_or_default();
-            let (msg, _) = parser::parse_api_error(&text);
+            let text = resp.as_str().unwrap_or("");
+            let (msg, _) = parser::parse_api_error(text);
             return Err(Error::HttpStatus {
                 status: resp.status,
-                body: msg.unwrap_or(text),
+                body: msg.unwrap_or_else(|| text.to_string()),
             });
         }
     }
@@ -538,18 +538,110 @@ impl<T: HttpTransport> SpotifyApi<T> {
     }
 
     fn build_home_feed(&self, now_epoch: u64) -> Result<HomeFeed> {
+        // Fetch all 6 independent Home endpoints concurrently over the pooled transport
+        // using `std::thread::scope` (stabilized in rustc 1.63.0, zero extra dependencies).
+        let (recent_res, top_tracks_res, top_artists_res, playlists_res, liked_res, albums_res) =
+            thread::scope(|s| {
+                let h_recent = s.spawn(|| {
+                    self.request_json(
+                        HttpMethod::Get,
+                        "/me/player/recently-played?limit=20",
+                        None,
+                    )
+                    .map(|json| parse_recently_played(&json))
+                });
+                let h_top_tracks = s.spawn(|| {
+                    self.request_json(
+                        HttpMethod::Get,
+                        "/me/top/tracks?limit=20&time_range=short_term",
+                        None,
+                    )
+                    .map(|json| parse_items_array(&json, parser::parse_track))
+                });
+                let h_top_artists = s.spawn(|| {
+                    self.request_json(
+                        HttpMethod::Get,
+                        "/me/top/artists?limit=20&time_range=short_term",
+                        None,
+                    )
+                    .map(|json| parse_items_array(&json, parser::parse_artist_summary))
+                });
+                let h_liked = s.spawn(|| self.fetch_liked_songs(20, 0).map(|p| p.items));
+                let h_albums = s.spawn(|| self.fetch_saved_albums(20, 0).map(|p| p.items));
+
+                // Run playlists (up to 2 pages) on the calling thread while the 5 workers run.
+                let mut pl_any = false;
+                let mut pl_err: Option<Error> = None;
+                let mut made_for_you: Vec<PlaylistSummary> = Vec::new();
+                let mut top_mixes: Vec<PlaylistSummary> = Vec::new();
+                let mut user_playlists: Vec<PlaylistSummary> = Vec::new();
+                let mut seen_pl_ids: HashSet<String> = HashSet::new();
+
+                for page_idx in 0..2u32 {
+                    let offset = page_idx * 20;
+                    match self.fetch_playlists(20, offset) {
+                        Ok(page) => {
+                            pl_any = true;
+                            let has_more = page.next.is_some()
+                                || (page.items.len() == 20 && page.total > offset + 20);
+                            for pl in page.items {
+                                if pl.uri == UNSUPPORTED_DJ_URI
+                                    || !seen_pl_ids.insert(pl.id.clone())
+                                {
+                                    continue;
+                                }
+                                if is_made_for_you_playlist(&pl) {
+                                    made_for_you.push(pl);
+                                } else if is_top_mix_playlist(&pl) {
+                                    top_mixes.push(pl);
+                                } else {
+                                    user_playlists.push(pl);
+                                }
+                            }
+                            if !has_more {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            pl_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+
+                let recent = h_recent
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::Network("home recent worker panicked".into())));
+                let top_tracks = h_top_tracks.join().unwrap_or_else(|_| {
+                    Err(Error::Network("home top_tracks worker panicked".into()))
+                });
+                let top_artists = h_top_artists.join().unwrap_or_else(|_| {
+                    Err(Error::Network("home top_artists worker panicked".into()))
+                });
+                let liked = h_liked
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::Network("home liked worker panicked".into())));
+                let albums = h_albums
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::Network("home albums worker panicked".into())));
+
+                (
+                    recent,
+                    top_tracks,
+                    top_artists,
+                    (pl_any, pl_err, made_for_you, top_mixes, user_playlists),
+                    liked,
+                    albums,
+                )
+            });
+
         let mut any_success = false;
         let mut last_err: Option<Error> = None;
 
-        // 1. Recently played
-        let recent_tracks = match self.request_json(
-            HttpMethod::Get,
-            "/me/player/recently-played?limit=20",
-            None,
-        ) {
-            Ok(json) => {
+        let recent_tracks = match recent_res {
+            Ok(v) => {
                 any_success = true;
-                parse_recently_played(&json)
+                v
             }
             Err(e) => {
                 if matches!(e, Error::SignInExpired | Error::QuotaExhausted) {
@@ -560,15 +652,10 @@ impl<T: HttpTransport> SpotifyApi<T> {
             }
         };
 
-        // 2. Top tracks
-        let top_tracks = match self.request_json(
-            HttpMethod::Get,
-            "/me/top/tracks?limit=20&time_range=short_term",
-            None,
-        ) {
-            Ok(json) => {
+        let top_tracks = match top_tracks_res {
+            Ok(v) => {
                 any_success = true;
-                parse_items_array(&json, parser::parse_track)
+                v
             }
             Err(e) => {
                 if matches!(e, Error::SignInExpired | Error::QuotaExhausted) {
@@ -579,15 +666,10 @@ impl<T: HttpTransport> SpotifyApi<T> {
             }
         };
 
-        // 3. Top artists
-        let top_artists = match self.request_json(
-            HttpMethod::Get,
-            "/me/top/artists?limit=20&time_range=short_term",
-            None,
-        ) {
-            Ok(json) => {
+        let top_artists = match top_artists_res {
+            Ok(v) => {
                 any_success = true;
-                parse_items_array(&json, parser::parse_artist_summary)
+                v
             }
             Err(e) => {
                 if matches!(e, Error::SignInExpired | Error::QuotaExhausted) {
@@ -598,51 +680,21 @@ impl<T: HttpTransport> SpotifyApi<T> {
             }
         };
 
-        // 4. User playlists (`/me/playlists?limit=20`, up to 2 pages) — classifies Made for you,
-        //    Your top mixes, and keeps all remaining user playlists so Home is never sparse.
-        let mut made_for_you: Vec<PlaylistSummary> = Vec::new();
-        let mut top_mixes: Vec<PlaylistSummary> = Vec::new();
-        let mut user_playlists: Vec<PlaylistSummary> = Vec::new();
-        let mut seen_pl_ids: HashSet<String> = HashSet::new();
-
-        for page_idx in 0..2u32 {
-            let offset = page_idx * 20;
-            match self.fetch_playlists(20, offset) {
-                Ok(page) => {
-                    any_success = true;
-                    let has_more =
-                        page.next.is_some() || (page.items.len() == 20 && page.total > offset + 20);
-                    for pl in page.items {
-                        if pl.uri == UNSUPPORTED_DJ_URI || !seen_pl_ids.insert(pl.id.clone()) {
-                            continue;
-                        }
-                        if is_made_for_you_playlist(&pl) {
-                            made_for_you.push(pl);
-                        } else if is_top_mix_playlist(&pl) {
-                            top_mixes.push(pl);
-                        } else {
-                            user_playlists.push(pl);
-                        }
-                    }
-                    if !has_more {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    if matches!(e, Error::SignInExpired | Error::QuotaExhausted) {
-                        return Err(e);
-                    }
-                    last_err = Some(e);
-                    break;
-                }
+        let (pl_any, pl_err, made_for_you, top_mixes, user_playlists) = playlists_res;
+        if pl_any {
+            any_success = true;
+        }
+        if let Some(e) = pl_err {
+            if matches!(e, Error::SignInExpired | Error::QuotaExhausted) {
+                return Err(e);
             }
+            last_err = Some(e);
         }
 
-        // 5. Liked Songs (`/me/tracks?limit=20`) — active endpoint, gracefully skipped on 403/404.
-        let liked_tracks = match self.fetch_liked_songs(20, 0) {
-            Ok(page) => {
+        let liked_tracks = match liked_res {
+            Ok(v) => {
                 any_success = true;
-                page.items
+                v
             }
             Err(e) => {
                 if matches!(e, Error::SignInExpired | Error::QuotaExhausted) {
@@ -653,11 +705,10 @@ impl<T: HttpTransport> SpotifyApi<T> {
             }
         };
 
-        // 6. Saved Albums (`/me/albums?limit=20`) — active endpoint, gracefully skipped on 403/404.
-        let saved_albums = match self.fetch_saved_albums(20, 0) {
-            Ok(page) => {
+        let saved_albums = match albums_res {
+            Ok(v) => {
                 any_success = true;
-                page.items
+                v
             }
             Err(e) => {
                 if matches!(e, Error::SignInExpired | Error::QuotaExhausted) {
@@ -675,7 +726,7 @@ impl<T: HttpTransport> SpotifyApi<T> {
         }
 
         // Build shortcuts (up to 8): Liked Songs + Made for you + user playlists + saved albums + recent/liked tracks
-        let mut shortcuts: Vec<ShortcutCard> = Vec::new();
+        let mut shortcuts: Vec<ShortcutCard> = Vec::with_capacity(8);
         shortcuts.push(ShortcutCard {
             id: "liked_songs".into(),
             uri: "spotify:collection:tracks".into(),
@@ -710,7 +761,7 @@ impl<T: HttpTransport> SpotifyApi<T> {
             shortcuts.push(track_to_card(t));
         }
 
-        let mut shelves: Vec<HomeShelf> = Vec::new();
+        let mut shelves: Vec<HomeShelf> = Vec::with_capacity(8);
         if !made_for_you.is_empty() {
             shelves.push(HomeShelf {
                 id: "made_for_you".into(),
@@ -789,6 +840,26 @@ impl<T: HttpTransport> SpotifyApi<T> {
     // Library — Liked Songs, Playlists, Albums, Artists, Shows, Episodes, Recents
     // ========================================================================
 
+    fn build_ids_query_path(endpoint: &str, extra_query: Option<&str>, chunk: &[&str]) -> String {
+        let extra_len = extra_query.map(|e| e.len() + 1).unwrap_or(0);
+        let ids_est: usize = chunk.iter().map(|id| id.len() + 1).sum();
+        let mut path = String::with_capacity(endpoint.len() + extra_len + 5 + ids_est);
+        path.push_str(endpoint);
+        path.push('?');
+        if let Some(extra) = extra_query {
+            path.push_str(extra);
+            path.push('&');
+        }
+        path.push_str("ids=");
+        for (i, id) in chunk.iter().enumerate() {
+            if i > 0 {
+                path.push(',');
+            }
+            path.push_str(&url_encode(id));
+        }
+        path
+    }
+
     fn check_saved_ids(
         &self,
         endpoint: &str,
@@ -802,11 +873,7 @@ impl<T: HttpTransport> SpotifyApi<T> {
         let step = chunk_size.max(1);
         let mut results = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(step) {
-            let encoded_ids: Vec<String> = chunk.iter().map(|id| url_encode(id)).collect();
-            let path = match extra_query {
-                Some(extra) => format!("{}?{}&ids={}", endpoint, extra, encoded_ids.join(",")),
-                None => format!("{}?ids={}", endpoint, encoded_ids.join(",")),
-            };
+            let path = Self::build_ids_query_path(endpoint, extra_query, chunk);
             let json = self.request_json(HttpMethod::Get, &path, None)?;
             let mut batch = parser::parse_bool_array(&json);
             batch.resize(chunk.len(), false);
@@ -828,11 +895,7 @@ impl<T: HttpTransport> SpotifyApi<T> {
         }
         let step = chunk_size.max(1);
         for chunk in ids.chunks(step) {
-            let encoded_ids: Vec<String> = chunk.iter().map(|id| url_encode(id)).collect();
-            let path = match extra_query {
-                Some(extra) => format!("{}?{}&ids={}", endpoint, extra, encoded_ids.join(",")),
-                None => format!("{}?ids={}", endpoint, encoded_ids.join(",")),
-            };
+            let path = Self::build_ids_query_path(endpoint, extra_query, chunk);
             self.request_json(method, &path, None)?;
         }
         Ok(())
@@ -1814,14 +1877,18 @@ where
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let mut items = Vec::new();
-    if let Some(arr) = val.get("items").and_then(JsonValue::as_array) {
-        for entry in arr {
-            if let Some(parsed) = f(entry) {
-                items.push(parsed);
+    let items = match val.get("items").and_then(JsonValue::as_array) {
+        Some(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for entry in arr {
+                if let Some(parsed) = f(entry) {
+                    out.push(parsed);
+                }
             }
+            out
         }
-    }
+        None => Vec::new(),
+    };
 
     PagedItems {
         items,
@@ -1845,25 +1912,30 @@ where
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let after = val
-        .path(&["cursors", "after"])
+    let cursors = val.get("cursors");
+    let after = cursors
+        .and_then(|c| c.get("after"))
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let before = val
-        .path(&["cursors", "before"])
+    let before = cursors
+        .and_then(|c| c.get("before"))
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let mut items = Vec::new();
-    if let Some(arr) = val.get("items").and_then(JsonValue::as_array) {
-        for entry in arr {
-            if let Some(parsed) = f(entry) {
-                items.push(parsed);
+    let items = match val.get("items").and_then(JsonValue::as_array) {
+        Some(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for entry in arr {
+                if let Some(parsed) = f(entry) {
+                    out.push(parsed);
+                }
             }
+            out
         }
-    }
+        None => Vec::new(),
+    };
 
     CursorPagedItems {
         items,
@@ -1910,8 +1982,8 @@ fn parse_recently_played(val: &JsonValue) -> Vec<Track> {
         Some(a) => a,
         None => return Vec::new(),
     };
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut seen = HashSet::with_capacity(arr.len());
+    let mut out = Vec::with_capacity(arr.len());
     for entry in arr {
         if let Some(track) = entry.get("track").and_then(parser::parse_track) {
             if !track.id.is_empty() && seen.insert(track.id.clone()) {
@@ -1959,12 +2031,18 @@ fn artist_to_card(a: &ArtistSummary) -> ShortcutCard {
 }
 
 fn album_to_card(a: &AlbumSummary) -> ShortcutCard {
-    let subtitle = a
+    let cap: usize = a
         .artists
         .iter()
-        .map(|ar| ar.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
+        .map(|ar| ar.name.len() + 2)
+        .sum();
+    let mut subtitle = String::with_capacity(cap);
+    for (i, ar) in a.artists.iter().enumerate() {
+        if i > 0 {
+            subtitle.push_str(", ");
+        }
+        subtitle.push_str(&ar.name);
+    }
     ShortcutCard {
         id: a.id.clone(),
         uri: a.uri.clone(),
@@ -3024,5 +3102,31 @@ mod tests {
         let pl_tracks = api.get_playlist_tracks("pl77", 50, 0).expect("playlist tracks");
         assert_eq!(pl_tracks.items.len(), 1);
         assert_eq!(pl_tracks.items[0].id, "pt1");
+    }
+
+    #[test]
+    fn test_home_feed_fetches_endpoints_in_parallel() {
+        struct SlowTransport;
+        impl HttpTransport for SlowTransport {
+            fn execute(&self, _req: &HttpRequest) -> Result<HttpResponse> {
+                thread::sleep(Duration::from_millis(35));
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"{"items":[]}"#.to_vec(),
+                })
+            }
+        }
+
+        let api = SpotifyApi::new(SlowTransport, valid_token_manager("TOK"));
+        let start = Instant::now();
+        let _feed = api.fetch_home_feed().expect("parallel home feed");
+        let elapsed = start.elapsed();
+        // 6 sequential 35ms calls would take >= 210ms; parallel execution completes in ~35-90ms.
+        assert!(
+            elapsed < Duration::from_millis(160),
+            "expected parallel home feed (<160ms), took {:?}",
+            elapsed
+        );
     }
 }
